@@ -22,6 +22,9 @@
 
 ### FILEMAP fragments / FILEMAP 分片
 
+A partial historical file inventory still blocks ordinary changes. A complete inventory-only repair may add exactly the missing regular-file rows while preserving every existing row, every non-file declaration, all tracked paths and all non-FILEMAP bytes and modes. CI retains the original omissions in `selection_explanation.forward_file_registration`; the new rows enter normal candidate-edge selection alongside all historical edges. The candidate must pass full inventory validation. This narrow transition does not admit content edits, policy changes or incomplete repairs.
+
+
 Scoped CI reads the configured root FILEMAP and its tracked `filemap.*.json` siblings at each commit. For example, add project-owned file rows to `.chrono-harness/filemap.project.json` beside `.chrono-harness/FILEMAP.json`. A host with a single FILEMAP can keep its current file. File validation, test selection and startup consumption share the registration judge’s `filemap-view-v1` result. If `policy.filemap` selects a custom root outside the registered snapshot, CI obtains its documents from the runner’s `git-facts-v1` operation `filemap-at`.
 
 scoped CI 在基线和候选的各自提交中读取根 FILEMAP 及同目录受 Git 跟踪的 `filemap.*.json`。例如，在 `.chrono-harness/FILEMAP.json` 同目录添加 `filemap.project.json` 就可以登记项目自己的文件。单表宿主可以沿用现有文件。文件校验、选测和启动消费使用 registration 判官 `filemap-view-v1` 返回的同一结果。当 `policy.filemap` 选择了登记快照之外的自定义根路径时，CI 通过 runner 的 `git-facts-v1` 操作 `filemap-at` 读取该路径及同目录的分片。

@@ -633,3 +633,163 @@ fn fixed_tree_entries_distinguish_gitlinks_from_blobs() {
     }
     assert!(!regular_blob_mode("160000"));
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn forward_registration_admits_only_complete_inventory_repairs() {
+    use chrono_judge_ci::forward_file_registration;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    let path = ".chrono-harness/FILEMAP.json";
+    let shard = ".chrono-harness/filemap.project.json";
+    let names = [path, shard, "known.rs", "missing.en.md", "missing.zh.md"];
+    let before_tree: BTreeMap<_, _> = names
+        .into_iter()
+        .map(|name| (name.to_owned(), ("100644".into(), "old".into())))
+        .collect();
+    let row = |name| {
+        json!({"path":name,"owner":"book","cost":"unknown",
+                          "surface":"documentation","edges":[{"kind":"test-execution","to":"test:book"}]})
+    };
+    let before = json!({"schema_version":2,"files":[row(path),row(shard),row("known.rs")],"project_edges":[]});
+    let mut after = before.clone();
+    after["files"]
+        .as_array_mut()
+        .unwrap()
+        .extend([row("missing.en.md"), row("missing.zh.md")]);
+    let mut after_tree = before_tree.clone();
+    after_tree.get_mut(shard).unwrap().1 = "new".into();
+    let check = |tree: &BTreeMap<String, (String, String)>, fm: &Value| {
+        forward_file_registration("base-oid", path, &before_tree, &before, tree, fm)
+    };
+    let repaired = check(&after_tree, &after).unwrap();
+    assert_eq!(
+        repaired,
+        ["missing.en.md".to_owned(), "missing.zh.md".to_owned()].into()
+    );
+    for (name, edit) in [
+        ("missing one row", 0),
+        ("changed existing edge", 1),
+        ("changed policy", 2),
+        ("removed old row", 3),
+        ("extra nonexistent row", 4),
+    ] {
+        let mut bad = after.clone();
+        match edit {
+            0 => {
+                bad["files"].as_array_mut().unwrap().pop();
+            }
+            1 => {
+                bad["files"][2]["edges"] = json!([]);
+            }
+            2 => {
+                bad["project_edges"] = json!([{"new":"policy"}]);
+            }
+            3 => {
+                bad["files"].as_array_mut().unwrap().remove(2);
+            }
+            _ => {
+                bad["files"].as_array_mut().unwrap().push(row("absent"));
+            }
+        }
+        let error = check(&after_tree, &bad).unwrap_err();
+        assert!(
+            error.contains("unregistered tracked path at base-oid: missing.en.md"),
+            "{name}: {error}"
+        );
+    }
+    for (name, edit) in [
+        ("changed missing content", 0),
+        ("changed known content", 1),
+        ("changed mode", 2),
+        ("added path", 3),
+        ("removed path", 4),
+    ] {
+        let mut bad = after_tree.clone();
+        match edit {
+            0 => {
+                bad.get_mut("missing.en.md").unwrap().1 = "different".into();
+            }
+            1 => {
+                bad.get_mut("known.rs").unwrap().1 = "different".into();
+            }
+            2 => {
+                bad.get_mut(shard).unwrap().0 = "100755".into();
+            }
+            3 => {
+                bad.insert("added".into(), ("100644".into(), "new".into()));
+            }
+            _ => {
+                bad.remove("missing.zh.md");
+            }
+        }
+        assert!(check(&bad, &after).is_err(), "{name}");
+    }
+    let mut symlink_tree = before_tree.clone();
+    symlink_tree.get_mut("missing.en.md").unwrap().0 = "120000".into();
+    assert!(
+        forward_file_registration("base", path, &symlink_tree, &before, &symlink_tree, &after)
+            .is_err()
+    );
+    let mut product_change = after_tree.clone();
+    product_change.get_mut("known.rs").unwrap().1 = "ordinary-change".into();
+    assert!(
+        forward_file_registration("base", path, &after_tree, &after, &product_change, &after)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_repair_seeds_both_new_rows_when_git_only_changes_the_shard() {
+    use chrono_judge_ci::file_row_seeds;
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+    let shard = ".chrono-harness/filemap.publication.json".to_owned();
+    let en = "books/omega-unification/en/appendix-g-arc-body-reflection-quotient.md".to_owned();
+    let zh = "books/omega-unification/zh/appendix-g-arc-body-reflection-quotient.md".to_owned();
+    let row =
+        |path: &str| json!({"path":path,"edges":[{"kind":"test-execution","to":"test:tbook"}]});
+    let before = BTreeMap::from([(shard.clone(), row(&shard))]);
+    let mut candidate = before.clone();
+    candidate.insert(en.clone(), row(&en));
+    candidate.insert(zh.clone(), row(&zh));
+    let git_paths = BTreeSet::from([shard.clone()]);
+    let seeds = file_row_seeds(&git_paths, &before, &candidate);
+    assert_eq!(
+        seeds,
+        BTreeSet::from([
+            format!("file:{shard}"),
+            format!("file:{en}"),
+            format!("file:{zh}")
+        ])
+    );
+    assert_eq!(
+        file_row_seeds(&git_paths, &candidate, &candidate),
+        BTreeSet::from([format!("file:{shard}")])
+    );
+    assert_eq!(
+        file_row_seeds(&BTreeSet::new(), &candidate, &before),
+        BTreeSet::from([format!("file:{en}"), format!("file:{zh}")])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn repair_preserves_raw_reservations_and_file_ownership_in_each_document() {
+    use chrono_judge_ci::registration_document_additions;
+    use serde_json::json;
+    let existing = json!({"path": "known.md"});
+    let missing = json!({"path": "appendix.md"});
+    let paths = ["appendix.md".to_string()].into();
+    let root = json!({"reserved_files": [], "files": [existing]});
+    let mut repaired = root.clone();
+    repaired["files"].as_array_mut().unwrap().push(missing);
+    assert!(registration_document_additions(root.clone(), repaired.clone(), &paths).is_ok());
+    let mut changed_reservations = repaired.clone();
+    changed_reservations["reserved_files"] = json!([{"prefix": "volume/"}]);
+    assert!(registration_document_additions(root.clone(), changed_reservations, &paths).is_err());
+    repaired["files"].as_array_mut().unwrap().remove(0);
+    assert!(registration_document_additions(root, repaired, &paths).is_err());
+}
