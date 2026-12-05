@@ -774,3 +774,22 @@ fn inventory_repair_seeds_both_new_rows_when_git_only_changes_the_shard() {
         BTreeSet::from([format!("file:{en}"), format!("file:{zh}")])
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn repair_preserves_raw_reservations_and_file_ownership_in_each_document() {
+    use chrono_judge_ci::registration_document_additions;
+    use serde_json::json;
+    let existing = json!({"path": "known.md"});
+    let missing = json!({"path": "appendix.md"});
+    let paths = ["appendix.md".to_string()].into();
+    let root = json!({"reserved_files": [], "files": [existing]});
+    let mut repaired = root.clone();
+    repaired["files"].as_array_mut().unwrap().push(missing);
+    assert!(registration_document_additions(root.clone(), repaired.clone(), &paths).is_ok());
+    let mut changed_reservations = repaired.clone();
+    changed_reservations["reserved_files"] = json!([{"prefix": "volume/"}]);
+    assert!(registration_document_additions(root.clone(), changed_reservations, &paths).is_err());
+    repaired["files"].as_array_mut().unwrap().remove(0);
+    assert!(registration_document_additions(root, repaired, &paths).is_err());
+}

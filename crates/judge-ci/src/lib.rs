@@ -983,6 +983,46 @@ pub fn forward_file_registration(
     }
     Ok(missing)
 }
+/// Check the actual document before projections consume reservations or expand configuration edges.
+#[cfg(not(verus_keep_ghost))]
+pub fn registration_document_additions(
+    mut before: Value,
+    mut candidate: Value,
+    missing: &BTreeSet<String>,
+) -> Result<(), String> {
+    let files = |doc: &mut Value| -> Result<BTreeMap<String, Value>, String> {
+        let values = doc
+            .as_object_mut()
+            .ok_or("expected FILEMAP document")?
+            .remove("files")
+            .unwrap_or_else(|| Value::Array(vec![]));
+        let Value::Array(rows) = values else {
+            return Err("expected FILEMAP files array".into());
+        };
+        let mut by_path = BTreeMap::new();
+        for row in rows {
+            let path = text(&row, "path")?.to_owned();
+            if by_path.insert(path, row).is_some() {
+                return Err("duplicate file row".into());
+            }
+        }
+        Ok(by_path)
+    };
+    let old_rows = files(&mut before)?;
+    let mut new_rows = files(&mut candidate)?;
+    if before != candidate {
+        return Err("non-file FILEMAP declaration changed".into());
+    }
+    for (path, old_row) in old_rows {
+        if new_rows.remove(&path).as_ref() != Some(&old_row) {
+            return Err(format!("existing file row changed or moved: {path}"));
+        }
+    }
+    if let Some(path) = new_rows.keys().find(|path| !missing.contains(*path)) {
+        return Err(format!("added row was already registered: {path}"));
+    }
+    Ok(())
+}
 /// Include changed row identities even when only a FILEMAP shard changed in Git.
 #[cfg(not(verus_keep_ghost))]
 pub fn file_row_seeds(
@@ -1923,7 +1963,9 @@ fn inventory_profile(
         false,
         false,
     )?;
-    let repaired_files = if let Some(old) = &old {
+    let repaired_files = if let Some(old) =
+        old.as_ref().filter(|old| old.files.len() != old.tree.len())
+    {
         let repaired = forward_file_registration(
             base.ok_or("missing previous commit")?,
             &p.filemap,
@@ -1932,6 +1974,18 @@ fn inventory_profile(
             &new.tree,
             &new.filemap,
         )?;
+        if !repaired.is_empty() {
+            let previous = base.ok_or("missing previous commit")?;
+            for path in changed(&old.tree, &new.tree) {
+                let before = json(&at(reader, root, previous, &path)?)?;
+                let candidate = json(&at(reader, root, &req.candidate, &path)?)?;
+                registration_document_additions(before, candidate, &repaired).map_err(
+                    |reason| {
+                        format!("forward registration denied at {previous} in {path}: {reason}")
+                    },
+                )?;
+            }
+        }
         if !repaired.is_empty()
             && (old.registry != new.registry || old.policy.units != new.policy.units)
         {
