@@ -79,7 +79,7 @@ pub struct ProcessResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     output_limit_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    launch_original: Option<Value>,
+    pub(super) launch_original: Option<Value>,
 }
 
 #[cfg(not(verus_keep_ghost))]
