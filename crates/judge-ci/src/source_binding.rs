@@ -25,15 +25,18 @@ pub struct BindingMethod<'a, C> {
     pub output_limit_bytes: usize,
 }
 
-/// Only the installed runner's two source-observation invocations need the
-/// original stream for candidate binding alongside compiler contracts.
+/// Retain the original stdout for each registered native runner command.
 pub fn native_original(tool: &str, argv: &[String]) -> (needed: bool)
-    ensures needed == (tool@ == "chrono-harness"@ && argv.len() == 4
+    ensures needed == (tool@ == "chrono-harness"@ && argv.len() >= 4
         && argv@[0]@ == "native-source-v1"@
-        && (argv@[1]@ == "lean-check"@ || argv@[1]@ == "python-unittest"@)),
+        && ((argv.len() == 4 && (argv@[1]@ == "lean-check"@ || argv@[1]@ == "python-unittest"@))
+            || (argv.len() == 5 && (argv@[1]@ == "lake-config"@ || argv@[1]@ == "python-case"@))
+            || (argv.len() == 6 && argv@[1]@ == "lean-import"@))),
 {
-    equal_text(tool,"chrono-harness") && argv.len() == 4 && equal_text(argv[0].as_str(),"native-source-v1")
-        && (equal_text(argv[1].as_str(),"lean-check") || equal_text(argv[1].as_str(),"python-unittest"))
+    equal_text(tool,"chrono-harness") && argv.len() >= 4 && equal_text(argv[0].as_str(),"native-source-v1")
+        && ((argv.len() == 4 && (equal_text(argv[1].as_str(),"lean-check") || equal_text(argv[1].as_str(),"python-unittest")))
+            || (argv.len() == 5 && (equal_text(argv[1].as_str(),"lake-config") || equal_text(argv[1].as_str(),"python-case")))
+            || (argv.len() == 6 && equal_text(argv[1].as_str(),"lean-import")))
 }
 
 pub fn compiler_outputs<C, E>(prepared: Result<(), E>, methods: &[BindingMethod<C>])
