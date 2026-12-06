@@ -251,14 +251,7 @@ fn at(reader: &Reader, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, St
 }
 #[cfg(not(verus_keep_ghost))]
 fn tree(reader: &Reader, root: &Path, oid: &str) -> Result<InventoryTree, String> {
-    reader
-        .tree(root, oid)?
-        .into_iter()
-        .map(|(path, entry)| {
-            let value = entry.into_inventory(&path)?;
-            Ok((path, value))
-        })
-        .collect()
+    scheduling_git::inventory(reader.tree(root, oid)?)
 }
 /// Validate a declared alias against this commit's flat tree inventory.
 #[cfg(not(verus_keep_ghost))]
@@ -1515,8 +1508,8 @@ pub fn full_scheduling_requirements(
     candidate: &str,
 ) -> Result<Value, String> {
     let inputs = scheduling_git::read(root, profile, base, candidate)?;
-    let previous = inputs.previous.values;
-    let candidate_documents = inputs.candidate.values;
+    let previous = &inputs.previous.values;
+    let candidate_documents = &inputs.candidate.values;
     let config = candidate_documents
         .get(&inputs.candidate.effective_path)
         .ok_or("missing effective configuration in candidate snapshot")?;
@@ -1545,6 +1538,14 @@ pub fn full_scheduling_requirements(
             &object!({"config":profile,"base":base,"candidate":candidate,"scheduling":true}),
         )?;
     impact.require_valid("blocked full scheduling obligations")?;
+    // Routes asks the registration judge for retirement decisions using documents alone.
+    // Keep the original snapshots for transition authentication, then materialize each route view.
+    let project =
+        |operation: &str, input: &Value| query.read("chrono-judge-registration", operation, input);
+    let previous =
+        scheduling_git::route_documents(inputs.previous, inputs.previous_tree.as_ref(), project)?;
+    let candidate_documents =
+        scheduling_git::route_documents(inputs.candidate, inputs.candidate_tree.as_ref(), project)?;
     let selected = query.read("chrono-judge-routes", "global-selection", &object!({
         "config":profile,"base":previous,"candidate":candidate_documents,"tests":impact.tests,"retired_tests":impact.retired_tests
     }))?;

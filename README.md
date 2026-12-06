@@ -33,9 +33,9 @@ A scoped host using this release installs chrono-judge-registration v0.1.27 to p
 
 书库分片可以登记项目操作，并用 `unit_tests` 把同一分片的计划分配到独立 CI 配方的 `policy.units`。CI 分别从基线和候选读取文件、项目和配方，再用各端点的登记结果调度、执行和收集。单元增减成员时，仅此项变化涉及的计划进入选测。单元改换报告路径时，新旧报告的全部生产者进入选测。
 
-A root FILEMAP with `reserved_files` opts scoped CI into the installed registration judge’s `filemap-tree-view-v1`. Each call receives that endpoint’s fixed Git paths and modes. Concrete rows feed inventory and their declared edges feed test and route selection. When a delta touches a reserved file, CI requires the same `reserved_files` in both commits. The registration owner can merge an empty reservation first, then a later change can add the matching file.
+For scoped CI and full-schedule route selection, a root FILEMAP with `reserved_files` uses the installed registration judge’s `filemap-tree-view-v1`. Each call receives that endpoint’s fixed Git paths and modes. Concrete rows feed inventory and their declared edges feed test and route selection. When a delta touches a reserved file, CI requires the same `reserved_files` in both commits. The registration owner can merge an empty reservation first, then a later change can add the matching file.
 
-根 FILEMAP 声明 `reserved_files` 时，scoped CI 调用已安装的登记判官 `filemap-tree-view-v1`，传入该端点的固定 Git 路径及模式。展开的文件行进入清单，其声明的边用于选测和路由。DELTA 涉及预留文件时，CI 要求两个提交的 `reserved_files` 一致。登记所有者可先合入尚无对应文件的预留声明，再通过后续变更新增匹配的文件。
+根 FILEMAP 声明 `reserved_files` 时，scoped CI 和全量调度的路由选择调用已安装的登记判官 `filemap-tree-view-v1`，传入该端点的固定 Git 路径及模式。展开的文件行进入清单，其声明的边用于选测和路由。DELTA 涉及预留文件时，CI 要求两个提交的 `reserved_files` 一致。登记所有者可先合入尚无对应文件的预留声明，再通过后续变更新增匹配的文件。
 
 scoped CI 遇到 schema 2 的项目登记时，通过 `chrono-judge-projects check-pairs-v1` 核对变更涉及的项目或脚本。宿主在工具登记中声明 `chrono-judge-projects` 时按其 `program` 启动，否则从 PATH 解析。调用使用当前配置登记的时间和输出上限。宿主从本仓 mise 配置所列的固定发行安装项目判官。
 
