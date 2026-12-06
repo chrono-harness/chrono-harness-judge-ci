@@ -28,6 +28,8 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/.chrono-harness/bin:$PATH"
           chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 180-verified-promotion --path "$work" > "$RUNNER_TEMP/birth.json"
           cd "$work"
+          CHRONO_CI_FIXED_COMPONENTS=0 sh .chrono-harness/ci/install.sh
+          .chrono-harness/bin/chrono-harness check --unit admission > "$RUNNER_TEMP/base-check.txt"
           git merge --ff-only 2dd08dcdfc2a437bff238f589d888cf473c82b8d
           sh .chrono-harness/ci/install.sh
           .chrono-harness/bin/chrono-ci verify --host-root . --config .chrono-harness/ci/units.json
@@ -43,6 +45,7 @@ jobs:
           name: ci180-origin
           path: |
             ${{ runner.temp }}/registered-origin.txt
+            ${{ runner.temp }}/base-check.txt
             ${{ runner.temp }}/birth.json
             ${{ runner.temp }}/check.json
           retention-days: 1
