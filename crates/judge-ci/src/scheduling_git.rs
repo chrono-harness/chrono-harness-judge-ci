@@ -225,7 +225,44 @@ impl FilemapReservations {
 pub(crate) struct Inputs {
     pub(crate) previous: Snapshot,
     pub(crate) candidate: Snapshot,
+    pub(crate) previous_tree: Option<InventoryTree>,
+    pub(crate) candidate_tree: Option<InventoryTree>,
     pub(crate) observation: Value,
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn route_documents(
+    mut snapshot: Snapshot,
+    tree: Option<&InventoryTree>,
+    read: impl FnOnce(&str, &Value) -> Result<FilemapView, String>,
+) -> Result<BTreeMap<String, Value>, String> {
+    if let Some(tree) = tree {
+        let registries = &snapshot.values[&snapshot.effective_path]["registries"];
+        let path = registries["filemap"]
+            .as_str()
+            .ok_or("missing registered FILEMAP path")?
+            .to_owned();
+        let projects = registries["projects"]
+            .as_str()
+            .ok_or("missing registered projects path")?;
+        let (_, reservations) =
+            project_filemap(&path, projects, None, &snapshot.values, tree, read)?;
+        reservations
+            .ok_or("missing projected FILEMAP reservations")?
+            .project_registration(&path, &mut snapshot);
+    }
+    Ok(snapshot.values)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn inventory(entries: BTreeMap<String, Entry>) -> Result<InventoryTree, String> {
+    entries
+        .into_iter()
+        .map(|(path, entry)| {
+            let value = entry.into_inventory(&path)?;
+            Ok((path, value))
+        })
+        .collect()
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -287,8 +324,31 @@ pub(crate) fn collect(
             json!({"op":"registry-snapshot","endpoint":endpoint}),
         )
     };
-    let previous = snapshot("base")?;
-    let candidate = snapshot("candidate")?;
+    let previous: Snapshot = snapshot("base")?;
+    let candidate: Snapshot = snapshot("candidate")?;
+    let mut reserved_tree = |side: &str,
+                             snapshot: &Snapshot|
+     -> Result<Option<InventoryTree>, String> {
+        let config = snapshot
+            .values
+            .get(&snapshot.effective_path)
+            .ok_or("missing effective registration config")?;
+        let reserved = config["registries"]["filemap"]
+            .as_str()
+            .and_then(|path| snapshot.values.get(path))
+            .is_some_and(|root| root.get("reserved_files").is_some());
+        if !reserved {
+            return Ok(None);
+        }
+        let entries: BTreeMap<String, Entry> = exchange(
+            &mut input,
+            &mut output,
+            json!({"op":"tree-entries","endpoint":side,"retain_output_modes":side == "candidate"}),
+        )?;
+        inventory(entries).map(Some)
+    };
+    let previous_tree = reserved_tree("base", &previous)?;
+    let candidate_tree = reserved_tree("candidate", &candidate)?;
     exchange::<()>(&mut input, &mut output, verify)?;
     let observation: Value = exchange(&mut input, &mut output, json!({"op":"observation"}))?;
     drop(input);
@@ -299,6 +359,8 @@ pub(crate) fn collect(
     Ok(Inputs {
         previous,
         candidate,
+        previous_tree,
+        candidate_tree,
         observation,
     })
 }

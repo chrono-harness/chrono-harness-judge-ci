@@ -141,6 +141,95 @@ fn scheduling_reads_fixed_snapshots_and_preserves_the_first_git_error() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn full_route_selection_projects_each_original_registry_against_its_own_tree() {
+    use serde_json::{Value, json};
+    let path = "map.json";
+    let proof = "proof/Solution.lean";
+    let declaration = json!({"selector":{"path":proof}});
+    let snapshot = json!({"effective_path":"cfg","values":{
+        "cfg":{"registries":{"filemap":path,"projects":"projects.json"}},
+        (path):{"files":[],"reserved_files":[declaration]},"projects.json":{},
+        "filemap.paper.json":{"files":[]}
+    }});
+    let replies = [
+        json!({"bound":true}),
+        Value::Null,
+        json!("before"),
+        json!("after"),
+        snapshot.clone(),
+        snapshot.clone(),
+        json!({}),
+        json!({(proof):{"mode":"100644","kind":"blob","oid":"0123456789abcdef0123456789abcdef01234567"}}),
+        Value::Null,
+        json!({"processes":[]}),
+    ];
+    let wire = replies.map(|r| format!("{}\n", json!({"Ok":r}))).concat();
+    let mut sent = Vec::new();
+    let inputs = scheduling_git::collect(&mut sent, wire.as_bytes(), "cfg", "a", "b").unwrap();
+    let tree_queries: Vec<Value> = std::str::from_utf8(&sent)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|q| q["op"] == "tree-entries")
+        .collect();
+    assert_eq!(
+        tree_queries,
+        vec![
+            json!({"op":"tree-entries","endpoint":"base","retain_output_modes":false}),
+            json!({"op":"tree-entries","endpoint":"candidate","retain_output_modes":true}),
+        ]
+    );
+    for (endpoint, tree, tracked) in [
+        (inputs.previous, inputs.previous_tree, false),
+        (inputs.candidate, inputs.candidate_tree, true),
+    ] {
+        assert_eq!(
+            endpoint.values[path]["reserved_files"],
+            json!([declaration])
+        );
+        let docs = scheduling_git::route_documents(endpoint, tree.as_ref(), |op, query| {
+            assert_eq!(op, "filemap-tree-view-v1");
+            assert_eq!(
+                query["tree"],
+                if tracked {
+                    json!({(proof):"100644"})
+                } else {
+                    json!({})
+                }
+            );
+            assert_eq!(query["documents"], snapshot["values"]);
+            let (files, origins) = if tracked {
+                (
+                    json!([{"path":proof}]),
+                    json!({(proof):{"path":path,"pointer":"/reserved_files/0"}}),
+                )
+            } else {
+                (json!([]), json!({}))
+            };
+            Ok(serde_json::from_value(
+                json!({"filemap":{"files":files},"projects":{},"file_origins":origins}),
+            )
+            .unwrap())
+        })
+        .unwrap();
+        assert!(docs[path].get("reserved_files").is_none());
+        assert_eq!(
+            docs[path]["files"],
+            if tracked {
+                json!([{"path":proof}])
+            } else {
+                json!([])
+            }
+        );
+        assert_eq!(
+            docs["filemap.paper.json"],
+            snapshot["values"]["filemap.paper.json"]
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn inventory_resolves_only_the_selected_judge_table_and_declared_check_operations() {
     use scheduling_git::{Snapshot, registered_check_nodes};
     use serde_json::json;
