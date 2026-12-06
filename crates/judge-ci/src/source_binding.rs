@@ -1,4 +1,8 @@
 //! CI submits the methods and original receipt to the same fixed candidate Git reader.
+#[cfg(verus_keep_ghost)]
+use super::verified_text::equal_text;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_collection::verified_text::equal_text;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     route_wire::{Operation, Receipt},
@@ -10,10 +14,6 @@ use serde_json::{Value, json};
 #[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 use vstd::{hash_set::StringHashSet, prelude::*};
-#[cfg(verus_keep_ghost)]
-use super::verified_text::equal_text;
-#[cfg(not(verus_keep_ghost))]
-use crate::verified_collection::verified_text::equal_text;
 
 verus! {
 /// These are the exact methods submitted to the candidate reader.
@@ -92,9 +92,11 @@ impl<'a> Binding<'a> {
             json!({"op":"prepare-output-binding","methods":methods,"registry":registry}),
         );
         let compiler_outputs = compiler_outputs(prepared, &methods)?;
-        let native_outputs = operations.iter()
-            .filter(|step| native_original(&step.method.tool,&step.method.argv))
-            .map(|step| step.method.operation.clone()).collect();
+        let native_outputs = operations
+            .iter()
+            .filter(|step| native_original(&step.method.tool, &step.method.argv))
+            .map(|step| step.method.operation.clone())
+            .collect();
         Ok(Self {
             native_outputs,
             reader,
