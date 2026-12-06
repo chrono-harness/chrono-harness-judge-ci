@@ -54,6 +54,64 @@ pub(super) struct Results {
     pub tests: BTreeMap<String, String>,
 }
 
+/// Publish the project's original result only after its process and receipt match the execution.
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn retained_result(
+    root: &Path,
+    operation: &Operation,
+    receipt: &Receipt,
+) -> Result<Value, String> {
+    use crate::originals::{read_bounded, with_originals};
+    use serde_json::json;
+
+    let launch = receipt
+        .process
+        .launch_original
+        .as_ref()
+        .and_then(|original| original["path"].as_str())
+        .and_then(|path| path.strip_suffix("/launch.json"))
+        .ok_or("execution receipt has no retained launch")?;
+    let path = format!("{launch}/result.json");
+    let raw = read_bounded(root, &path, 64 * 1024 * 1024)?;
+    let result: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
+    if result["schema"] != "chrono-project-operation-result/v1"
+        || result["operation"] != operation.operation
+        || result["status"] != operation.status
+        || result["error"] != json!(operation.error)
+    {
+        return Err(format!(
+            "retained result differs from operation {}",
+            operation.operation
+        ));
+    }
+    let mut saved = result["receipt"].clone();
+    let total = receipt
+        .process
+        .stdout_bytes
+        .len()
+        .checked_add(receipt.process.stderr_bytes.len())
+        .and_then(|size| size.checked_add(1024 * 1024))
+        .ok_or("retained operation length overflow")? as u64;
+    let mut remaining = total;
+    saved["process"] = with_originals(
+        root,
+        json!({"operation":"restore-scoped-process","process":saved["process"],"limit":total}),
+        |original| {
+            let bytes = read_bounded(root, &original.path, remaining)?;
+            remaining -= bytes.len() as u64;
+            Ok(bytes)
+        },
+    )?;
+    let saved: Receipt = serde_json::from_value(saved).map_err(|error| error.to_string())?;
+    if crate::codec::digest(&saved)? != crate::codec::digest(receipt)? {
+        return Err(format!(
+            "retained receipt differs from operation {}",
+            operation.operation
+        ));
+    }
+    Ok(json!({"path":path,"sha256":crate::files::sha256(&raw),"length":raw.len()}))
+}
+
 #[cfg(not(verus_keep_ghost))]
 impl Results {
     fn validate(&self, plan: &Execution) -> Result<(), String> {
@@ -320,6 +378,13 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+
+/// Unit reports retain their portable collection contract. Global reports can select local originals.
+pub fn retained_global(selected: bool, scoped: bool) -> (retained: bool)
+    ensures retained == (selected && !scoped),
+{
+    selected && !scoped
+}
 
 pub enum ReplyGap<'a> {
     Receipt(&'a str, bool),

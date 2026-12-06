@@ -17,7 +17,7 @@ use result_types::{CheckResult, Status};
 pub mod reply_validation;
 #[cfg(not(verus_keep_ghost))]
 pub mod reply_validation {
-    pub use crate::project_execution::{ReplyGap, needs_receipt, reply_gap};
+    pub use crate::project_execution::{ReplyGap, needs_receipt, reply_gap, retained_global};
 }
 
 #[cfg(verus_keep_ghost)]
