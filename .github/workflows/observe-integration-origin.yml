@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: bee550ae738b67ec0e31ce8463c6dae685188669
+          ref: 8a88342460dadae71afaccc9eb0027e7341de929
           fetch-depth: 0
           persist-credentials: false
       - uses: $/.chrono-harness/ci/fixed-components
@@ -28,7 +28,7 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/.chrono-harness/bin:$PATH"
           chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 180-verified-promotion --path "$work" > "$RUNNER_TEMP/birth.json"
           cd "$work"
-          git merge --ff-only 17c48bcc6bd45ef0599e26215ccec1eef871cc33
+          git merge --ff-only 2dd08dcdfc2a437bff238f589d888cf473c82b8d
           sh .chrono-harness/ci/install.sh
           .chrono-harness/bin/chrono-ci verify --host-root . --config .chrono-harness/ci/units.json
           rc=0
