@@ -367,6 +367,11 @@ fn native_source_stdout_requires_the_registered_runner_and_evidence_kind() {
     proof {
         reveal_strlit("chrono-harness"); reveal_strlit("other"); reveal_strlit("lean-check");
         reveal_strlit("python-unittest");
+        reveal_strlit("python-case"); reveal_strlit("lake-config"); reveal_strlit("lean-import");
+        assert("python-case"@.len() != "lean-check"@.len());
+        assert("python-case"@.len() != "python-unittest"@.len());
+        assert("lean-import"@.len() != "lake-config"@.len() || "lean-import"@[1] != "lake-config"@[1]);
+        assert("lean-import"@ != "lake-config"@ && "lean-import"@[0] != "python-case"@[0]);
         assert("other"@.len() != "chrono-harness"@.len());
         assert("other"@.len() != "python-unittest"@.len());
         assert("other"@.len() != "lean-check"@.len());
@@ -379,6 +384,19 @@ fn native_source_stdout_requires_the_registered_runner_and_evidence_kind() {
     expect(native_original("chrono-harness",&args));
     args.set(1,"other".to_string());
     expect(!native_original("chrono-harness",&args));
+    args.set(1,"python-case".to_string());
+    expect(!native_original("chrono-harness",&args));
+    args.push("Smoke.test_read".to_string());
+    expect(native_original("chrono-harness",&args));
+    args.set(1,"lake-config".to_string());
+    expect(native_original("chrono-harness",&args));
+    args.set(1,"lean-import".to_string());
+    expect(!native_original("chrono-harness",&args));
+    args.push("Consumer".to_string());
+    expect(native_original("chrono-harness",&args));
+    expect(!native_original("other",&args));
+    args.pop();
+    args.pop();
     args.pop();
     expect(!native_original("chrono-harness",&args));
 }
