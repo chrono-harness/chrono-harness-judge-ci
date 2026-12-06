@@ -2508,6 +2508,7 @@ fn evaluate(
         } else {
             None
         };
+        let report_limit = p.collection_limits.clone().unwrap_or_default().report_bytes;
         for result in outcome.executed.iter().chain(&outcome.blocked) {
             let row = verified_collection::operation_result_with_sources(
                 result.operation.as_str(),
@@ -2526,8 +2527,12 @@ fn evaluate(
             ));
             if let Some(receipt) = &result.receipt {
                 if retained_results {
-                    let original =
-                        project_execution::retained_result(&req.host_root, result, receipt)?;
+                    let original = project_execution::retained_result(
+                        &req.host_root,
+                        result,
+                        receipt,
+                        report_limit,
+                    )?;
                     executed
                         .push(object!({"operation":result.operation,"result_original":original}));
                     continue;

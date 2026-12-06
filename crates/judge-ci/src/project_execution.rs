@@ -60,6 +60,7 @@ pub(super) fn retained_result(
     root: &Path,
     operation: &Operation,
     receipt: &Receipt,
+    report_limit: u64,
 ) -> Result<Value, String> {
     use crate::originals::{read_bounded, with_originals};
     use serde_json::json;
@@ -72,7 +73,7 @@ pub(super) fn retained_result(
         .and_then(|path| path.strip_suffix("/launch.json"))
         .ok_or("execution receipt has no retained launch")?;
     let path = format!("{launch}/result.json");
-    let raw = read_bounded(root, &path, 64 * 1024 * 1024)?;
+    let raw = read_bounded(root, &path, report_limit)?;
     let result: Value = serde_json::from_slice(&raw).map_err(|error| error.to_string())?;
     if result["schema"] != "chrono-project-operation-result/v1"
         || result["operation"] != operation.operation
@@ -85,17 +86,11 @@ pub(super) fn retained_result(
         ));
     }
     let mut saved = result["receipt"].clone();
-    let total = receipt
-        .process
-        .stdout_bytes
-        .len()
-        .checked_add(receipt.process.stderr_bytes.len())
-        .and_then(|size| size.checked_add(1024 * 1024))
-        .ok_or("retained operation length overflow")? as u64;
-    let mut remaining = total;
+    let stream_limit = report_limit - raw.len() as u64;
+    let mut remaining = stream_limit;
     saved["process"] = with_originals(
         root,
-        json!({"operation":"restore-scoped-process","process":saved["process"],"limit":total}),
+        json!({"operation":"restore-scoped-process","process":saved["process"],"limit":stream_limit}),
         |original| {
             let bytes = read_bounded(root, &original.path, remaining)?;
             remaining -= bytes.len() as u64;
