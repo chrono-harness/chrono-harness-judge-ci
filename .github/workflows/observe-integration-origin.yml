@@ -30,7 +30,7 @@ jobs:
           cd "$work"
           CHRONO_CI_FIXED_COMPONENTS=0 sh .chrono-harness/ci/install.sh
           .chrono-harness/bin/chrono-harness check --unit admission > "$RUNNER_TEMP/base-check.txt"
-          git merge --ff-only 2dd08dcdfc2a437bff238f589d888cf473c82b8d
+          git merge --ff-only 269fb296309cfaaf79f9ad16b253706a55e681d2
           sh .chrono-harness/ci/install.sh
           .chrono-harness/bin/chrono-ci verify --host-root . --config .chrono-harness/ci/units.json
           rc=0
