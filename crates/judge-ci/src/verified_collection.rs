@@ -33,7 +33,7 @@ pub mod file_counts {
 pub mod output_contracts;
 #[cfg(not(verus_keep_ghost))]
 pub mod output_contracts {
-    pub use crate::source_binding::{BindingMethod, compiler_outputs};
+    pub use crate::source_binding::{BindingMethod, compiler_outputs, native_original};
 }
 
 #[cfg(verus_keep_ghost)]

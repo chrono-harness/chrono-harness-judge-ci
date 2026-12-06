@@ -361,6 +361,28 @@ fn text_comparison_preserves_exact_utf8_contents() {
     expect(!equal_text("编译", "编码"));
 }
 
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn native_source_stdout_requires_the_registered_runner_and_evidence_kind() {
+    use policy::output_contracts::native_original;
+    proof {
+        reveal_strlit("chrono-harness"); reveal_strlit("other"); reveal_strlit("lean-check");
+        reveal_strlit("python-unittest");
+        assert("other"@.len() != "chrono-harness"@.len());
+        assert("other"@.len() != "python-unittest"@.len());
+        assert("other"@.len() != "lean-check"@.len());
+    }
+    let mut args = vec!["native-source-v1".to_string(),"lean-check".to_string(),
+        "Source.lean".to_string(),"known.json".to_string()];
+    expect(native_original("chrono-harness",&args));
+    expect(!native_original("other",&args));
+    args.set(1,"python-unittest".to_string());
+    expect(native_original("chrono-harness",&args));
+    args.set(1,"other".to_string());
+    expect(!native_original("chrono-harness",&args));
+    args.pop();
+    expect(!native_original("chrono-harness",&args));
+}
+
 /// Independently answer one query by reading the submitted methods from the end.
 fn compare_compiler_output<C>(methods: &[policy::output_contracts::BindingMethod<C>], query: &str) {
     use policy::output_contracts::compiler_outputs;
