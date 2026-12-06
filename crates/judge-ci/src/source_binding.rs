@@ -1,4 +1,8 @@
 //! CI submits the methods and original receipt to the same fixed candidate Git reader.
+#[cfg(verus_keep_ghost)]
+use super::verified_text::equal_text;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_collection::verified_text::equal_text;
 #[cfg(not(verus_keep_ghost))]
 use crate::{
     route_wire::{Operation, Receipt},
@@ -19,6 +23,17 @@ pub struct BindingMethod<'a, C> {
     pub argv: &'a [String],
     pub output_contract: Option<&'a C>,
     pub output_limit_bytes: usize,
+}
+
+/// Only the installed runner's two source-observation invocations need the
+/// original stream for candidate binding alongside compiler contracts.
+pub fn native_original(tool: &str, argv: &[String]) -> (needed: bool)
+    ensures needed == (tool@ == "chrono-harness"@ && argv.len() == 4
+        && argv@[0]@ == "native-source-v1"@
+        && (argv@[1]@ == "lean-check"@ || argv@[1]@ == "python-unittest"@)),
+{
+    equal_text(tool,"chrono-harness") && argv.len() == 4 && equal_text(argv[0].as_str(),"native-source-v1")
+        && (equal_text(argv[1].as_str(),"lean-check") || equal_text(argv[1].as_str(),"python-unittest"))
 }
 
 pub fn compiler_outputs<C, E>(prepared: Result<(), E>, methods: &[BindingMethod<C>])
@@ -52,6 +67,7 @@ pub(super) struct Binding<'a> {
     reader: &'a Reader,
     root: &'a Path,
     compiler_outputs: StringHashSet,
+    native_outputs: std::collections::BTreeSet<String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -76,7 +92,13 @@ impl<'a> Binding<'a> {
             json!({"op":"prepare-output-binding","methods":methods,"registry":registry}),
         );
         let compiler_outputs = compiler_outputs(prepared, &methods)?;
+        let native_outputs = operations
+            .iter()
+            .filter(|step| native_original(&step.method.tool, &step.method.argv))
+            .map(|step| step.method.operation.clone())
+            .collect();
         Ok(Self {
+            native_outputs,
             reader,
             root,
             compiler_outputs,
@@ -95,7 +117,7 @@ impl<'a> Binding<'a> {
     ) -> Result<(), String> {
         let original = binding_original(
             state,
-            self.requires_compiler_output(operation),
+            self.requires_compiler_output(operation) || self.native_outputs.contains(operation),
             receipt.map(|r| (r, r.process.stdout_bytes.as_slice())),
         )
         .map(|(r, stdout)| {
