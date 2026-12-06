@@ -1,0 +1,49 @@
+name: Observe the registered stable-promotion worktree
+on:
+  push:
+    branches: [feature/180-observe-stable-promotion]
+permissions:
+  contents: read
+jobs:
+  observe:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: bee550ae738b67ec0e31ce8463c6dae685188669
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: $/.chrono-harness/ci/fixed-components
+      - run: sh .chrono-harness/ci/install.sh
+      - name: Create registered integration worktree and prepare its actual inputs
+        env:
+          CHRONO_CHECK_SOURCE: local
+          MISE_TRUSTED_CONFIG_PATHS: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/ci-180"
+          git fetch origin refs/heads/integration/180-verified-promotion:refs/remotes/origin/integration/180-verified-promotion
+          if git show-ref --verify --quiet refs/heads/integration/180-verified-promotion; then exit 1; fi
+          export PATH="$GITHUB_WORKSPACE/.chrono-harness/bin:$PATH"
+          chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 180-verified-promotion --path "$work" > "$RUNNER_TEMP/birth.json"
+          cd "$work"
+          git merge --ff-only 17c48bcc6bd45ef0599e26215ccec1eef871cc33
+          sh .chrono-harness/ci/install.sh
+          .chrono-harness/bin/chrono-ci verify --host-root . --config .chrono-harness/ci/units.json
+          rc=0
+          .chrono-harness/bin/chrono-harness check --unit admission > "$RUNNER_TEMP/check.json" || rc=$?
+          if [[ -s .chrono-harness/state/local/context.json ]]; then
+            .chrono-harness/bin/chrono-ci worktree-origin --context .chrono-harness/state/local/context.json | tee "$RUNNER_TEMP/registered-origin.txt"
+          fi
+          exit "$rc"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ci180-origin
+          path: |
+            ${{ runner.temp }}/registered-origin.txt
+            ${{ runner.temp }}/birth.json
+            ${{ runner.temp }}/check.json
+          retention-days: 1
+          if-no-files-found: warn
