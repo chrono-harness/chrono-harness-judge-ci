@@ -114,10 +114,19 @@ impl Default for CollectionLimits {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub enum GlobalExecutionEvidence {
+    #[serde(rename = "retained-results/v1")]
+    RetainedResults,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 #[cfg(not(verus_keep_ghost))]
 pub struct Policy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub global_execution_evidence: Option<GlobalExecutionEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_diagnostics: Option<ExecutionDiagnostics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2467,6 +2476,10 @@ fn evaluate(
     }];
     let mut executed = vec![];
     let mut operation_state = None;
+    let retained_results = project_execution::retained_global(
+        p.global_execution_evidence.is_some(),
+        req.scope.is_some(),
+    );
     for reason in &blocked {
         results.push(CheckResult {
             id: format!("ci.blocked.{}", results.len()),
@@ -2484,11 +2497,12 @@ fn evaluate(
             &plan.operations,
             &new.filemap,
         )?;
-        let compact = if outcome
-            .executed
-            .iter()
-            .chain(&outcome.blocked)
-            .any(|row| row.receipt.is_some())
+        let compact = if !retained_results
+            && outcome
+                .executed
+                .iter()
+                .chain(&outcome.blocked)
+                .any(|row| row.receipt.is_some())
         {
             Some(crate::storage::Storage::open(&req.host_root)?)
         } else {
@@ -2511,6 +2525,13 @@ fn evaluate(
                 binding.requires_compiler_output(&result.operation),
             ));
             if let Some(receipt) = &result.receipt {
+                if retained_results {
+                    let original =
+                        project_execution::retained_result(&req.host_root, result, receipt)?;
+                    executed
+                        .push(object!({"operation":result.operation,"result_original":original}));
+                    continue;
+                }
                 let mut original = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
                 original["process"] = compact
                     .as_ref()
@@ -2576,6 +2597,10 @@ fn evaluate(
     };
     units::decorate(req, &new, &global_selected, &mut response.evidence)?;
     response.evidence["operation_state"] = object!(operation_state);
+    if retained_results {
+        response.evidence["execution_evidence_schema"] =
+            object!("chrono-ci-executions/retained-results-v1");
+    }
     Ok(response)
 }
 

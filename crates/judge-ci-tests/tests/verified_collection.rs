@@ -452,6 +452,15 @@ fn compiler_queries_read_any_matching_contract_after_successful_preparation() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn retained_global_execution_reports_require_an_unscoped_opt_in() {
+    use policy::reply_validation::retained_global;
+    expect(retained_global(true, false));
+    expect(!retained_global(false, false));
+    expect(!retained_global(true, true));
+    expect(!retained_global(false, true));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn required_results_take_precedence_only_in_a_bound_execution_reply() {
     use policy::reply_validation::{needs_receipt, reply_gap, ReplyGap};
     proof { reveal_strlit("blocked"); reveal_strlit("passed");
