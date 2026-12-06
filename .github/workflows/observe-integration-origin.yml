@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 7e077ca39d6298482fb1b283e9dc8ea085ae03cc
+          ref: 862dbd779a8e875e5b9ad152a1b258239bd35ce4
           fetch-depth: 0
           persist-credentials: false
       - uses: $/.chrono-harness/ci/fixed-components
@@ -28,7 +28,7 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/.chrono-harness/bin:$PATH"
           chrono-worktree start --host-root "$PWD" --config .chrono-harness/worktree.json --kind integration --name 173-full-route-reservations --path "$work" > "$RUNNER_TEMP/birth.json"
           cd "$work"
-          git merge --ff-only bc2ebe2c34f3e524217c3849c0b05a3c8e8e7cba
+          git merge --ff-only fdb729fae007d5187717a747b4c74bc7d60cb671
           sh .chrono-harness/ci/install.sh
           rc=0
           .chrono-harness/bin/chrono-harness check --unit admission > "$RUNNER_TEMP/check.json" || rc=$?
