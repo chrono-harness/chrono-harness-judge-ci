@@ -97,4 +97,4 @@ CI 的 Rust 产品及测试清单不再依赖 registration 源码。历史 Rust 
 
 限定范围的调度和收集读取 routes v2 计划。超过 9007199254740991 的操作超时在计划、工具观察与回执中采用十进制字符串，重读时恢复完整 u64，校验由已安装的 routes 执行。
 
-在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `python3 spec/query.py list judge-ci` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
+在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `mise exec -- chrono-spec list judge-ci` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
