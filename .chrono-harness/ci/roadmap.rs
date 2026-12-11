@@ -46,7 +46,10 @@ mod native {
     }
 
     fn commit_oid(sha: &str) -> bool {
-        sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        sha.len() == 40
+            && sha
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             && !sha.bytes().all(|b| b == b'0')
     }
 
@@ -60,8 +63,7 @@ mod native {
                 continue;
             };
             let sha = reference.strip_suffix('\n')?;
-            if !commit_oid(sha) || used.is_some_and(|other| other != sha)
-            {
+            if !commit_oid(sha) || used.is_some_and(|other| other != sha) {
                 return None;
             }
             used = Some(sha);
@@ -75,11 +77,21 @@ mod native {
     fn release_verifier_requires_one_pinned_revision() {
         let workflow = deployed_roadmap();
         let prefix = "        uses: chrono-harness/chrono-harness-host-release@";
-        let original = workflow.lines().find_map(|line| line.strip_prefix(prefix)).unwrap();
-        let alternative = if original.starts_with('a') { "b".repeat(40) } else { "a".repeat(40) };
+        let original = workflow
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap();
+        let alternative = if original.starts_with('a') {
+            "b".repeat(40)
+        } else {
+            "a".repeat(40)
+        };
         let fixed = workflow.replace(original, &"c".repeat(40));
         let all = workflow.replace(original, &alternative);
-        assert_eq!(pinned_release_verifier(&fixed), pinned_release_verifier(&all));
+        assert_eq!(
+            pinned_release_verifier(&fixed),
+            pinned_release_verifier(&all)
+        );
         let one = fixed.replacen(&"c".repeat(40), &alternative, 1);
         assert!(pinned_release_verifier(&one).is_none());
         assert!(pinned_release_verifier(&workflow.replace(original, "stable")).is_none());
@@ -90,7 +102,11 @@ mod native {
         workflow: &'a [Value],
         checkout: bool,
     ) -> Option<(&'a str, &'a str)> {
-        let repository = if checkout { "actions/checkout" } else { "chrono-harness/chrono-harness-host-release" };
+        let repository = if checkout {
+            "actions/checkout"
+        } else {
+            "chrono-harness/chrono-harness-host-release"
+        };
         let mut matched = None;
         for item in workflow {
             let name = item.as_str()?;
@@ -107,7 +123,11 @@ mod native {
                 || !reference
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
-                || (if commit_oid(reference) { reference != sha } else { entry["ref"].as_str() != Some(reference) })
+                || (if commit_oid(reference) {
+                    reference != sha
+                } else {
+                    entry["ref"].as_str() != Some(reference)
+                })
                 || entry
                     .get("hostname")
                     .is_some_and(|v| v.as_str() != Some("github.com"))
