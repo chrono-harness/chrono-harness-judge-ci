@@ -63,6 +63,14 @@ jobs:
     if: always() && (needs.source.outputs.sha != '' || needs.pr-source.outputs.sha != '')
     runs-on: macos-15
     steps:
+      - name: Read the launcher from the workflow revision
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow
+          sparse-checkout: .github/landed_report.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Install the pinned landing report reader
         id: report-reader
         uses: chrono-harness/chrono-harness-ci@component-actions/stable
@@ -112,7 +120,7 @@ jobs:
           REPORT_READER: ${{ steps.report-reader.outputs.executable }}
           BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
           CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
-        run: '"$REPORT_READER" landed-report "$BASE" "$CANDIDATE" --runner .chrono-harness/bin/chrono-harness --upload-prefix host'
+        run: python3 ../workflow/.github/landed_report.py "$BASE" "$CANDIDATE"
       - name: Preserve the landed check and its original operations
         if: always()
         uses: actions/upload-artifact@v7.0.2
