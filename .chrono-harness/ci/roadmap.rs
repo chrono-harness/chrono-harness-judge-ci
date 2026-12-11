@@ -4,6 +4,21 @@ use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+mod roadmap_lock {
+    use super::*;
+
+    verus! {
+    pub fn roadmap_action(checkout: bool, owner_id: u64, repo_id: u64) -> (accepted: bool)
+        ensures accepted == (if checkout { owner_id == 44036562 && repo_id == 197814629 }
+                              else { owner_id == 359866493 && repo_id == 1467658410 }),
+    {
+        if checkout { owner_id == 44036562 && repo_id == 197814629 }
+        else { owner_id == 359866493 && repo_id == 1467658410 }
+    }
+    }
+}
+use roadmap_lock::roadmap_action;
+
 verus! {
 pub fn deployed_ci_installer() -> (source: &'static str) {
     include_str!("../../.chrono-harness/ci/install.sh")
@@ -17,13 +32,6 @@ pub fn deployed_roadmap_lock() -> &'static str {
     include_str!("../../.github/workflows/actions.lock")
 }
 
-pub fn roadmap_action(checkout: bool, owner_id: u64, repo_id: u64) -> (accepted: bool)
-    ensures accepted == (if checkout { owner_id == 44036562 && repo_id == 197814629 }
-                          else { owner_id == 359866493 && repo_id == 1467658410 }),
-{
-    if checkout { owner_id == 44036562 && repo_id == 197814629 }
-    else { owner_id == 359866493 && repo_id == 1467658410 }
-}
 /// The native caller hashes the actual UTF-8 bytes embedded above.
 pub fn roadmap_matches(workflow: &String) -> (accepted: bool)
     ensures accepted == (workflow@ == "0c64be51d23fb9f295fb9d4d4ae36b953e730ce774fa1fa42d36520c48aacfd7"@),
