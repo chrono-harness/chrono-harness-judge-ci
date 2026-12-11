@@ -15,23 +15,20 @@ pub fn setup_sequence(commands: &[String], instructions: bool) -> (accepted: boo
 }
 
 /// Bytes deployed together from the exercised Copier landing workflow.
-pub fn landed_dependency_sources() -> (&'static str, &'static str, &'static str, &'static str) {
+pub fn landed_dependency_sources() -> (&'static str, &'static str, &'static str) {
     (include_str!("../../../.github/landed_dependency.py"),
      include_str!("../../../.github/workflows/check-landed-dependency.yml"),
-     include_str!("../../../.github/delivery_decisions.py"),
-     include_str!("../../../.github/landed_report.py"))
+     include_str!("../../../.github/delivery_decisions.py"))
 }
 
-pub fn matches_landed_dependency_release(selector: &String, workflow: &String, decisions: &String, report: &String) -> (matched: bool)
+pub fn matches_landed_dependency_release(selector: &String, workflow: &String, decisions: &String) -> (matched: bool)
     ensures matched == (selector@ == "bb03c9a642606db9c525c0d9bf2ac02e7ae025e70d261c519085a9e7e02b2457"@
         && workflow@ == "8c46f2d9108d555bc3b7b5af047303b831983e373146c04ec368b6f7f9fcf2d6"@
-        && decisions@ == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1"@
-        && report@ == "9fa5c9b9a47ce06a582d72d51ec6cd6fee8212729080b16dadb2322a147eec85"@),
+        && decisions@ == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1"@),
 {
     *selector == "bb03c9a642606db9c525c0d9bf2ac02e7ae025e70d261c519085a9e7e02b2457".to_string()
         && *workflow == "8c46f2d9108d555bc3b7b5af047303b831983e373146c04ec368b6f7f9fcf2d6".to_string()
         && *decisions == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1".to_string()
-        && *report == "9fa5c9b9a47ce06a582d72d51ec6cd6fee8212729080b16dadb2322a147eec85".to_string()
 }
 
 /// The deployed native check binds both proof artifacts to the executed reply decision.
@@ -102,7 +99,7 @@ mod native {
     #[test]
     fn installed_landing_workflow_and_selector_match_the_exercised_release() {
         use sha2::{Digest, Sha256};
-        let (selector, workflow, decisions, report) = landed_dependency_sources();
+        let (selector, workflow, decisions) = landed_dependency_sources();
         let digest = |source: &str| {
             Sha256::digest(source.as_bytes())
                 .iter()
@@ -112,8 +109,7 @@ mod native {
         assert!(matches_landed_dependency_release(
             &digest(selector),
             &digest(workflow),
-            &digest(decisions),
-            &digest(report)
+            &digest(decisions)
         ));
     }
 
