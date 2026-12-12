@@ -1,10 +1,20 @@
-"""Read a landed check from the current host using the installed Rust reader."""
+"""Run the installed landing report reader from the current host."""
 import os
 import sys
+from pathlib import Path
 
 if __name__ == "__main__":
     reader = os.environ.get("REPORT_READER", "chrono-ci")
+    code = sys._getframe().f_code
+    ranges = hasattr(code, "co_positions") and next(code.co_positions())[2] is not None
+    color = False
+    if sys.version_info >= (3, 13):
+        from _colorize import can_colorize
+        color = can_colorize(file=sys.stderr)
     os.execvp(reader, [
-        reader, "landed-report", *sys.argv[1:],
-        "--runner", ".chrono-harness/bin/chrono-harness", "--upload-prefix", "host",
+        reader, "landed-report-python-trace", "copier", __file__,
+        Path.read_bytes.__code__.co_filename, sys.version,
+        str(int(ranges)),
+        os.environ.__getitem__.__code__.co_filename, "color" if color else "plain",
+        *sys.argv[1:],
     ])
