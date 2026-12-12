@@ -17,6 +17,7 @@
       "title": "限定范围的 CI 收集",
       "behavior": "scoped 检查从 policy.facts_config 选择固定候选的 Git 绑定。使用同一读取器取得两端登记、提交父子、index 和脏状态，执行后再核对实际输入。",
       "acceptance": [
+        "已准备的短检查由 Runner 提供原件目录与实际 stdout 预算。包含换行的完整响应超限时，判官按摘要保留 Git 观测，响应带回原结果与原件地址。单元收集在原有读取预算内核对所收字节及摘要；写入失败、缺失、替换和地址冲突均须报错。",
         "chrono-ci-check/v2 缺少有效的 .chrono-harness 配置路径时，在获取对象前报错。",
         "两端各自在同一提交解析根 FILEMAP 及同目录受 Git 跟踪的 filemap.*.json。文件检查、选测及启动消费使用该端点的完整登记，自定义 FILEMAP 路径也适用。",
         "根 FILEMAP 声明 reserved_files 时，CI 用各端点固定 Git 路径和模式请求登记判官的 filemap-tree-view-v1，并将返回的具体文件行用于清单、选测和路由。",

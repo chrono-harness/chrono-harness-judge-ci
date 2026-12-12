@@ -16,6 +16,102 @@ pub struct Original {
     pub sha256: String,
 }
 
+/// Negotiate addressed evidence only with the short runner that owns the report.
+#[cfg(not(verus_keep_ghost))]
+fn git_facts_directory(observations: &Value) -> Result<&str, String> {
+    let directory = observations["git_facts_directory"]
+        .as_str()
+        .ok_or("missing retained Git facts directory")?;
+    let request = observations["preparation"]["request"]
+        .as_object()
+        .ok_or("retained Git facts require a prepared request")?;
+    let expected = match request.get("native_artifacts") {
+        None | Some(Value::Null) => ".chrono-harness/state/preparation/".to_owned(),
+        Some(native) => {
+            let root = native["directory"]
+                .as_str()
+                .ok_or("invalid native artifact directory")?;
+            if !root.ends_with('/') {
+                return Err("invalid native artifact directory".into());
+            }
+            format!("{root}preparation/")
+        }
+    };
+    crate::units::artifact_path(directory)?;
+    if directory != expected {
+        return Err("Git facts directory differs from preparation".into());
+    }
+    Ok(directory)
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn git_facts_path(directory: &str, digest: &str) -> String {
+    format!("{directory}git-facts-{digest}.json")
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn retain_git_facts(root: &Path, directory: &str, text: String) -> Result<Original, String> {
+    let storage = Storage::open(root)?;
+    let saved = storage.call(json!({"operation":"retain-original-text",
+        "directory":directory, "prefix":"git-facts", "text":text}));
+    crate::runtime_session::finish_reply(saved, storage.close())
+}
+
+/// Retain the exact Git observation only when the complete inline response would exceed stdout.
+#[cfg(not(verus_keep_ghost))]
+pub fn encode_response(
+    req: &crate::wire::Request,
+    mut response: crate::Response,
+    retain: impl FnOnce(&Path, &str, String) -> Result<Original, String>,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+    if let Some(limit) = req.observations.get("git_facts_output_limit_bytes") {
+        let limit = limit.as_u64().ok_or("invalid judge stdout limit")?;
+        if needs_original(bytes.len() as u64, limit) && response.evidence.get("git_facts").is_some()
+        {
+            let directory = git_facts_directory(&req.observations)?;
+            drop(bytes);
+            let facts = response
+                .evidence
+                .as_object_mut()
+                .unwrap()
+                .remove("git_facts")
+                .unwrap();
+            let text = serde_json::to_string(&facts).map_err(|e| e.to_string())?;
+            let digest = crate::files::sha256(text.as_bytes());
+            if text.len() > 64 * 1024 * 1024 {
+                return Err("Git facts exceed the retained original reader's 64 MiB bound".into());
+            }
+            let saved = retain(&req.host_root, directory, text)?;
+            if saved.sha256 != digest || saved.path != git_facts_path(directory, &digest) {
+                return Err("retained Git facts identity mismatch".into());
+            }
+            response.evidence["git_facts_original"] = json!(saved);
+            bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+        }
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(super) fn git_facts_reference(
+    observations: &Value,
+    evidence: &Value,
+) -> Result<Option<Original>, String> {
+    let Some(value) = evidence.get("git_facts_original") else {
+        return Ok(None);
+    };
+    let original: Original = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    if evidence.get("git_facts").is_some()
+        || !crate::collect::digest(&original.sha256)
+        || original.path != git_facts_path(git_facts_directory(observations)?, &original.sha256)
+    {
+        return Err("conflicting or invalid retained Git facts".into());
+    }
+    Ok(Some(original))
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -147,6 +243,11 @@ pub(super) fn with_originals<T: DeserializeOwned>(
 use vstd::prelude::*;
 
 verus! {
+/// JSON is followed by one newline on the judge's stdout.
+pub fn needs_original(json_bytes: u64, limit: u64) -> (needed: bool)
+    ensures needed == (json_bytes as int + 1 > limit as int),
+{ json_bytes >= limit }
+
 /// Read one extra byte to detect growth after metadata observation.
 pub fn original_read_cap(limit: u64) -> (cap: u64)
     ensures cap == if limit < u64::MAX { (limit + 1) as u64 } else { u64::MAX },

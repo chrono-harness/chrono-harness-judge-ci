@@ -81,7 +81,9 @@ pub use crate::project_pairs as pairs;
 pub mod original_sizes;
 #[cfg(not(verus_keep_ghost))]
 pub mod original_sizes {
-    pub use crate::originals::{bounded_original, original_read_cap, original_size_allowed};
+    pub use crate::originals::{
+        bounded_original, needs_original, original_read_cap, original_size_allowed,
+    };
 }
 pub use original_sizes::{bounded_original, original_read_cap, original_size_allowed};
 #[cfg(verus_keep_ghost)]
