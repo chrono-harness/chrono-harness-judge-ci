@@ -34,32 +34,158 @@ mod release_observation {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    fn grep(mode: &str, pattern: &str, path: &str) -> Result<bool, String> {
-        // grep interprets its documented matching mode and reports the original matching lines.
-        std::process::Command::new("grep")
-            .args([mode, pattern, path])
-            .status()
-            .map(|result| result.success())
-            .map_err(|error| error.to_string())
+    fn matching_lines(mode: &str, pattern: &str, path: &str) -> Result<bool, String> {
+        use std::io::Write;
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let mut found = false;
+        let mut out = std::io::stdout().lock();
+        for line in bytes.split(|b| *b == 10) {
+            if if mode == "-Fx" {
+                line == pattern.as_bytes()
+            } else {
+                line.windows(pattern.len())
+                    .any(|part| part == pattern.as_bytes())
+            } {
+                out.write_all(line)
+                    .and_then(|_| out.write_all(b"\n"))
+                    .map_err(|e| e.to_string())?;
+                found = true;
+            }
+        }
+        Ok(found)
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub(super) fn evaluate_observations() -> Result<(), String> {
         let arguments: Vec<_> = std::env::args().skip(1).collect();
-        let [query_exit, query_error, judge_exit, judge_error] = arguments.as_slice() else {
+        if arguments == ["--build"] {
+            return release_build::build().map_err(|e| e.to_string());
+        }
+        observe(&arguments)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    fn observe(arguments: &[String]) -> Result<(), String> {
+        let [query_exit, query_error, judge_exit, judge_error] = arguments else {
             return Err(
                 "usage: release_observation QUERY_EXIT QUERY_ERROR JUDGE_EXIT JUDGE_ERROR".into(),
             );
         };
         let query_exit = query_exit.parse::<i32>().map_err(|e| e.to_string())?;
         let judge_exit = judge_exit.parse::<i32>().map_err(|e| e.to_string())?;
-        let query_match = grep("-F", query_diagnostic(), query_error)?;
-        let judge_match = grep("-F", judge_diagnostic(), judge_error)?;
+        let query_match = matching_lines("-F", query_diagnostic(), query_error)?;
+        let judge_match = matching_lines("-F", judge_diagnostic(), judge_error)?;
         let admitted = accepts(query_exit, query_match, judge_exit, judge_match);
         if admitted {
             Ok(())
         } else {
             Err(format!("unexpected release observation for {arguments:?}"))
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    mod release_build {
+        use std::{
+            env, fs,
+            io::Write,
+            path::{Path, PathBuf},
+            process::{Command, Stdio},
+        };
+        type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+        type Run<'a> = dyn FnMut(&mut Command, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>)> + 'a;
+        fn exercise(binary: &Path, temp: &Path, run: &mut Run<'_>) -> Result<()> {
+            let mut cmd = Command::new(binary);
+            cmd.arg("requirements-v1");
+            let (query_code,stdout,stderr)=run(&mut cmd,b"{\"operation\":\"schedule\",\"profile\":\"../escape\",\"candidate\":\"abc\",\"initial\":true}\n")?;
+            std::io::stdout().write_all(&stdout)?;
+            fs::write(temp.join("query-error"), &stderr)?;
+            let mut cmd = Command::new(binary);
+            let (code, stdout, stderr) = run(&mut cmd, b"{}\n")?;
+            std::io::stdout().write_all(&stdout)?;
+            fs::write(temp.join("judge-error"), &stderr)?;
+
+            let path = |file: &str| {
+                temp.join(file)
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| "release path must be UTF-8")
+            };
+            super::observe(&[
+                query_code.to_string(),
+                path("query-error")?,
+                code.to_string(),
+                path("judge-error")?,
+            ])?;
+            Ok(())
+        }
+
+        pub(super) fn build() -> Result<()> {
+            let temp = PathBuf::from(env::var("RUNNER_TEMP")?);
+            let root = PathBuf::from(env::var("CARGO_TARGET_DIR")?).join("release");
+            let binary = root.join("chrono-judge-ci");
+            exercise(&binary, &temp, &mut |cmd, input| {
+                let mut child = cmd
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()?;
+                let write = child.stdin.take().unwrap().write_all(input);
+                let out = child.wait_with_output()?;
+                write?;
+                Ok((
+                    out.status.code().ok_or("child terminated by signal")?,
+                    out.stdout,
+                    out.stderr,
+                ))
+            })?;
+            let dist = temp.join("dist");
+            fs::create_dir(&dist)?;
+            let platform = env::var("PLATFORM")?;
+            fs::copy(binary, dist.join(format!("chrono-judge-ci-{platform}")))?;
+
+            Ok(())
+        }
+
+        #[test]
+        fn release_calls_use_the_actual_sample_and_check_outputs() -> Result<()> {
+            let root = env::temp_dir().join(format!("judge-ci-release-{}", std::process::id()));
+            let temp = root.as_path();
+            fs::create_dir(temp)?;
+            let binary = Path::new("/release/program");
+            let mut calls = 0;
+            let mut mock = |cmd: &mut Command, input: &[u8]| -> Result<_> {
+                calls += 1;
+                assert_eq!(cmd.get_program(), binary);
+                match calls {
+                    1 => {
+                        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["requirements-v1"]);
+                        let request: serde_json::Value = serde_json::from_slice(input)?;
+                        assert_eq!(request["operation"], serde_json::json!("schedule"));
+                        Ok((
+                            2,
+                            b"".to_vec(),
+                            b"E_REQUIREMENTS: invalid relative path\n".to_vec(),
+                        ))
+                    }
+                    2 => {
+                        assert_eq!(cmd.get_args().count(), 0);
+                        assert_eq!(input, b"{}\n");
+                        Ok((2, b"".to_vec(), b"E_REQUEST: sample\n".to_vec()))
+                    }
+                    _ => panic!("unexpected release process"),
+                }
+            };
+            exercise(binary, temp, &mut mock)?;
+            assert_eq!(calls, 2);
+            let mut failed = 0;
+            let result = exercise(binary, temp, &mut |_, _| {
+                failed += 1;
+                Ok((7, Vec::new(), Vec::new()))
+            });
+            assert!(result.is_err());
+            assert_eq!(failed, 2);
+            fs::remove_dir_all(temp)?;
+            Ok(())
         }
     }
 }
