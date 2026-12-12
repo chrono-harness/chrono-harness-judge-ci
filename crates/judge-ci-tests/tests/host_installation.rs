@@ -36,11 +36,15 @@ pub fn native_check_script() -> &'static str {
     include_str!("../../../check.sh")
 }
 
+pub fn native_check_recipe() -> &'static str {
+    include_str!("../../../.chrono-harness/ci/native-check.json")
+}
+
 pub fn reply_source_argument(independent: bool) -> (arg: &'static str)
-    ensures arg@ == if independent { "\"$include/project_execution.rs\""@ }
-        else { "\"$src/project_execution.rs\""@ },
+    ensures arg@ == if independent { "crates/judge-ci-tests/tests/../../judge-ci/src/project_execution.rs"@ }
+        else { "crates/judge-ci/src/project_execution.rs"@ },
 {
-    if independent { "\"$include/project_execution.rs\"" } else { "\"$src/project_execution.rs\"" }
+    if independent { "crates/judge-ci-tests/tests/../../judge-ci/src/project_execution.rs" } else { "crates/judge-ci/src/project_execution.rs" }
 }
 
 pub fn mise_manifest() -> (s: &'static str) {
@@ -157,24 +161,22 @@ mod native {
 
     #[test]
     fn both_compiler_checks_bind_the_executed_reply_policy() {
-        let script = native_check_script().replace(concat!("\\", "\n"), " ");
+        assert!(native_check_script().contains("component-check-v1"));
+        let recipe: serde_json::Value = serde_json::from_str(native_check_recipe()).unwrap();
+        let proofs = recipe["proofs"].as_array().unwrap();
         for (independent, operation) in [
-            (false, "$collection_operation"),
-            (true, "$collection_tests_operation"),
+            (false, "verify.ci-collection"),
+            (true, "verify.ci-collection-tests"),
         ] {
-            let artifact = format!(r#"".chrono-harness/state/admission-proofs/{operation}.rlib""#);
-            let mut calls = script.lines().filter_map(|line| {
-                let mut words = line.split_ascii_whitespace();
-                (words.next() == Some("chrono-host-bootstrap")
-                    && words.next() == Some("check-compiler-sources")
-                    && words.next() == Some("proof")
-                    && words.next() == Some(artifact.as_str()))
-                .then_some(words)
-            });
-            let arguments = calls.next().expect("missing compiler artifact check");
+            let artifact = format!(".chrono-harness/state/admission-proofs/{operation}.rlib");
+            let mut calls = proofs.iter().filter(|proof| proof["artifact"] == artifact);
+            let call = calls.next().expect("missing compiler artifact check");
             assert_eq!(
-                arguments
-                    .filter(|arg| *arg == reply_source_argument(independent))
+                call["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|arg| arg.as_str() == Some(reply_source_argument(independent)))
                     .count(),
                 1
             );
