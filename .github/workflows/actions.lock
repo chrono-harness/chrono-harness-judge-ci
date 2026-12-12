@@ -7,6 +7,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
         - 'chrono-harness/chrono-harness-ci@component-actions/stable'
+        - 'chrono-harness/chrono-harness-host-release@c603b7e13b1e68783812dbf737283adb542428b3'
         - 'chrono-harness/chrono-harness-host-release@component-actions/stable'
     '.github/workflows/check.yml':
         - 'actions/checkout@v7.0.1'
@@ -64,6 +65,13 @@ dependencies:
         commit: 'sha1-61bb73ae8065a4c4d5ccb772fcead447e9708d04'
         owner_id: 359866493
         repo_id: 1467654234
+        uses:
+            - 'carlosperate/download-file-action@7021d227a45dcf2f828612344b03f6f09a4f7cad'
+    'chrono-harness/chrono-harness-host-release@c603b7e13b1e68783812dbf737283adb542428b3':
+        ref: 'component-actions/stable'
+        commit: 'sha1-c603b7e13b1e68783812dbf737283adb542428b3'
+        owner_id: 359866493
+        repo_id: 1467658410
         uses:
             - 'carlosperate/download-file-action@7021d227a45dcf2f828612344b03f6f09a4f7cad'
     'chrono-harness/chrono-harness-host-release@component-actions/stable':
