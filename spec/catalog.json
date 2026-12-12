@@ -32,5 +32,17 @@
       "requires": []
     }
   ],
-  "deliveries": []
+  "deliveries": [
+    {
+      "requirement": "judge-ci/scoped-unit-collection",
+      "tag": "v0.1.26",
+      "change": "changed",
+      "state": "ready",
+      "evidence": [
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/pull/234",
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/actions/runs/48996934253",
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/issues/242"
+      ]
+    }
+  ]
 }
