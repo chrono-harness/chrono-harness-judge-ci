@@ -14,23 +14,20 @@ pub fn setup_sequence(commands: &[String], instructions: bool) -> (accepted: boo
         || commands[1] == "mise exec -- chrono-instructions sync-rules --host-root .".to_string())
 }
 
-/// Bytes deployed together from the exercised Copier landing workflow.
-pub fn landed_dependency_sources() -> (&'static str, &'static str, &'static str, &'static str) {
+/// The landing workflow delegates selection and report reading to pinned binaries.
+pub fn landed_dependency_sources() -> (&'static str, &'static str, &'static str) {
     (include_str!("../../../.github/landed_dependency.py"),
      include_str!("../../../.github/workflows/check-landed-dependency.yml"),
-     include_str!("../../../.github/delivery_decisions.py"),
      include_str!("../../../.github/landed_report.py"))
 }
 
-pub fn matches_landed_dependency_release(selector: &String, workflow: &String, decisions: &String, report: &String) -> (matched: bool)
-    ensures matched == (selector@ == "bb03c9a642606db9c525c0d9bf2ac02e7ae025e70d261c519085a9e7e02b2457"@
-        && workflow@ == "4c913171341e54b1dda6d5008668c91351fb71081c3e58e6d2d813ea490d4c35"@
-        && decisions@ == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1"@
+pub fn matches_landed_dependency_release(selector: &String, workflow: &String, report: &String) -> (matched: bool)
+    ensures matched == (selector@ == "80a3024b06e79873627dedfc3cdce6f9484eb7437b56198d57258b5fd874c82a"@
+        && workflow@ == "da781e3272eddf72629d8e6a00ac6c1b05befcfb3970d98364a8a52f11e49fac"@
         && report@ == "a85ce8b34c4add68c63e01eac3b4bbfcc74554ac05fea25644cc699af5b4bdf2"@),
 {
-    *selector == "bb03c9a642606db9c525c0d9bf2ac02e7ae025e70d261c519085a9e7e02b2457".to_string()
-        && *workflow == "4c913171341e54b1dda6d5008668c91351fb71081c3e58e6d2d813ea490d4c35".to_string()
-        && *decisions == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1".to_string()
+    *selector == "80a3024b06e79873627dedfc3cdce6f9484eb7437b56198d57258b5fd874c82a".to_string()
+        && *workflow == "da781e3272eddf72629d8e6a00ac6c1b05befcfb3970d98364a8a52f11e49fac".to_string()
         && *report == "a85ce8b34c4add68c63e01eac3b4bbfcc74554ac05fea25644cc699af5b4bdf2".to_string()
 }
 
@@ -102,7 +99,7 @@ mod native {
     #[test]
     fn installed_landing_workflow_and_selector_match_the_exercised_release() {
         use sha2::{Digest, Sha256};
-        let (selector, workflow, decisions, report) = landed_dependency_sources();
+        let (selector, workflow, report) = landed_dependency_sources();
         let digest = |source: &str| {
             Sha256::digest(source.as_bytes())
                 .iter()
@@ -112,7 +109,6 @@ mod native {
         assert!(matches_landed_dependency_release(
             &digest(selector),
             &digest(workflow),
-            &digest(decisions),
             &digest(report)
         ));
     }
