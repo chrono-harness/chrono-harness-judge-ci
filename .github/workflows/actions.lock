@@ -7,6 +7,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
         - 'chrono-harness/chrono-harness-ci@component-actions/stable'
+        - 'chrono-harness/chrono-harness-host-release@component-actions/stable'
     '.github/workflows/check.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/upload-artifact@v7.0.2'
@@ -63,7 +64,7 @@ dependencies:
         repo_id: 1467654234
     'chrono-harness/chrono-harness-host-release@component-actions/stable':
         ref: 'component-actions/stable'
-        commit: 'sha1-d9b8dafd88d838d21dab8b71cba8683db0098a8c'
+        commit: 'sha1-256fc322f779abcb2f3debf7908987c0a0e174fe'
         owner_id: 359866493
         repo_id: 1467658410
         uses:

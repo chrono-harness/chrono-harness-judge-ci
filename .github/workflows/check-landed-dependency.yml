@@ -30,8 +30,12 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Install the pinned landing selector
+        id: selector
+        uses: chrono-harness/chrono-harness-host-release@component-actions/stable
       - id: source
         env:
+          LANDING_SELECTOR: ${{ steps.selector.outputs.executable }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/landed_dependency.py
   pr-source:
@@ -53,8 +57,12 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Install the pinned landing selector
+        id: selector
+        uses: chrono-harness/chrono-harness-host-release@component-actions/stable
       - id: merge
         env:
+          LANDING_SELECTOR: ${{ steps.selector.outputs.executable }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/landed_dependency.py --pr-check .github/workflows/check.yml
   check:
