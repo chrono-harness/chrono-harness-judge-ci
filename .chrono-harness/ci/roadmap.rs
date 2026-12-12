@@ -8,24 +8,33 @@ mod roadmap_lock {
     use super::*;
 
     verus! {
-    pub fn roadmap_action(checkout: bool, owner_id: u64, repo_id: u64) -> (accepted: bool)
-        ensures accepted == (if checkout { owner_id == 44036562 && repo_id == 197814629 }
-                              else { owner_id == 359866493 && repo_id == 1467658410 }),
+    #[derive(Clone, Copy)]
+    pub enum RoadmapAction { Checkout, GithubScript, HostRelease }
+
+    pub fn roadmap_action(action: RoadmapAction, owner_id: u64, repo_id: u64) -> (accepted: bool)
+        ensures accepted == match action {
+            RoadmapAction::Checkout => owner_id == 44036562 && repo_id == 197814629,
+            RoadmapAction::GithubScript => owner_id == 44036562 && repo_id == 205262760,
+            RoadmapAction::HostRelease => owner_id == 359866493 && repo_id == 1467658410,
+        },
     {
-        if checkout { owner_id == 44036562 && repo_id == 197814629 }
-        else { owner_id == 359866493 && repo_id == 1467658410 }
+        match action {
+            RoadmapAction::Checkout => owner_id == 44036562 && repo_id == 197814629,
+            RoadmapAction::GithubScript => owner_id == 44036562 && repo_id == 205262760,
+            RoadmapAction::HostRelease => owner_id == 359866493 && repo_id == 1467658410,
+        }
     }
     }
 }
-use roadmap_lock::roadmap_action;
+use roadmap_lock::{RoadmapAction, roadmap_action};
 
 verus! {
 pub fn deployed_ci_installer() -> (source: &'static str) {
     include_str!("../../.chrono-harness/ci/install.sh")
 }
 
-pub fn deployed_roadmap() -> &'static str {
-    include_str!("../../.github/workflows/issue-roadmap.yml")
+pub fn deployed_roadmap() -> (&'static str, &'static str) {
+    (include_str!("../../.github/roadmap.cjs"), include_str!("../../.github/workflows/issue-roadmap.yml"))
 }
 
 pub fn deployed_roadmap_lock() -> &'static str {
@@ -33,10 +42,10 @@ pub fn deployed_roadmap_lock() -> &'static str {
 }
 
 /// The native caller hashes the actual UTF-8 bytes embedded above.
-pub fn roadmap_matches(workflow: &String) -> (accepted: bool)
-    ensures accepted == (workflow@ == "0c64be51d23fb9f295fb9d4d4ae36b953e730ce774fa1fa42d36520c48aacfd7"@),
+pub fn roadmap_matches(script: &String, workflow: &String) -> (accepted: bool)
+    ensures accepted == (script@ == "42758eb3b762093ec764d7c1b83e5c3d67122eee1379e4d9838839557ac6345b"@ && workflow@ == "6cd68040a65b7a4b7022d465e0e3e57592051cf1670baf1db02807acd191933a"@),
 {
-    *workflow == "0c64be51d23fb9f295fb9d4d4ae36b953e730ce774fa1fa42d36520c48aacfd7".to_string()
+    *script == "42758eb3b762093ec764d7c1b83e5c3d67122eee1379e4d9838839557ac6345b".to_string() && *workflow == "6cd68040a65b7a4b7022d465e0e3e57592051cf1670baf1db02807acd191933a".to_string()
 }
 }
 
@@ -83,7 +92,7 @@ mod native {
 
     #[test]
     fn release_verifier_requires_one_pinned_revision() {
-        let workflow = deployed_roadmap();
+        let (_, workflow) = deployed_roadmap();
         let prefix = "        uses: chrono-harness/chrono-harness-host-release@";
         let original = workflow
             .lines()
@@ -108,12 +117,12 @@ mod native {
     fn locked_roadmap_reference<'a>(
         lock: &'a Value,
         workflow: &'a [Value],
-        checkout: bool,
+        action: RoadmapAction,
     ) -> Option<(&'a str, &'a str)> {
-        let repository = if checkout {
-            "actions/checkout"
-        } else {
-            "chrono-harness/chrono-harness-host-release"
+        let repository = match action {
+            RoadmapAction::Checkout => "actions/checkout",
+            RoadmapAction::GithubScript => "actions/github-script",
+            RoadmapAction::HostRelease => "chrono-harness/chrono-harness-host-release",
         };
         let mut matched = None;
         for item in workflow {
@@ -141,7 +150,7 @@ mod native {
                     .is_some_and(|v| v.as_str() != Some("github.com"))
                 || !commit_oid(sha)
                 || !roadmap_action(
-                    checkout,
+                    action,
                     entry["owner_id"].as_u64()?,
                     entry["repo_id"].as_u64()?,
                 )
@@ -159,13 +168,16 @@ mod native {
             return None;
         }
         let mapping = lock["workflows"][".github/workflows/issue-roadmap.yml"].as_sequence()?;
-        let (checkout, _) = locked_roadmap_reference(&lock, mapping, true)?;
-        let (release, sha) = locked_roadmap_reference(&lock, mapping, false)?;
+        let (checkout, _) = locked_roadmap_reference(&lock, mapping, RoadmapAction::Checkout)?;
+        let (github_script, _) =
+            locked_roadmap_reference(&lock, mapping, RoadmapAction::GithubScript)?;
+        let (release, sha) = locked_roadmap_reference(&lock, mapping, RoadmapAction::HostRelease)?;
         let mut projected = String::with_capacity(workflow.len());
         for line in workflow.split_inclusive('\n') {
             if let Some(value) = line.strip_prefix("      - uses: ") {
                 let repository = match value.strip_suffix('\n')? {
                     v if v == checkout => "actions/checkout",
+                    v if v == github_script => "actions/github-script",
                     _ => return None,
                 };
                 projected.push_str("      - uses: ");
@@ -187,17 +199,18 @@ mod native {
 
     #[test]
     fn locked_roadmap_rejects_changes_to_its_deployment_contract() {
-        let workflow = deployed_roadmap();
+        let (script, workflow) = deployed_roadmap();
+        let script_hash = roadmap_digest(script);
         let lock = deployed_roadmap_lock();
         let accepted = |candidate: &str, lock: &str| {
             roadmap_structure(candidate, lock)
-                .is_some_and(|structure| roadmap_matches(&roadmap_digest(&structure)))
+                .is_some_and(|structure| roadmap_matches(&script_hash, &roadmap_digest(&structure)))
         };
         for (expected, changed) in [
             ("actions/checkout@", "other/checkout@"),
             ("contents: read", "contents: write"),
             ("    steps:\n", "    steps:\n      - run: echo extra\n"),
-            ("sync-release-issue", "different-command"),
+            ("releaseIssue(github, context)", "other(github, context)"),
         ] {
             let edit = workflow.replacen(expected, changed, 1);
             assert_ne!(edit, workflow);
@@ -206,6 +219,7 @@ mod native {
         for expected in [
             ".github/workflows/issue-roadmap.yml",
             "197814629",
+            "205262760",
             "1467658410",
         ] {
             let edit = lock.replace(expected, "absent");
@@ -217,14 +231,16 @@ mod native {
 
     #[test]
     fn deployed_roadmap_matches_the_selected_template() {
-        let workflow = deployed_roadmap();
+        let (script, workflow) = deployed_roadmap();
+        let script_hash = roadmap_digest(script);
         let structure = roadmap_structure(workflow, deployed_roadmap_lock())
             .expect("the roadmap action references must belong to their GitHub workflow lock");
         let workflow_hash = roadmap_digest(&structure);
         assert!(
-            roadmap_matches(&workflow_hash),
-            "issue-roadmap.yml differs from the selected template"
+            roadmap_matches(&script_hash, &workflow_hash),
+            "roadmap.cjs or issue-roadmap.yml differs from the selected template"
         );
-        assert!(!roadmap_matches(&String::new()));
+        assert!(!roadmap_matches(&String::new(), &workflow_hash));
+        assert!(!roadmap_matches(&script_hash, &String::new()));
     }
 }

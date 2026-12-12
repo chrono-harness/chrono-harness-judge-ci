@@ -90,6 +90,7 @@
       "admission": ".chrono-harness/state/admission/full-context.json"
     },
     "worktree_origin": {
+      "source": "github-branch-publication",
       "promotions": {
         "main": "dev"
       },
