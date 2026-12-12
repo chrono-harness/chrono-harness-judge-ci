@@ -88,19 +88,18 @@ jobs:
           path: host
           fetch-depth: 0
           persist-credentials: false
+      - name: Install the verified landing checkout
+        id: checkout-tool
+        uses: chrono-harness/chrono-harness-host-release@c603b7e13b1e68783812dbf737283adb542428b3
       - name: Verify the landed commit belongs to protected dev
         working-directory: host
         shell: bash
         env:
+          LANDING_CHECKOUT: ${{ steps.checkout-tool.outputs.executable }}
           BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
           CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
         run: |
-          set -euo pipefail
-          [[ "$CANDIDATE" =~ ^[0-9a-f]{40}$ && "$BASE" =~ ^[0-9a-f]{40}$ ]]
-          protected_tip=$(git rev-parse HEAD)
-          git merge-base --is-ancestor "$CANDIDATE" "$protected_tip"
-          test "$(git rev-parse "$CANDIDATE^1")" = "$BASE"
-          git checkout --detach "$CANDIDATE"
+          "$LANDING_CHECKOUT" checkout-dependency-landing --prepare
       - name: Install the registered host tools
         working-directory: host
         run: /bin/sh .chrono-harness/ci/install.sh
@@ -109,16 +108,11 @@ jobs:
         working-directory: host
         shell: bash
         env:
+          LANDING_CHECKOUT: ${{ steps.checkout-tool.outputs.executable }}
           BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
           CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "$(git rev-parse HEAD^1)" = "$BASE"
-          # The registered local input provider fetches dev. Bind that ref to
-          # the selected merge parent even if GitHub dev moves during the check.
-          git update-ref refs/heads/dev "$BASE"
-          git remote set-url origin "$PWD"
+          "$LANDING_CHECKOUT" checkout-dependency-landing --bind
           ./check.sh
       - name: Read the published check and its original evidence
         if: always() && steps.check.outcome != 'skipped'
