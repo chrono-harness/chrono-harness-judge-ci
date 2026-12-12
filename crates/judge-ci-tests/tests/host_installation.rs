@@ -26,12 +26,12 @@ pub fn matches_landed_dependency_release(selector: &String, workflow: &String, d
     ensures matched == (selector@ == "bb03c9a642606db9c525c0d9bf2ac02e7ae025e70d261c519085a9e7e02b2457"@
         && workflow@ == "4c913171341e54b1dda6d5008668c91351fb71081c3e58e6d2d813ea490d4c35"@
         && decisions@ == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1"@
-        && report@ == "d0bc2c0a7a7ed7d73fc61580f8030bb846b9ea3d3d0105f78428802b7fcaf6e9"@),
+        && report@ == "188924a0c664fbc817c3cf75da1f615b64f651a7170fa8da810fee94b7c4a4ab"@),
 {
     *selector == "bb03c9a642606db9c525c0d9bf2ac02e7ae025e70d261c519085a9e7e02b2457".to_string()
         && *workflow == "4c913171341e54b1dda6d5008668c91351fb71081c3e58e6d2d813ea490d4c35".to_string()
         && *decisions == "c991e20bc06c367feca8ddf59256406d209bf28842aa01655941303314f16be1".to_string()
-        && *report == "d0bc2c0a7a7ed7d73fc61580f8030bb846b9ea3d3d0105f78428802b7fcaf6e9".to_string()
+        && *report == "188924a0c664fbc817c3cf75da1f615b64f651a7170fa8da810fee94b7c4a4ab".to_string()
 }
 
 /// The deployed native check binds both proof artifacts to the executed reply decision.
