@@ -30,7 +30,7 @@ use roadmap_lock::{RoadmapAction, roadmap_action};
 
 verus! {
 pub fn deployed_ci_installer() -> (source: &'static str) {
-    include_str!("../../.chrono-harness/ci/install.sh")
+    include_str!("../../.chrono-harness/ci/component.json")
 }
 
 pub fn deployed_roadmap() -> (&'static str, &'static str) {
@@ -243,4 +243,23 @@ mod native {
         assert!(!roadmap_matches(&String::new(), &workflow_hash));
         assert!(!roadmap_matches(&script_hash, &String::new()));
     }
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn hosted_installer_selects_verified_component_paths() {
+    let installer: serde_json::Value = serde_json::from_str(deployed_ci_installer()).unwrap();
+    let tools = installer["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|item| item == "chrono-ci"));
+    assert!(!tools.iter().any(|item| {
+        item.as_str()
+            .is_some_and(|name| name.starts_with("chrono-ci="))
+    }));
+    assert!(
+        tools
+            .iter()
+            .any(|item| item == "chrono-host-bootstrap=CHRONO_CI_HOST_BOOTSTRAP_EXECUTABLE")
+    );
+    assert_eq!(installer["fixed_components_switch"], true);
+    assert_eq!(installer["accept_tool_arguments"], false);
 }
