@@ -140,11 +140,12 @@
         "crates/judge-ci-tests/tests/../../judge-ci/src/verified_consumption.rs",
         "crates/judge-ci-tests/tests/../../judge-ci/src/consumption.rs",
         "crates/judge-ci-tests/tests/../../judge-ci/src/verified_text.rs",
-        "crates/judge-ci-tests/tests/consumption.rs"
+        "crates/judge-ci-tests/tests/consumption.rs",
+        "crates/judge-ci-tests/tests/../../../.github/workflows/release.yml"
       ],
       "line": 50,
       "signal_line": 51,
-      "signal_command": "chrono-host-bootstrap check-compiler-sources proof \".chrono-harness/state/admission-proofs/$preparation_tests_operation.rlib\" \"$tests/verified_consumption.rs\" \"$include/verified_consumption.rs\" \"$include/consumption.rs\" \"$include/verified_text.rs\" \"$tests/consumption.rs\""
+      "signal_command": "chrono-host-bootstrap check-compiler-sources proof \".chrono-harness/state/admission-proofs/$preparation_tests_operation.rlib\" \"$tests/verified_consumption.rs\" \"$include/verified_consumption.rs\" \"$include/consumption.rs\" \"$include/verified_text.rs\" \"$tests/consumption.rs\" \"$tests/../../../.github/workflows/release.yml\""
     }
   ]
 }
