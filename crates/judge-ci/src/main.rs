@@ -76,7 +76,15 @@ fn run() -> u8 {
                 chrono_judge_ci::verified_collection::result_types::Status::Failed
                     | chrono_judge_ci::verified_collection::result_types::Status::Blocked
             );
-            write_response(&mut output, &response)?;
+            let bytes = chrono_judge_ci::originals::encode_response(
+                &request,
+                response,
+                chrono_judge_ci::originals::retain_git_facts,
+            )?;
+            output
+                .write_all(&bytes)
+                .and_then(|()| output.flush())
+                .map_err(|e| e.to_string())?;
             Ok(u8::from(failed))
         }
     });

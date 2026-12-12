@@ -131,7 +131,7 @@ fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn digest(s: &str) -> bool {
+pub(super) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -160,6 +160,7 @@ pub struct UnitOriginals {
     pub request: Request,
     pub producer: ProcessResult,
     pub retained_report_path: Option<String>,
+    pub git_facts_path: Option<String>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -288,7 +289,10 @@ pub fn unit_originals(
         retained_report_path = Some(path);
         (original, limits.report_bytes - raw.len() as u64)
     } else {
-        (published, 0)
+        (
+            published,
+            limits.report_bytes.saturating_sub(bytes.len() as u64),
+        )
     };
     if report["schema"] != report_schema || report.get("transport_failure").is_some() {
         return Err(format!("unit transport failed: {}", unit));
@@ -329,11 +333,30 @@ pub fn unit_originals(
     } else {
         serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string())?
     };
+    let mut git_facts_path = None;
+    if original.observations.get("git_facts_directory").is_some()
+        || report["response"]["evidence"]
+            .get("git_facts_original")
+            .is_some()
+        || retained_streams
+    {
+        let decoded = json(&producer.stdout_bytes)?;
+        if let Some(reference) =
+            originals::git_facts_reference(&original.observations, &decoded["evidence"])?
+        {
+            let raw = read(&reference, remaining)?;
+            if sha256(&raw) != reference.sha256 {
+                return Err("unit Git facts original digest mismatch".into());
+            }
+            git_facts_path = Some(originals::original_path(root, &reference, transport)?);
+        }
+    }
     Ok(UnitOriginals {
         report,
         request: original,
         producer,
         retained_report_path,
+        git_facts_path,
     })
 }
 
@@ -478,6 +501,7 @@ fn collect_checked(
         )?;
         originals.validate_producer(config)?;
         retained_originals.extend(originals.retained_report_path);
+        retained_originals.extend(originals.git_facts_path);
         let report = originals.report;
         let original = originals.request;
         let producer = originals.producer;

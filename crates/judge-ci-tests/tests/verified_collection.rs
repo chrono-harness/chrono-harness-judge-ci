@@ -11,6 +11,81 @@ mod expectation;
 use expectation::expect;
 use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn large_git_observations_keep_the_original_failed_verdict() {
+    use chrono_judge_ci::{
+        Response,
+        originals::{Original, encode_response},
+        wire::Request,
+    };
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    let sha256_hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let facts = json!({"processes":[{"stdout_zlib_hex":"abcdef".repeat(2000)}]});
+    let response = json!({
+        "protocol":"chrono-ci-judge/v1","request_id":"run","status":"failed",
+        "results":[{"id":"coverage","status":"failed","cause":"absent source","exit_code":null}],
+        "evidence":{"candidate":"candidate","git_facts":facts}
+    });
+    let directory = ".chrono-harness/state/collection/preparation/";
+    let mut request: Request = serde_json::from_value(json!({
+        "protocol":"chrono-ci-judge/v1","request_id":"run","host_root":"/host","config_path":"profile",
+        "config_sha256":"profile-digest","base":"previous","candidate":"candidate","initial":false,
+        "observations":{"git_facts_directory":directory,"git_facts_output_limit_bytes":1024,
+            "preparation":{"request":{"native_artifacts":{"directory":".chrono-harness/state/collection/"}}}}
+    })).unwrap();
+    let verdict = || serde_json::from_value::<Response>(response.clone()).unwrap();
+    let bytes = encode_response(&request, verdict(), |_, dir, text| {
+        assert_eq!(dir, directory);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), facts);
+        let sha256 = sha256_hex(text.as_bytes());
+        Ok(Original {
+            path: format!("{dir}git-facts-{sha256}.json"),
+            sha256,
+        })
+    })
+    .unwrap();
+    assert!(bytes.len() <= 1024 && bytes.ends_with(b"\n"));
+    let wire: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(wire["results"], response["results"]);
+    assert_eq!(wire["status"], response["status"]);
+    assert_eq!(wire["evidence"]["candidate"], "candidate");
+    assert!(wire["evidence"].get("git_facts").is_none());
+    let sha = sha256_hex(&serde_json::to_vec(&facts).unwrap());
+    assert_eq!(
+        wire["evidence"]["git_facts_original"],
+        json!({"sha256":sha,"path":format!("{directory}git-facts-{sha}.json")})
+    );
+    let error =
+        encode_response(&request, verdict(), |_, _, _| Err("write failed".into())).unwrap_err();
+    assert_eq!(error, "write failed");
+    let error = encode_response(&request, verdict(), |_, _, _| {
+        Ok(Original {
+            path: "other".into(),
+            sha256: sha.clone(),
+        })
+    })
+    .unwrap_err();
+    assert!(error.contains("identity mismatch"));
+    request.observations["git_facts_directory"] = json!(".chrono-harness/state/wrong/");
+    assert!(encode_response(&request, verdict(), |_, _, _| panic!("wrong directory")).is_err());
+    request.observations["git_facts_output_limit_bytes"] = json!(100000);
+    let inline = encode_response(&request, verdict(), |_, _, _| panic!("fits")).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&inline).unwrap(), response);
+    request.observations = json!({});
+    assert_eq!(
+        encode_response(&request, verdict(), |_, _, _| panic!("unprepared")).unwrap(),
+        inline
+    );
+}
+
 #[cfg(verus_keep_ghost)]
 #[path = "requirements.rs"]
 mod native_requirements;
@@ -29,6 +104,10 @@ fn changed_scoped_unit_assignments_select_the_affected_tests() {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn scoped_requests_and_original_git_rows_follow_host_inputs() {
+    use policy::original_sizes::needs_original;
+    expect(!needs_original(7,8));
+    expect(needs_original(8,8));
+    expect(needs_original(u64::MAX,u64::MAX));
     use policy::judge_request::inherited_key_allowed;
     let name = [80u8,65u8,84u8,72u8];
     expect(inherited_key_allowed(&name,false,false));
