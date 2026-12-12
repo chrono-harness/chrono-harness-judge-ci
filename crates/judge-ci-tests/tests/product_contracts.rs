@@ -82,6 +82,56 @@ fn incomplete_manifest_reports_missing_units_before_any_report_is_used() {
 }
 
 #[test]
+fn duplicate_and_conflicting_deliveries_never_add_coverage() {
+    let original = collection_entry("build");
+    for altered in [false, true] {
+        let mut duplicate = original.clone();
+        if altered {
+            duplicate["sha256"] = serde_json::json!("d".repeat(64));
+        }
+        for reverse in [false, true] {
+            let mut rows = vec![
+                original.clone(),
+                collection_entry("test"),
+                duplicate.clone(),
+            ];
+            if reverse {
+                rows.reverse();
+            }
+            let mut visited = vec![];
+            let (cause, evidence) = collect_reports(Some(rows), None, &mut visited).unwrap_err();
+            assert_eq!(cause, "duplicate unit in CI unit report: build");
+            assert!(visited.is_empty());
+            assert_eq!(evidence["rejected_report"]["unit"], "build");
+            assert_eq!(evidence["reports"], serde_json::json!([]));
+        }
+    }
+}
+
+#[test]
+fn completing_the_same_batch_in_either_order_keeps_a_late_failure() {
+    for (first, last) in [("build", "test"), ("test", "build")] {
+        let mut visited = vec![];
+        let partial = vec![collection_entry(first)];
+        let (_, waiting) = collect_reports(Some(partial), None, &mut visited).unwrap_err();
+        assert_eq!(waiting["missing_units"], serde_json::json!([last]));
+        assert!(visited.is_empty());
+
+        let rows = vec![collection_entry(first), collection_entry(last)];
+        let (failure, evidence) =
+            collect_reports(Some(rows.clone()), Some("test"), &mut visited).unwrap_err();
+        assert_eq!(failure, "candidate differs");
+        assert_eq!(evidence["rejected_report"]["unit"], "test");
+        assert_eq!(visited.last().unwrap(), "test");
+
+        let good = collect_reports(Some(rows), None, &mut vec![]).unwrap();
+        let mut accepted: Vec<_> = good.iter().map(|x| x["unit"].as_str().unwrap()).collect();
+        accepted.sort_unstable();
+        assert_eq!(accepted, ["build", "test"]);
+    }
+}
+
+#[test]
 fn ci_rows_preserve_the_runner_protocol_in_both_directions() {
     use chrono_judge_ci::verified_collection::result_types::Status;
     for (wire, expected, operation_exit, judge_exit) in [
