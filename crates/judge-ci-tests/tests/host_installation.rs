@@ -86,12 +86,12 @@ pub fn installed_config() -> (s: &'static str) {
     include_str!("../../../.config/mise/conf.d/selected-chrono-harness.toml")
 }
 
-pub fn tool_installer() -> (s: &'static str) { include_str!("../../../.chrono-harness/install-tools.sh") }
+pub fn tool_installer() -> (s: &'static str) { concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json")) }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "d20309083de95a1459bef0ed8b56a53d092ddb85669fc006337cde2d167530af"@),
+    ensures accepted == (digest@ == "04401c193bd7fa56535d2e4c021bd0f3a01bdba7eb5e178583d38b5ac8e49acd"@),
 {
-    *digest == "d20309083de95a1459bef0ed8b56a53d092ddb85669fc006337cde2d167530af".to_string()
+    *digest == "04401c193bd7fa56535d2e4c021bd0f3a01bdba7eb5e178583d38b5ac8e49acd".to_string()
 }
 }
 
@@ -315,11 +315,14 @@ mod native {
             .keys()
             .filter_map(|name| name.strip_prefix("http:chrono-"))
             .collect();
-        let (_, rows) = source.split_once("done <<'TOOLS'\n").unwrap();
-        let (rows, _) = rows.split_once("\nTOOLS\n").unwrap();
+        let request: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../.chrono-harness/installer/request.json"
+        ))
+        .unwrap();
+        let tools = request["tools"].as_array().unwrap();
         let mut selected = BTreeSet::new();
-        for row in rows.lines() {
-            let (command, _) = row.split_once(' ').unwrap();
+        for tool in tools {
+            let command = tool["command"].as_str().unwrap();
             assert!(
                 selected.insert(command.strip_prefix("chrono-").unwrap()),
                 "{command}"
