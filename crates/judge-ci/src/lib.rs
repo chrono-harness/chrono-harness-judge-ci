@@ -67,7 +67,7 @@ pub mod requirements;
 #[cfg(not(verus_keep_ghost))]
 mod scheduling_git;
 #[cfg(not(verus_keep_ghost))]
-pub use collect::{UnitOriginals, unit_originals, unit_response};
+pub use collect::{UnitOriginals, inspect_collection, unit_originals, unit_response};
 #[cfg(not(verus_keep_ghost))]
 mod source_binding;
 #[cfg(not(verus_keep_ghost))]

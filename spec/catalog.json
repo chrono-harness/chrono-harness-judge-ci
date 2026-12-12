@@ -15,8 +15,10 @@
     {
       "id": "judge-ci/scoped-unit-collection",
       "title": "限定范围的 CI 收集",
+      "details": "收集成功时 evidence.reports 给出已校验条目。收集输入被拒绝时判定为 failed，evidence.required_units 给出必需范围，collection_failure 保留已核验条目、未核齐单元、缺少的条目和具体拒绝项。判定只覆盖本次实际提供的原件，不保证以后仍能读取。",
       "behavior": "scoped 检查从 policy.facts_config 选择固定候选的 Git 绑定。使用同一读取器取得两端登记、提交父子、index 和脏状态，执行后再核对实际输入。",
       "acceptance": [
+        "缺少必需报告、错绑报告或原件不可读时不能通过；保留原始错误、能定位的拒绝项和已检查的范围。未核齐的单元不能计作成功。",
         "已准备的短检查由 Runner 提供原件目录与实际 stdout 预算。包含换行的完整响应超限时，判官按摘要保留 Git 观测，响应带回原结果与原件地址。单元收集在原有读取预算内核对所收字节及摘要；写入失败、缺失、替换和地址冲突均须报错。",
         "chrono-ci-check/v2 缺少有效的 .chrono-harness 配置路径时，在获取对象前报错。",
         "两端各自在同一提交解析根 FILEMAP 及同目录受 Git 跟踪的 filemap.*.json。文件检查、选测及启动消费使用该端点的完整登记，自定义 FILEMAP 路径也适用。",

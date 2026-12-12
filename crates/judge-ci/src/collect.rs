@@ -402,6 +402,82 @@ pub(super) fn collect(
     })
 }
 
+/// Check the whole inventory before consuming reports. A failed admission must
+/// identify the rejected row without presenting unvisited rows as verified.
+#[cfg(not(verus_keep_ghost))]
+pub fn inspect_collection(
+    bytes: Result<Vec<u8>, String>,
+    manifest: &str,
+    output: &str,
+    units: &BTreeMap<String, crate::wire::Unit>,
+    required: &[String],
+    mut inspect: impl FnMut(&originals::ReportInput) -> Result<Value, String>,
+) -> Result<(String, Vec<Value>), (String, Value)> {
+    let manifest_sha256 = bytes.as_ref().ok().map(|raw| sha256(raw));
+    let mut reports = vec![];
+    let mut pending: BTreeSet<_> = required.iter().map(String::as_str).collect();
+    let mut missing = Vec::new();
+    let mut rejected = None;
+    let check = (|| -> Result<(), String> {
+        let inputs: Manifest = decode(&bytes?)?;
+        if inputs.schema != "chrono-ci-collection/v1" {
+            return Err("unsupported collection manifest".into());
+        }
+        let mut supplied = BTreeSet::new();
+        let mut paths = BTreeSet::from([manifest, output]);
+        let locator =
+            |r: &originals::ReportInput| object!({"unit":r.unit, "path":r.path, "sha256":r.sha256});
+        for input in &inputs.reports {
+            let reason = if !units.contains_key(&input.unit) {
+                "unknown unit"
+            } else if !supplied.insert(input.unit.as_str()) {
+                "duplicate unit"
+            } else if !paths.insert(input.path.as_str()) {
+                "colliding path"
+            } else if ![&input.sha256, &input.runner_sha256, &input.judge_sha256]
+                .iter()
+                .all(|s| digest(s))
+            {
+                "invalid identity"
+            } else {
+                continue;
+            };
+            rejected = Some(locator(input));
+            return Err(format!("{reason} in CI unit report: {}", input.unit));
+        }
+        missing.extend(
+            pending
+                .iter()
+                .copied()
+                .filter(|unit| !supplied.contains(*unit)),
+        );
+        if !missing.is_empty() {
+            return Err(format!(
+                "missing required CI unit report: {}",
+                missing.join(", ")
+            ));
+        }
+        // Nonselected units may report successful inventory too.
+        for input in &inputs.reports {
+            let row = inspect(input).inspect_err(|_| rejected = Some(locator(input)))?;
+            reports.push(row);
+            pending.remove(input.unit.as_str());
+        }
+        Ok(())
+    })();
+    match (check, manifest_sha256) {
+        (Ok(()), Some(digest)) => Ok((digest, reports)),
+        (Err(cause), digest) => Err((
+            cause,
+            object!({
+                "manifest_sha256":digest, "reports":reports, "unverified_units":pending,
+                "missing_units":missing, "rejected_report":rejected
+            }),
+        )),
+        (Ok(()), None) => unreachable!("reading the manifest is required for success"),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn collect_checked(
     req: &Request,
@@ -427,28 +503,7 @@ fn collect_checked(
         p,
         "manifest_bytes",
         limits.manifest_bytes,
-    )?;
-    let inputs: Manifest = decode(&manifest_bytes)?;
-    if inputs.schema != "chrono-ci-collection/v1" {
-        return Err("unsupported collection manifest".into());
-    }
-    let mut supplied = BTreeSet::new();
-    let mut paths = BTreeSet::from([manifest.to_owned(), config.report_path.clone()]);
-    for input in &inputs.reports {
-        if !units.contains_key(&input.unit)
-            || !supplied.insert(input.unit.clone())
-            || !paths.insert(input.path.clone())
-            || ![&input.sha256, &input.runner_sha256, &input.judge_sha256]
-                .iter()
-                .all(|s| digest(s))
-        {
-            return Err("unknown/duplicate unit report, colliding path or invalid identity".into());
-        }
-    }
-    if !required.iter().all(|u| supplied.contains(u)) {
-        return Err("missing required CI unit report".into());
-    }
-    // Nonselected units may report successful inventory too; unknown or duplicate reports never pass.
+    );
     let not_required: Vec<_> = snapshot
         .plans
         .keys()
@@ -462,10 +517,9 @@ fn collect_checked(
             .into(),
         exit_code: None,
     }];
-    let mut verified = vec![];
     let mut retained_originals = Vec::new();
     let retained_streams = units::reference_publication(&req.host_root, config)?;
-    for input in &inputs.reports {
+    let inspect = |input: &originals::ReportInput| -> Result<Value, String> {
         let bytes = read(
             &req.host_root,
             &input.path,
@@ -567,8 +621,9 @@ fn collect_checked(
                 cause,
                 exit_code: Some(producer.exit_code),
             });
-            verified.push(object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"status":"failed-original-retained"}));
-            continue;
+            return Ok(
+                object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"status":"failed-original-retained"}),
+            );
         }
         let unit_results = response.results;
         let owned = units::selection(&req.host_root, units, selected, &input.unit)?;
@@ -752,7 +807,6 @@ fn collect_checked(
         {
             return Err("unit result coverage differs from plan".into());
         }
-        verified.push(object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"runner_sha256":input.runner_sha256,"judge_sha256":input.judge_sha256,"plan":plan.identity,"status":"verified"}));
         results.push(CheckResult {
             id: format!("ci.unit.{}", input.unit),
             status: Status::Passed,
@@ -760,14 +814,44 @@ fn collect_checked(
                 .into(),
             exit_code: None,
         });
-    }
+        Ok(
+            object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"runner_sha256":input.runner_sha256,"judge_sha256":input.judge_sha256,"plan":plan.identity,"status":"verified"}),
+        )
+    };
+    let (manifest_sha256, verified) = match inspect_collection(
+        manifest_bytes,
+        manifest,
+        &config.report_path,
+        units,
+        &required,
+        inspect,
+    ) {
+        Ok(verified) => verified,
+        Err((cause, diagnostics)) => {
+            let (status, mut failures) = verified_collection::inventory_failure(cause);
+            // Replace the provisional inventory result, preserving completed unit checks.
+            failures.extend(results.into_iter().skip(1));
+            return Ok(Response {
+                protocol: units::scope_protocol(req).into(),
+                request_id: req.request_id.clone(),
+                status,
+                results: failures,
+                evidence: object!({
+                    "scope":config.schema, "execution_scope":req.scope,
+                    "base":req.base, "candidate":req.candidate, "global_selected":selected,
+                    "required_units":required, "collection_failure":diagnostics,
+                    "retained_originals":retained_originals, "executed":[], "parity":"unestablished"
+                }),
+            });
+        }
+    };
     Ok(Response {
         protocol: units::scope_protocol(req).into(),
         request_id: req.request_id.clone(),
         status: verified_collection::response_status(&results),
         results,
         evidence: object!({"scope":config.schema,"execution_scope":req.scope,"base":req.base,"candidate":req.candidate,
-            "global_selected":selected,"required_units":required,"manifest_sha256":sha256(&manifest_bytes),"reports":verified,
+            "global_selected":selected,"required_units":required,"manifest_sha256":manifest_sha256,"reports":verified,
             "collection_limits":limits,"retained_originals":retained_originals,
             "executed":[],"acceptance":"global collection; no business operations executed",
             "input_closure":"incomplete: report identity pins are caller supplied; build provenance and external input closure are not certified",
