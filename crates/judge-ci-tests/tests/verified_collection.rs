@@ -22,6 +22,12 @@ fn large_git_observations_keep_the_original_failed_verdict() {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
 
+    let sha256_hex = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
     let facts = json!({"processes":[{"stdout_zlib_hex":"abcdef".repeat(2000)}]});
     let response = json!({
         "protocol":"chrono-ci-judge/v1","request_id":"run","status":"failed",
@@ -39,7 +45,7 @@ fn large_git_observations_keep_the_original_failed_verdict() {
     let bytes = encode_response(&request, verdict(), |_, dir, text| {
         assert_eq!(dir, directory);
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), facts);
-        let sha256 = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let sha256 = sha256_hex(text.as_bytes());
         Ok(Original {
             path: format!("{dir}git-facts-{sha256}.json"),
             sha256,
@@ -52,7 +58,7 @@ fn large_git_observations_keep_the_original_failed_verdict() {
     assert_eq!(wire["status"], response["status"]);
     assert_eq!(wire["evidence"]["candidate"], "candidate");
     assert!(wire["evidence"].get("git_facts").is_none());
-    let sha = format!("{:x}", Sha256::digest(serde_json::to_vec(&facts).unwrap()));
+    let sha = sha256_hex(&serde_json::to_vec(&facts).unwrap());
     assert_eq!(
         wire["evidence"]["git_facts_original"],
         json!({"sha256":sha,"path":format!("{directory}git-facts-{sha}.json")})
