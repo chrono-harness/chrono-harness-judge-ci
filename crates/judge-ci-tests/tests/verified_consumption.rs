@@ -18,6 +18,10 @@ mod release_observation {
     use vstd::prelude::*;
 
     verus! {
+    pub fn deployed_workflow() -> &'static str {
+        include_str!("../../../.github/workflows/release.yml")
+    }
+
     pub fn query_diagnostic() -> (value: &'static str)
         ensures value@ == "E_REQUIREMENTS: invalid relative path"@,
     { "E_REQUIREMENTS: invalid relative path" }
@@ -193,6 +197,24 @@ mod release_observation {
 #[cfg(all(not(verus_keep_ghost), not(test)))]
 fn main() -> Result<(), String> {
     release_observation::evaluate_observations()
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+#[test]
+fn publishing_build_calls_release_observation() {
+    let launches = |source: &str| {
+        let workflow: serde_yaml::Value = serde_yaml::from_str(source).unwrap();
+        workflow["jobs"]["build"]["steps"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|step| step["run"].as_str())
+            .flat_map(str::lines)
+            .any(|line| line.trim() == "cargo run --quiet --release --locked --manifest-path crates/judge-ci-tests/Cargo.toml --example release_observation -- --build")
+    };
+    let source = release_observation::deployed_workflow();
+    assert!(launches(source));
+    assert!(!launches(&source.replace("-- --build", "-- --skip")));
 }
 
 verus! {
