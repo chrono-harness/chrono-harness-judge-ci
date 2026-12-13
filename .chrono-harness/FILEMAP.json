@@ -1863,7 +1863,11 @@
           "kind": "test-execution",
           "to": "test:judge-ci-tests"
         }
-      ]
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [
@@ -2115,6 +2119,11 @@
     {
       "kind": "runtime-input",
       "from": "environment:GITHUB_JOB",
+      "to": "operation:prepare.check.ci"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "environment:RUNNER_TEMP",
       "to": "operation:prepare.check.ci"
     },
     {
@@ -2542,12 +2551,12 @@
         "edges": [
           {
             "kind": "runtime-input",
-            "from": "input:rust-librustc-driver-6108105cd7e839cf-so",
+            "from": "input:rust-librustc-driver-4f6ebaf8368ebbbd-so",
             "to": "project:judge-ci"
           },
           {
             "kind": "runtime-input",
-            "from": "input:rust-librustc-driver-6108105cd7e839cf-so",
+            "from": "input:rust-librustc-driver-4f6ebaf8368ebbbd-so",
             "to": "project:judge-ci-tests"
           },
           {
@@ -2627,12 +2636,12 @@
         "edges": [
           {
             "kind": "runtime-input",
-            "from": "input:rust-librustc-driver-eea6b8737cd03a8e-dylib",
+            "from": "input:rust-librustc-driver-97877d6cb8c2c408-dylib",
             "to": "project:judge-ci"
           },
           {
             "kind": "runtime-input",
-            "from": "input:rust-librustc-driver-eea6b8737cd03a8e-dylib",
+            "from": "input:rust-librustc-driver-97877d6cb8c2c408-dylib",
             "to": "project:judge-ci-tests"
           },
           {
@@ -2867,12 +2876,12 @@
         "edges": [
           {
             "kind": "runtime-input",
-            "from": "input:rust-librustc-driver-eea6b8737cd03a8e-dylib",
+            "from": "input:rust-librustc-driver-97877d6cb8c2c408-dylib",
             "to": "project:judge-ci"
           },
           {
             "kind": "runtime-input",
-            "from": "input:rust-librustc-driver-eea6b8737cd03a8e-dylib",
+            "from": "input:rust-librustc-driver-97877d6cb8c2c408-dylib",
             "to": "project:judge-ci-tests"
           },
           {
