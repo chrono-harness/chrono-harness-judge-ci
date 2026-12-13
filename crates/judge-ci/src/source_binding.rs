@@ -52,7 +52,8 @@ pub fn compiler_outputs<C, E>(prepared: Result<(), E>, methods: &[BindingMethod<
     let mut names = StringHashSet::new();
     let mut i = 0usize;
     while i < methods.len()
-        invariant i <= methods.len(), forall|name: Seq<char>| #[trigger] names@.contains(name)
+        invariant i <= methods.len(), names.well_formed(),
+            forall|name: Seq<char>| #[trigger] names@.contains(name)
             <==> exists|j: int| 0 <= j < i
                 && methods@[j].operation@ == name && methods@[j].output_contract.is_some(),
         decreases methods.len() - i,
