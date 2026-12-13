@@ -43,7 +43,7 @@ pub fn compiler_outputs<C, E>(prepared: Result<(), E>, methods: &[BindingMethod<
     -> (result: Result<StringHashSet, E>)
     ensures match prepared {
         Err(e) => result == Err::<StringHashSet,E>(e),
-        Ok(()) => result matches Ok(names) && forall|name: Seq<char>| #[trigger] names@.contains(name)
+        Ok(()) => result matches Ok(names) && names.well_formed() && forall|name: Seq<char>| #[trigger] names@.contains(name)
             <==> exists|j: int| 0 <= j < methods.len()
                 && methods@[j].operation@ == name && methods@[j].output_contract.is_some(),
     },
