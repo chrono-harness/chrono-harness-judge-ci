@@ -12,6 +12,43 @@ use expectation::expect;
 use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn unit_version_accepts_different_observations_only_after_a_successful_probe() {
+    use chrono_judge_ci::check_unit_version;
+    use serde_json::json;
+    let unused = |_: &serde_json::Value| panic!("no feature check expected");
+    for declaration in [json!({}), json!({"expected_version":null})] {
+        for stdout in ["tool 2.0.0\n", "tool 2.1.0\n"] {
+            check_unit_version(&declaration, 0, None, stdout, unused).unwrap();
+            assert!(check_unit_version(&declaration, 2, None, stdout, unused).is_err());
+            assert!(check_unit_version(&declaration, 0, Some("timeout"), stdout, unused).is_err());
+        }
+    }
+    let exact = json!({"expected_version":"tool 2.0.0"});
+    check_unit_version(&exact, 0, None, "tool 2.0.0\n", unused).unwrap();
+    assert!(check_unit_version(&exact, 0, None, "tool 2.1.0", unused).is_err());
+    for invalid in [json!(false), json!(" "), json!(123)] {
+        let declaration = json!({"expected_version":invalid});
+        assert!(check_unit_version(&declaration, 0, None, "tool 2.0.0", unused).is_err());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn feature_replay_propagates_the_original_route_diagnostic() {
+    use chrono_judge_ci::check_unit_version;
+    use serde_json::json;
+    let requirements = json!([{"consumer":"build","feature":"format","minimum":"2.1.0"}]);
+    let declaration = json!({"version_requirements":requirements});
+    let rejected = check_unit_version(&declaration, 0, None, "tool 2.0.0", |input| {
+        assert_eq!(input, &requirements);
+        Err("build requires format".into())
+    });
+    assert_eq!(rejected.unwrap_err(), "build requires format");
+    check_unit_version(&declaration, 0, None, "tool 2.1.0", |_| Ok(())).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod report_inventory {
     fn collection_entry(unit: &str) -> serde_json::Value {
         serde_json::json!({

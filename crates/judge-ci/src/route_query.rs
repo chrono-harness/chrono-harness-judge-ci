@@ -214,7 +214,7 @@ pub(super) fn check_receipts(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn read<T: serde::de::DeserializeOwned>(
+pub(super) fn read<T: serde::de::DeserializeOwned>(
     root: &Path,
     program: &Path,
     operation: &str,

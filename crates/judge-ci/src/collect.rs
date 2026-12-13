@@ -138,6 +138,38 @@ pub(super) fn digest(s: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn check_unit_version(
+    declaration: &Value,
+    exit_code: i32,
+    failure: Option<&str>,
+    stdout: &str,
+    check_features: impl FnOnce(&Value) -> Result<(), String>,
+) -> Result<(), String> {
+    if exit_code != 0 || failure.is_some() {
+        return Err(format!(
+            "unit tool version probe exited {exit_code}: {failure:?}"
+        ));
+    }
+    match (
+        &declaration["expected_version"],
+        declaration.get("version_requirements"),
+    ) {
+        (Value::Null, None) => Ok(()),
+        (Value::Null, Some(requirements))
+            if requirements.as_array().is_some_and(|v| !v.is_empty()) =>
+        {
+            check_features(requirements)
+        }
+        (Value::String(expected), None)
+            if !expected.trim().is_empty() && stdout.trim_end() == expected =>
+        {
+            Ok(())
+        }
+        _ => Err("unit tool version/binding mismatch".into()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn process(p: &ProcessResult, environment_matches: bool) -> Result<(), String> {
     if !digest(&p.sha256)
         || p.stdout_sha256 != sha256(&p.stdout_bytes)
@@ -724,16 +756,36 @@ fn collect_checked(
                 || tool.version.cwd != plan.root
                 || tool.version.environment != plan.environment
                 || tool.version.stdin_sha256 != sha256(&[])
-                || declaration["expected_version"]
-                    .as_str()
-                    .is_some_and(|expected| {
-                        tool.version.exit_code != 0
-                            || tool.version.failure.is_some()
-                            || tool.version.stdout.trim_end() != expected
-                    })
             {
                 return Err("unit tool version/binding mismatch".into());
             }
+            check_unit_version(
+                declaration,
+                tool.version.exit_code,
+                tool.version.failure.as_deref(),
+                &tool.version.stdout,
+                |requirements| {
+                    let consumers: Vec<_> = operations
+                        .iter()
+                        .filter(|op| op.method.tool == *id)
+                        .map(|op| &op.method.operation)
+                        .collect();
+                    let reply: Value = super::route_query::read(
+                        &req.host_root,
+                        &routes,
+                        "retained-tool-v1",
+                        &object!({
+                            "tool":tool, "program":tool.program, "version_argv":declaration["version_argv"],
+                            "environment":plan.environment, "root":plan.root, "expected_version":null,
+                            "version_requirements":requirements, "consumers":consumers
+                        }),
+                    )?;
+                    if reply != object!({"sha256":tool.sha256}) {
+                        return Err("unit tool replay digest mismatch".into());
+                    }
+                    Ok(())
+                },
+            )?;
         }
         let expected_ops: Vec<_> = operations
             .iter()
