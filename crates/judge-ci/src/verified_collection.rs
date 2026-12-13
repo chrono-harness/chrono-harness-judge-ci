@@ -429,13 +429,13 @@ pub fn inventory_failure(cause: String) -> (failure: (Status, Vec<CheckResult>))
 
 /// 诊断失败追加原有列表，保全先前顺序、重复及全部字段，并产生失败终态。
 pub fn diagnostic_failure(rows: &mut Vec<CheckResult>) -> (status: Status)
-    ensures rows.len() == old(rows).len() + 1,
-        rows@.take(old(rows).len() as int) == old(rows)@,
-        rows@.last().id@ == "ci.execution-diagnostics"@,
-        rows@.last().status == Status::Failed,
-        rows@.last().cause@ == "execution diagnostic publication failed; original errors retained"@,
-        rows@.last().exit_code.is_none(),
-        status == Status::Failed, status == report_status(rows@),
+    ensures final(rows).len() == old(rows).len() + 1,
+        final(rows)@.take(old(rows).len() as int) == old(rows)@,
+        final(rows)@.last().id@ == "ci.execution-diagnostics"@,
+        final(rows)@.last().status == Status::Failed,
+        final(rows)@.last().cause@ == "execution diagnostic publication failed; original errors retained"@,
+        final(rows)@.last().exit_code.is_none(),
+        status == Status::Failed, status == report_status(final(rows)@),
 {
     rows.push(CheckResult {
         id: "ci.execution-diagnostics".to_string(), status: Status::Failed,
