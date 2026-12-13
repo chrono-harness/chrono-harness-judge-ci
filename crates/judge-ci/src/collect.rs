@@ -138,6 +138,26 @@ pub(super) fn digest(s: &str) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn check_unit_version(
+    declaration: &Value,
+    exit_code: i32,
+    failure: Option<&str>,
+    stdout: &str,
+    check_features: impl FnOnce(&Value) -> Result<(), String>,
+) -> Result<(), String> {
+    if declaration["expected_version"]
+        .as_str()
+        .is_some_and(|expected| {
+            exit_code != 0 || failure.is_some() || stdout.trim_end() != expected
+        })
+    {
+        return Err("unit tool version/binding mismatch".into());
+    }
+    let _ = check_features;
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn process(p: &ProcessResult, environment_matches: bool) -> Result<(), String> {
     if !digest(&p.sha256)
         || p.stdout_sha256 != sha256(&p.stdout_bytes)
@@ -724,16 +744,16 @@ fn collect_checked(
                 || tool.version.cwd != plan.root
                 || tool.version.environment != plan.environment
                 || tool.version.stdin_sha256 != sha256(&[])
-                || declaration["expected_version"]
-                    .as_str()
-                    .is_some_and(|expected| {
-                        tool.version.exit_code != 0
-                            || tool.version.failure.is_some()
-                            || tool.version.stdout.trim_end() != expected
-                    })
             {
                 return Err("unit tool version/binding mismatch".into());
             }
+            check_unit_version(
+                declaration,
+                tool.version.exit_code,
+                tool.version.failure.as_deref(),
+                &tool.version.stdout,
+                |_| Ok(()),
+            )?;
         }
         let expected_ops: Vec<_> = operations
             .iter()
