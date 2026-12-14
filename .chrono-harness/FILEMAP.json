@@ -2120,6 +2120,11 @@
     },
     {
       "kind": "runtime-input",
+      "from": "input:verus-launcher",
+      "to": "project:judge-ci"
+    },
+    {
+      "kind": "runtime-input",
       "from": "environment:PATH",
       "to": "project:judge-ci"
     },
@@ -2136,6 +2141,11 @@
     {
       "kind": "runtime-input",
       "from": "tool:verus",
+      "to": "project:judge-ci-tests"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "input:verus-launcher",
       "to": "project:judge-ci-tests"
     },
     {
