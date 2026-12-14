@@ -65,7 +65,7 @@ dependencies:
         repo_id: 245293917
     'chrono-harness/chrono-harness-ci@component-actions/stable':
         ref: 'component-actions/stable'
-        commit: 'sha1-18e4fefda453e4019364d15b0b6ccdacb6e45127'
+        commit: 'sha1-f922faf67a1f987f2579579d11b09442a31d6099'
         owner_id: 359866493
         repo_id: 1467653019
         uses:
