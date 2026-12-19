@@ -4,30 +4,30 @@
   "requirements": [
     {
       "id": "judge-ci/operation-output-binding",
-      "title": "绑定实际操作及证明输出",
-      "behavior": "本地与离线收集复用 bind_operation_output，按完整操作和参数绑定唯一登记方法、原进程回执、退出状态和失败记录。",
+      "title": "Bind the operation that ran to its proof outputs",
+      "behavior": "Local execution and offline collection both use bind_operation_output. They match the full operation and its arguments to one registered method, the original process receipt, exit status and failure record.",
       "acceptance": [
-        "声明 output_contract 的操作须回读编译库、完整依赖、固定源码与证明报告。普通操作退出 0 且无失败及额外证明观测时，返回成功且没有证明条目。",
-        "失败或中断保留现场。所有自有进程结束且回执持久保存后，所有者核对并释放运行目录内的编译输出。"
+        "For operations declaring output_contract, read back the compiled library, all dependencies, pinned sources and proof report. An ordinary operation that exits 0 with no failures or extra proof observations succeeds without proof entries.",
+        "Preserve the working files on failure or interruption. Once all owned processes have ended and their receipts are durable, the owner verifies and releases the compiler outputs in the run directory."
       ],
       "requires": []
     },
     {
       "id": "judge-ci/scoped-unit-collection",
-      "title": "限定范围的 CI 收集",
-      "details": "收集成功时 evidence.reports 给出已校验条目。收集输入被拒绝时判定为 failed，evidence.required_units 给出必需范围，collection_failure 保留已核验条目、未核齐单元、缺少的条目和具体拒绝项。判定只覆盖本次实际提供的原件，不保证以后仍能读取。",
-      "behavior": "scoped 检查从 policy.facts_config 选择固定候选的 Git 绑定。使用同一读取器取得两端登记、提交父子、index 和脏状态，执行后再核对实际输入。",
+      "title": "Collect scoped CI unit results",
+      "details": "On success, evidence.reports lists the verified entries. Rejected collection input yields failed. Read evidence.required_units for the required scope and collection_failure for verified entries, units still unaccounted for, missing entries and specific rejections. This verdict covers the originals supplied on this attempt. Their future availability is unknown.",
+      "behavior": "Scoped checks use policy.facts_config to select the pinned candidate’s Git binding. The same reader obtains both registrations, commit parentage, index and dirty state. Recheck the actual inputs after execution.",
       "acceptance": [
-        "缺少必需报告、错绑报告或原件不可读时不能通过；保留原始错误、能定位的拒绝项和已检查的范围。未核齐的单元不能计作成功。",
-        "核齐必需单元且清单条目唯一后才读取各报告。重复和冲突条目不得增加覆盖，调换报告顺序不能把失败变成通过。",
-        "已准备的短检查由 Runner 提供原件目录与实际 stdout 预算。包含换行的完整响应超限时，判官按摘要保留 Git 观测，响应带回原结果与原件地址。单元收集在原有读取预算内核对所收字节及摘要；写入失败、缺失、替换和地址冲突均须报错。",
-        "chrono-ci-check/v2 缺少有效的 .chrono-harness 配置路径时，在获取对象前报错。",
-        "两端各自在同一提交解析根 FILEMAP 及同目录受 Git 跟踪的 filemap.*.json。文件检查、选测及启动消费使用该端点的完整登记，自定义 FILEMAP 路径也适用。",
-        "根 FILEMAP 声明 reserved_files 时，CI 用各端点固定 Git 路径和模式请求登记判官的 filemap-tree-view-v1，并将返回的具体文件行用于清单、选测和路由。",
-        "变更新增、修改或移除预留文件时，声明必须与固定基线一致。维护变更可以先登记尚无匹配文件的预留声明。",
-        "两端的固定父树中，160000 commit 与完整 OID 组成一条须在 FILEMAP 登记的路径。常规输入和链接目标仍要求普通 blob，或在链接指向目录时要求其内容均为普通 blob。",
-        "按 FILEMAP 选中的操作顺序调用 routes 和 projects。版本查询失败、原件损坏或显式精确版本不匹配时拒绝。无版本要求时保留实际执行物、原环境与版本输出。存在功能下限时用单元的实际操作和原件请求 routes 复核，不用收集机的版本替代。",
-        "仅有 FILEMAP 文档字节变化且候选完整覆盖时，允许补齐历史缺失的普通文件行；保留所有旧行与非文件声明，补登记路径走候选真实边的 DELTA 选测，并在选择证据中保留原基线漏登清单。内容变化、不完整补齐和其他登记变更仍拒绝。"
+        "Missing required reports, incorrectly bound reports and unreadable originals prevent a pass. Keep the original error, identifiable rejected entries and scope already checked. Never count incomplete units as successful.",
+        "Read the reports only after accounting for every required unit and confirming unique manifest entries. Duplicate or conflicting entries cannot increase coverage. Reordering the reports cannot turn a failure into a pass.",
+        "For a prepared short check, Runner supplies the originals directory and actual stdout budget. If the entire response including its newline exceeds that budget, retain Git observations by digest and return the original result with their location. During unit collection verify the received bytes and digest within the existing read budget. Report failed writes, missing data, replacements and location conflicts.",
+        "Reject chrono-ci-check/v2 before fetching objects if the .chrono-harness configuration path is missing or invalid.",
+        "At each endpoint, resolve the root FILEMAP and tracked filemap.*.json siblings at the same commit. Use that complete registration for file validation, test selection and startup consumption, including custom FILEMAP paths.",
+        "When the root FILEMAP declares reserved_files, pass each endpoint’s fixed Git paths and modes to the registration judge’s filemap-tree-view-v1. Use the returned concrete rows for inventory, test selection and routing.",
+        "Adding, changing or deleting a reserved file requires the same declaration as the fixed baseline. A maintenance change can first register a reservation with no matching files.",
+        "In each pinned parent tree, a 160000 commit with a full OID counts as one path requiring FILEMAP registration. Ordinary inputs and link targets must still be regular blobs. If a link targets a directory, all its contents must be regular blobs.",
+        "Call routes and projects in FILEMAP selection order. Reject failed version queries, damaged originals and explicit exact-version mismatches. Without a version requirement, preserve the actual executable, environment and version output. For a minimum feature requirement, ask routes to recheck the unit’s actual operations and originals. The collector’s tool version cannot stand in for the unit’s.",
+        "A change confined to FILEMAP document bytes may fill missing historical regular-file rows if the candidate covers the entire inventory. Preserve all existing rows and non-file declarations. Select tests for repaired paths using the candidate’s actual DELTA edges. Keep the list of baseline omissions in the selection evidence. Reject content changes, partial repairs and any other registration edits."
       ],
       "requires": []
     }

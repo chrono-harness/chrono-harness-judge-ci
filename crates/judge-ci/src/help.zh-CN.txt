@@ -1,0 +1,16 @@
+chrono-judge-ci - 核对单元原始报告并汇总 CI 结果
+  chrono-judge-ci --version
+  chrono-judge-ci < request.json
+  chrono-judge-ci requirements-v1 < query.json
+  chrono-judge-ci --help [en|zh-CN]
+
+标准输入接收一个不超过 1 MiB 的 JSON 对象，标准输出返回 JSON。
+从被检查的宿主根目录运行 requirements-v1，提供 profile 和 operation
+（schedule、collect、full-schedule、full-collect 或 unit-originals）。
+
+退出 0 表示查询成功，或判定既非 failed 也非 blocked。
+退出 1 表示 failed 或 blocked。查看 evidence.required_units 和 collection_failure
+中的缺项或拒绝项，核对报告路径与摘要。
+退出 2 表示请求或读写错误。遇到 E_REQUEST 时核对判定请求的 JSON。
+遇到 E_REQUIREMENTS 时核对查询字段、配方及相对宿主的路径。
+遇到 E_OUTPUT 时检查输出目标。字段清单见 README.zh-CN.md。

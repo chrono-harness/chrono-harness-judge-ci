@@ -1,0 +1,16 @@
+chrono-judge-ci - verify original unit reports and aggregate CI results
+  chrono-judge-ci --version
+  chrono-judge-ci < request.json
+  chrono-judge-ci requirements-v1 < query.json
+  chrono-judge-ci --help [en|zh-CN]
+
+Send one JSON object up to 1 MiB on stdin. Read JSON on stdout.
+From the checked host root, use requirements-v1 with profile and operation
+(schedule, collect, full-schedule, full-collect or unit-originals).
+
+Exit 0 means the query succeeded or the verdict is neither failed nor blocked.
+Exit 1 means failed or blocked. Check evidence.required_units and
+collection_failure for missing or rejected reports. Verify paths and digests.
+Exit 2 means a request or I/O error. For E_REQUEST check the judgment JSON.
+For E_REQUIREMENTS check the query fields, profile and host-relative paths.
+For E_OUTPUT check the output destination. See README.md for field lists.
