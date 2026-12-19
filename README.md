@@ -1,100 +1,102 @@
 # chrono-harness-judge-ci
 
-核对执行单元的原始结果并汇总 CI 状态。
+[中文](README.zh-CN.md) · [Setup and contribution](.chrono-harness/USAGE.md) · [Product specification](spec/catalog.json)
 
-在仓库根目录运行 `mise exec -- ./check.sh`。本仓的 mise 配置固定 Verus 版本，按变更验证CI 原件准入与汇总。
+`chrono-judge-ci` checks original unit results and computes a CI verdict. Use it when you need to find the required units or explain why an aggregate failed. [chrono-ci](https://github.com/chrono-harness/chrono-harness-ci) handles GitHub run and attempt identities, job selection and downloads.
 
-产品和测试从本仓源码与 crates.io 锁文件独立构建。运行时通过宿主安装的 `chrono-harness` 获取固定两端的 Git 事实、原进程回执、受保留策略管理的文件和准备阶段身份，通过 `chrono-judge-routes` 查询执行单元、计划与回执。本仓开发环境使用本仓 mise 配置中的发行版本及 SHA-256。
+## Get started
 
-## CI 输入查询
+Follow the [setup guide](.chrono-harness/USAGE.md), then run `mise exec -- chrono-judge-ci --version` to see the installed release. For standalone use, install the platform binary from a [release](https://github.com/chrono-harness/chrono-harness-judge-ci/releases) and verify it against that release’s SHA256SUMS. The product and tests build independently from this repository’s sources and locked crates.io dependencies. The [mise recipe](.config/mise/conf.d/chrono-harness.toml) pins developer tools and their SHA-256 values.
 
-从被检查的 Git 宿主根目录运行 `chrono-judge-ci requirements-v1`。stdin 接收一个不超过 1 MiB 的 JSON 对象。成功时 stdout 返回一个 JSON 对象并退出 0，输入或判定失败时 stderr 给出原因并退出 2。所有路径均相对宿主。调用者可以单独安装本仓 release 中的平台二进制并用同一发行的 SHA256SUMS 校验。
+In a build from this source, use `chrono-judge-ci --help` for English or `chrono-judge-ci --help zh-CN` for Chinese.
 
-| operation | 除 profile 之外的输入 | 成功结果 |
+Without a subcommand, send the judgment request as JSON on stdin. Read the JSON verdict on stdout. A completed judgment exits 1 for `failed` or `blocked` and 0 otherwise. Request or I/O errors exit 2. Check stderr for `E_REQUEST`, or `E_REQUIREMENTS` on queries.
+
+<a id="ci-输入查询"></a>
+## Query CI inputs
+
+Run `chrono-judge-ci requirements-v1` from the checked Git host’s root. Send one JSON object of at most 1 MiB on stdin with `operation`, `profile` and the fields below. Paths are relative to that root. Success returns one JSON object on stdout and exits 0. Invalid input or a failed query writes a diagnostic to stderr and exits 2.
+
+| Operation | Additional fields | Result |
 | --- | --- | --- |
-| schedule | base、candidate、initial | required_units、global_selected、变更路径与 Git 观察 |
-| collect | base、candidate、initial、manifest | required_units、global_selected、选择依据与 Git 观察 |
-| full-schedule | base、candidate | full 配置下的调度要求与 Git 观察 |
-| full-collect | base、candidate、context、scope | full 的汇总要求与 Git 观察。按需读取登记的历史转换报告 |
-| unit-originals | profile_sha256、unit、report、transport | 通过原件核验后的 unit、report_sha256 |
+| `schedule` | base, candidate, initial | required_units, global_selected, changed paths and Git observations |
+| `collect` | base, candidate, initial, manifest | required_units, global_selected, selection explanation and Git observations |
+| `full-schedule` | base, candidate | full scheduling requirements and Git observations |
+| `full-collect` | base, candidate, context, scope | full collection requirements and Git observations, reading registered transition reports as needed |
+| `unit-originals` | profile_sha256, unit, report, transport | unit and report_sha256 after original verification |
 
-其中 `report` 包含原发布路径 `path` 和 `sha256`。`transport` 的 `source_directory` 标识上传目录，`directory` 标识本次下载目录。原件读取沿用宿主的报告限制、摘要和准备记录校验。常规判官仍直接从 stdin 接收判定请求。
+For `unit-originals`, supply the original publication `path` and `sha256` in `report`. Set `transport.source_directory` to the upload directory and `transport.directory` to the download directory. Reading the original report checks host limits, digests and preparation receipts.
 
-### FILEMAP fragments / FILEMAP 分片
+## Investigate a failed collection
+
+1. Start with `evidence.required_units`. Inspect `collection_failure` for verified entries, outstanding units, missing items and rejections. On success, read `evidence.reports`.
+2. Check each producer, path, digest and unit against the same candidate and manifest. Resolve omissions and duplicates before retrying the original request. Keep the failure even if another attempt passed.
+3. For an operation with `output_contract`, check the compiled library, dependencies, fixed sources and proof report. A process can exit 0 and still fail source binding. Preserve the files until all processes have ended and their receipts are durable.
+
+## How selection and replay work
+
+The installed `chrono-harness` supplies Git facts for both revisions, original process receipts, retained files and preparation identities. `chrono-judge-routes` supplies unit, plan and receipt queries. Public commands exchange JSON. The product and tests have no registration source dependency. Registration owns snapshot, retention and reference syntax, with their native tests and applicable proofs.
+
+<a id="filemap-fragments--filemap-分片"></a>
+### FILEMAP fragments
 
 A partial historical file inventory still blocks ordinary changes. A complete inventory-only repair may add exactly the missing regular-file rows while preserving every existing row, every non-file declaration, all tracked paths and all non-FILEMAP bytes and modes. CI retains the original omissions in `selection_explanation.forward_file_registration`; the new rows enter normal candidate-edge selection alongside all historical edges. The candidate must pass full inventory validation. This narrow transition does not admit content edits, policy changes or incomplete repairs.
 
-
 Scoped CI reads the configured root FILEMAP and its tracked `filemap.*.json` siblings at each commit. For example, add project-owned file rows to `.chrono-harness/filemap.project.json` beside `.chrono-harness/FILEMAP.json`. A host with a single FILEMAP can keep its current file. File validation, test selection and startup consumption share the registration judge’s `filemap-view-v1` result. If `policy.filemap` selects a custom root outside the registered snapshot, CI obtains its documents from the runner’s `git-facts-v1` operation `filemap-at`.
-
-scoped CI 在基线和候选的各自提交中读取根 FILEMAP 及同目录受 Git 跟踪的 `filemap.*.json`。例如，在 `.chrono-harness/FILEMAP.json` 同目录添加 `filemap.project.json` 就可以登记项目自己的文件。单表宿主可以沿用现有文件。文件校验、选测和启动消费使用 registration 判官 `filemap-view-v1` 返回的同一结果。当 `policy.filemap` 选择了登记快照之外的自定义根路径时，CI 通过 runner 的 `git-facts-v1` 操作 `filemap-at` 读取该路径及同目录的分片。
-
-A scoped host using this release installs chrono-judge-registration v0.1.27 to project its FILEMAP, projects registry and CI profile from each commit. A scoped v3 host declares each unit and its report in `policy.units`. Shards can assign their own plans to one of those units. An edit to membership selects the added or removed members. Moving a unit's report selects all producers of the old and new reports. [Registration release and checksums](https://github.com/chrono-harness/chrono-harness-judge-registration/releases/tag/v0.1.27)
-
-书库分片可以登记项目操作，并用 `unit_tests` 把同一分片的计划分配到独立 CI 配方的 `policy.units`。CI 分别从基线和候选读取文件、项目和配方，再用各端点的登记结果调度、执行和收集。单元增减成员时，仅此项变化涉及的计划进入选测。单元改换报告路径时，新旧报告的全部生产者进入选测。
 
 For scoped CI and full-schedule route selection, a root FILEMAP with `reserved_files` uses the installed registration judge’s `filemap-tree-view-v1`. Each call receives that endpoint’s fixed Git paths and modes. Concrete rows feed inventory and their declared edges feed test and route selection. When a delta touches a reserved file, CI requires the same `reserved_files` in both commits. The registration owner can merge an empty reservation first, then a later change can add the matching file.
 
-根 FILEMAP 声明 `reserved_files` 时，scoped CI 和全量调度的路由选择调用已安装的登记判官 `filemap-tree-view-v1`，传入该端点的固定 Git 路径及模式。展开的文件行进入清单，其声明的边用于选测和路由。DELTA 涉及预留文件时，CI 要求两个提交的 `reserved_files` 一致。登记所有者可先合入尚无对应文件的预留声明，再通过后续变更新增匹配的文件。
+[Registration v0.1.27](https://github.com/chrono-harness/chrono-harness-judge-registration/releases/tag/v0.1.27) documents projection of FILEMAP, projects and CI profiles from each commit. In scoped v3, declare units and reports in `policy.units`. Fragments can register project operations and assign plans via `unit_tests`. Each endpoint’s own registrations drive scheduling, execution and collection. Membership changes select the added or removed plans. Moving a report selects all producers of its old and new paths.
 
-scoped CI 遇到 schema 2 的项目登记时，通过 `chrono-judge-projects check-pairs-v1` 核对变更涉及的项目或脚本。宿主在工具登记中声明 `chrono-judge-projects` 时按其 `program` 启动，否则从 PATH 解析。调用使用当前配置登记的时间和输出上限。宿主从本仓 mise 配置所列的固定发行安装项目判官。
+### Projects and execution plans
 
-scoped 调度使用本仓 mise 配置中的独立 FILEMAP 发行。宿主可在工具登记的 `chrono-judge-filemap.program` 指定安装位置，默认从 PATH 选择。完整调度和收集从 PATH 调用 FILEMAP 和 routes，FILEMAP 通过 mixed 分类变更。调度沿用已登记的 Git 环境。收集使用原请求和登记的历史转换原件。响应中的 `git_facts` 与 `filemap_git_facts` 分别记录 CI 和 FILEMAP 实际发生的 Git 调用。
+For schema 2 projects, scoped CI checks affected project and script pairs with `chrono-judge-projects check-pairs-v1`, using registered time and output limits. Install the pinned release. Set `program` in the tools registration for projects, routes, registration and FILEMAP, or let scoped CI resolve them on PATH. Full scheduling and collection resolve FILEMAP and routes on PATH. FILEMAP uses mixed to classify changes.
 
-直接 scoped 配置的 `policy.environment` 提供操作使用的固定值，`policy.inherit_environment` 列出从调用者读取的变量名。工具版本和操作收据会发布这些选中输入。使用 `registration_config` 的宿主在登记配置的 `environment.inherit` 中选择继承项。
+Scheduling uses the registered Git environment. Collection uses the original request and registered historical transition originals. Read `git_facts` for CI’s actual Git calls and `filemap_git_facts` for FILEMAP’s calls. In direct scoped profiles, set fixed values in `policy.environment` and names to inherit in `policy.inherit_environment`. With `registration_config`, use `environment.inherit` in that configuration. Tool observations and operation receipts publish selected inputs.
 
-scoped CI 执行已选操作时使用宿主安装的 `chrono-judge-projects execute-plan-v1` 和 `chrono-judge-routes`。可在宿主的 tools 登记这两个程序的路径，未登记时按 PATH 查找。CI 从 projects 接收每个操作的回执和原始流，在本仓核对计划和操作集合，并把实时诊断写入宿主选择的日志。业务失败和诊断写入失败分别进入检查结果。
+1. For scoped v4, install registration with `check-documents-v1`. Initial and two-commit checks submit the fixed candidate documents and verify the effective configuration path before checking entry bindings.
+2. For endpoints with `configuration_edges`, submit the complete FILEMAP and effective configuration to `configuration-edges-v1`. Include the selected additional edges in impact analysis. Each endpoint retains its own bindings, including v1 rules for historical projects and both sides of retirements and replacements.
+3. The candidate host’s `scoped-execution-v1` validates projects, plan limits, scheduling and reference syntax together. Use that call’s original plan and schedule declarations, terminal operations and test owners. With `causal_consumption`, read both startup configurations, check selected production, installation and consumption commands and select evidence tests for affected relationships. The judge checks preparation commands and prerequisites.
+4. Scoped scheduling and replay expand operations through `scoped-operations-v1`. Before execution, `prepare-scoped-plan-v1` observes registered tools and builds a plan using request bindings and the report path. Check host root, bindings, tests and scheduling parameters. Pass the plan to `chrono-judge-projects execute-plan-v1`. Check the returned operations and receipts, keep original streams and publish live diagnostics. Record operation and diagnostic failures separately.
+5. During collection, expand retained output and submit the whole plan and receipts to the same installed routes using `check-scoped-plan-v1`. Verify plan identity and operations. Process receipt comparisons in plan order, then check proof outputs and unit results. Runner and routes own source inventory and selected-root validation. Scoped scheduling and collection use routes v2 plans. Timeouts above 9007199254740991 travel as decimal strings in plans, observations and receipts. Installed routes restores and validates the full u64.
 
-scoped 计划从已安装的 routes 查询。调度和回放使用 `scoped-operations-v1` 展开已选操作，准备执行时使用 `prepare-scoped-plan-v1` 观察登记的工具并生成计划。CI 核对返回的宿主根、绑定、所选测试与调度参数，再交给 projects 执行。本仓 mise 配置固定了支持这两个命令的 routes 发行和各平台摘要。
+Both modes send registrations, impacted nodes and ordered operations to `source-plan-v1`. Check returned commits and Git bindings, append reads in execution order to `git_facts` and propagate route errors.
 
-收集单元原件时，CI 展开已留存的进程输出，将整份计划和回执交给同一个已安装的 routes。它校验返回的计划身份和操作集合，按计划顺序处理每个回执的比较结果，并继续检查本仓负责的证明输出和单元结果。
+### Full checks and historical transitions
 
-完整 CI 调度与收集调用 routes 的 `full-operations-v1`。它们传入各端点已解释的登记和当前测试的操作绑定，包括历史解释结果。调度核对所有测试的单元归属，收集回放原始操作顺序。完整收集先校验登记路径和父目录，再用操作系统解析链接并比较规范路径。Verus 判法使用该路径比较结果和 JSON 解码得到的声明版本与摘要。只有声明一致才读取真实文件并比较 SHA-256，文件读取失败沿用原诊断。
+Full scheduling calls `chrono-harness git-facts-v1` on PATH. One runner session supplies both configuration checks, snapshots and Git process records. The candidate snapshot’s effective configuration selects timeout and output limits. Full scheduling and collection call `full-operations-v1` with interpreted registrations and current test bindings, including historical results. Scheduling checks all unit assignments. Collection replays operation order. Validate registered paths and parents before resolving links through the OS and comparing canonical paths. For Verus, compare paths, JSON versions and digests before reading the actual files and checking SHA-256. Keep original read errors.
 
-完整与 scoped CI 都将两端的登记、受影响节点和有序操作提交给 routes 的 `source-plan-v1`。judge-ci 核对返回的提交与 Git 绑定，将 routes 的读取按实际发生顺序写入 `git_facts`，并将其判定错误交给调用方。
+With `policy.registration_config`, scoped DELTA calls registration’s `ci-transition-v1` (available since v0.1.0-alpha.20). Check commit identities and retired tests, preserve historical transitions and costs, and record additional Git processes in order. Since v0.1.0-alpha.21, full scheduling rejects historical configurations requiring a decoder. Full collection requests only migration units actually selected by registration from the original report provider. Scoped startup consumption uses methods, plans and owners from one endpoint check. Query tests affected by resource or output contention only when schedule declarations change.
 
-scoped CI 把原请求的绑定字段及报告路径交给 routes 生成计划，收集时用 `check-scoped-plan-v1` 校验原件。生产 Cargo 清单仅按 JSON 协议消费 routes。源码库存与所选根的组合验证由 runner 和 routes 分别维护。
+### Results and diagnostics
 
-CI profile 的 `policy.artifacts` 按完整文件名或带末尾斜杠的目录登记本地产物。报告、收集和运输仍使用登记的目录。
+Register local artifacts in `policy.artifacts` by full filename or directory with a trailing slash. Reporting, collection and transport use registered directories.
 
-scoped CI 用候选宿主的 chrono-judge-registration 执行 `scoped-execution-v1`，由登记判官在同一次调用中校验项目、执行计划限额、调度和引用语法，返回测试的终止操作和所有者。CI 使用该次校验对应的原始计划和调度声明。含 `configuration_edges` 的端点先将完整 FILEMAP 和有效配置交给同一已安装工具的 `configuration-edges-v1`，把选中的附加边纳入影响计算。基线和候选使用各自的登记，历史 v1 项目登记沿用其原有绑定规则。宿主可在工具登记中指定该命令的位置，省略时按 PATH 解析。退役与替换判断沿用两端各自的绑定。
+Set `global_execution_evidence: "retained-results/v1"` in policy to retain global results. For each actual execution, find `result.json` beside `launch.json` and verify the complete receipt against stdout, stderr and launch originals. Read path, byte count and SHA-256 in `evidence.executed[].result_original`. Archive the directory with the host check. The result and three originals together must fit `collection_limits.report_bytes` per operation (default 64 MiB). Independent units still return transferable receipts for collect.
 
-使用 scoped CI 的宿主可以在检查策略中登记 `causal_consumption`。CI 判官在基线和候选提交中读取启动配置，核对所选生产、安装和使用命令，并为受变更影响的关系选择已登记的证据测试。它在本仓验证准备命令及前置条件。
+For `execution_diagnostics: "chrono-log-stderr/v1"`, install chrono-diagnostics with `trace-events-v1`. Set the path in the same bound `policy.tools` or use PATH. Explicit streams, rotating host files and business receipts can coexist. Log write failure produces a separate check result while preserving the business exit and original receipt.
 
-启用 v4 登记的 scoped 宿主安装支持 `check-documents-v1` 的 chrono-judge-registration。CI 在首次检查和两个提交的比较中把固定候选文档交给已登记的安装程序，核对它返回的有效配置路径，再验入口绑定。
+<a id="单元汇总与准备条件的证明"></a>
+## Verify aggregation and preparation
 
-全局检查可以在 policy 中声明 `global_execution_evidence: "retained-results/v1"`。判官从每项实际执行的 `launch.json` 定位同目录的 `result.json`，读取 stdout、stderr 和启动原件并核对完整回执。响应在 `evidence.executed[].result_original` 返回结果文件的路径、字节数和 SHA-256，运行后的目录随宿主检查归档保存。每项操作的结果文件和三份原件合计受 `collection_limits.report_bytes` 约束，默认 64 MiB。独立 unit 仍使用可移交给 collect 的回执格式。
+Run `mise exec -- ./check.sh` at this repository’s root. Git changes select the real library build, native tests and separate pinned Verus runs for applicable product and test roots. Check compiler dependency lists, execution receipts and original output for each root.
 
-采用 `execution_diagnostics: "chrono-log-stderr/v1"` 的宿主需安装支持 `trace-events-v1` 的 chrono-diagnostics。可以在同一份已绑定的 policy.tools 中指定其路径，默认从 PATH 解析。显式日志流、宿主滚动文件和业务回执可同时使用。日志写入失败会作为独立检查结果保留，业务操作的退出码及原始回执仍可读取。
-
-在 scoped 配置声明 `policy.registration_config` 的 DELTA 检查中，CI 从宿主选中的 `chrono-judge-registration` 调用 `ci-transition-v1`。该命令自登记工具 `v0.1.0-alpha.20` 提供。CI 核对提交身份与所选退役测试，保留历史转换和原成本，并把额外的 Git 进程按调用顺序写入现有报告。
-
-完整调度和收集使用已安装的 registration 解释两端登记与测试操作。调度遇到需要解码器的历史配置时拒绝执行。收集只从原报告提供方请求 registration 实际选中的迁移单元。scoped 启动消费从同一次端点检查中取得方法、计划和测试所有者。调度声明变化时才查询受资源或输出争用影响的测试。以上路径自 registration `v0.1.0-alpha.21` 提供。
-
-CI 的 Rust 产品及测试清单不再依赖 registration 源码。历史 Rust 再导出的快照、保留记录和引用语法函数由 registration 提供，原生用例和适用证明在该仓库执行。CI 接收公开命令的结果并保留自己的业务选择与回执。
-
-完整调度从 PATH 中的 `chrono-harness git-facts-v1` 读取基线和候选登记。两次配置核验、两端快照和 Git 进程记录来自同一个已安装的 runner 会话。CI 使用候选快照指定的有效配置选择超时和输出限额。
-
-## 单元汇总与准备条件的证明
-
-在本仓运行 `mise exec -- ./check.sh`。该命令构建实际库、运行原生测试，对以下 Verus 根分别调用固定验证器，并以编译器生成的依赖清单、执行回执和原始输出逐项核对。
-
-| 生产根和使用方 | 判定 | 独立预期 |
+| Production root | Caller and obligation | Independent expectations |
 | --- | --- | --- |
-| `verified_collection.rs`，由 `collect.rs` 和 `lib.rs` 调用 | 由单元结果归约汇总状态，核对所选操作、结果集合及执行状态 | `judge-ci-tests/tests/verified_collection.rs` |
-| `verified_consumption.rs`，由 `consumption.rs` 调用 | 对照登记，核对准备步骤的命令和验证前置操作 | `judge-ci-tests/tests/verified_consumption.rs` |
+| `verified_collection.rs` | `collect.rs` and `lib.rs` reduce unit results and check selected operations, result sets and execution status | `judge-ci-tests/tests/verified_collection.rs` |
+| `verified_consumption.rs` | `consumption.rs` checks preparation commands and required verification steps against registration | `judge-ci-tests/tests/verified_consumption.rs` |
 
-两组测试根也由同一入口独立验证。GitHub 提供的 run、attempt、所选单元及下载归 `chrono-ci` 负责。`requirements-v1` 的 `unit-originals` 根据宿主配置、传输位置与摘要读取原报告及其准备收据。
+<a id="本仓本地检查的清理"></a>
+## Retain evidence and clean up
 
-## 本仓本地检查的清理
+A worktree lease spans the entire local check. Under `.chrono-harness/state/`, look in `preparation/` for preparation inputs and original reports, `admission/` for unit results and `collection/` for aggregation. Proof libraries and compiler dependency lists remain in `admission-proofs/` through native consumption and receipt handoff. Native builds use `native-check/`. Copy evidence you still need to durable storage before daily cleanup.
 
-开发者运行 `mise exec -- ./check.sh` 时，工作树租约覆盖整个检查。准备输入和原报告写入 `.chrono-harness/state/preparation/`，单元结果在 `.chrono-harness/state/admission/`，汇总在 `.chrono-harness/state/collection/`。证明编译库和依赖清单进入 `admission-proofs/`，保留至原生检查读取完毕并交接回执，原生构建使用专属的 `native-check/` 临时目录。需要保留的结果应在当日清理前复制到持久存储。
+From the primary checkout, run one maintenance pass with
 
-在主检出运行 `mise exec -- chrono-worktree maintain --host-root . --config .chrono-harness/worktree.json
-```` 可执行一轮工作树维护。独占执行者核对身份、租约与源码保全情况，然后回收符合条件的产物。
+```sh
+mise exec -- chrono-worktree maintain --host-root . --config .chrono-harness/worktree.json
+```
 
-同一日历批次共用截止时刻。调度器在运行且取得排他租约时回收已登记的空闲目录。首次登记前已有的目录需要核对、转存并显式接管。普通任务工作树在超过 24 小时且唯一源码已保全后可整树回收；仍在使用的原件继续保管。工作树日志和处置报告在一天的窗口及当前使用方结束后滚动。工具包位于 mise 共享安装目录，本仓的 bin/ 只保存链接。
+An exclusive worker checks identity, leases and source preservation before reclaiming eligible outputs. A calendar batch shares one deadline. When running with an exclusive lease, the scheduler reclaims registered idle directories. Inspect and transfer earlier contents before explicitly taking over directories predating registration. Ordinary task worktrees idle for 24 consecutive hours can be reclaimed after preserving unique sources. Retain originals still in use. Rotate worktree logs and disposition reports after the one-day window and once current readers finish. mise holds the shared packages. The repository’s bin/ contains links.
 
-限定范围的调度和收集读取 routes v2 计划。超过 9007199254740991 的操作超时在计划、工具观察与回执中采用十进制字符串，重读时恢复完整 u64，校验由已安装的 routes 执行。
-
-在实现 PR 中更新本产品能力的行为、验收条件和前置依赖。可在组织入口运行 `mise exec -- chrono-spec list judge-ci` 浏览本仓条款。[本产品规范](spec/catalog.json) · [SPEC 协议](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md)
+Update behavior, acceptance and dependencies with implementation PRs. At the [project entry](https://github.com/chrono-harness/chrono-harness-main) run `mise exec -- chrono-spec list judge-ci`. See the [catalog](spec/catalog.json) and [SPEC protocol](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/graph.md).

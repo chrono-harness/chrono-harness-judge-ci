@@ -29,7 +29,34 @@ pub fn write_diagnostic(output: &mut impl Write, code: &str, message: &str) -> b
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub fn help(args: &[std::ffi::OsString]) -> Option<&'static str> {
+    match args {
+        [flag] if flag == "--help" => Some(include_str!("help.txt")),
+        [flag, locale] if flag == "--help" && locale == "en" => Some(include_str!("help.txt")),
+        [flag, locale] if flag == "--help" && locale == "zh-CN" => {
+            Some(include_str!("help.zh-CN.txt"))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn run() -> u8 {
+    if let Some(text) = help(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+        return finish(
+            std::io::stdout()
+                .lock()
+                .write_all(text.as_bytes())
+                .map(|_| 0),
+            |error| {
+                write_diagnostic(
+                    &mut std::io::stderr().lock(),
+                    "E_OUTPUT",
+                    &error.to_string(),
+                )
+            },
+        );
+    }
     if std::env::args_os().skip(1).eq(["--version"]) {
         return finish(
             writeln!(

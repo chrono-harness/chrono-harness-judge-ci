@@ -1360,6 +1360,20 @@ mod cli;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn help_selects_one_language_only_for_explicit_requests() {
+    use cli::help;
+    let en = help(&["--help".into()]).unwrap();
+    assert_eq!(Some(en), help(&["--help".into(), "en".into()]));
+    let zh = help(&["--help".into(), "zh-CN".into()]).unwrap();
+    assert!(en.contains("README.md") && !en.contains("README.zh-CN.md"));
+    assert!(zh.contains("README.zh-CN.md") && !zh.contains("README.md"));
+    assert!(help(&[]).is_none());
+    assert!(help(&["--help".into(), "fr".into()]).is_none());
+    assert!(help(&["requirements-v1".into(), "--help".into()]).is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn diagnostics_preserve_request_status_with_open_and_closed_writers() {
     use std::io::{self, Write};
     struct Closed;
