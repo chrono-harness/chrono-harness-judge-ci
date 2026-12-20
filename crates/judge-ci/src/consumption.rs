@@ -67,7 +67,7 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
     };
     let c: Contract =
         serde_json::from_value(value.clone()).map_err(|e| format!("E_CONSUMPTION_SCHEMA: {e}"))?;
-    if c.schema != "chrono-internal-causal-consumption/v1" || c.shared_startup.is_empty() {
+    if !contract_header(&c.schema, c.shared_startup.len()) {
         return Err("E_CONSUMPTION_SCHEMA: unsupported or empty contract".into());
     }
     let mut rows = BTreeMap::new();
@@ -102,17 +102,18 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
         }
         for (path, output) in &chain.data_outputs {
             relative_path(path)?;
-            if output.producer.is_empty()
-                || output.consumer.is_empty()
-                || chain.preparation.is_none()
-            {
+            if !data_binding(
+                &output.producer,
+                &output.consumer,
+                chain.preparation.is_some(),
+            ) {
                 return Err(
                     "E_CONSUMPTION_SCHEMA: data output requires producer and preparation consumer"
                         .into(),
                 );
             }
         }
-        if !chain.evidence.test.starts_with("test:") || chain.evidence.test.len() == 5 {
+        if !evidence_id(chain.evidence.test.as_bytes()) {
             return Err("E_CONSUMPTION_SCHEMA: evidence test identity".into());
         }
         if rows.insert(chain.id.clone(), chain).is_some() {
@@ -278,15 +279,21 @@ pub fn validate_delta(
     for id in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
         let a = before.get(id);
         let b = after.get(id);
-        let selected = old.is_none()
-            || a != b
-            || a.zip(old)
-                .map(|(c, s)| s.affected(c, changed, affected))
-                .transpose()?
-                .unwrap_or(false)
-            || b.map(|c| new.affected(c, changed, affected))
-                .transpose()?
-                .unwrap_or(false);
+        let selected = chain_selected(
+            old.is_some(),
+            a == b,
+            || {
+                a.zip(old)
+                    .map(|(c, s)| s.affected(c, changed, affected))
+                    .transpose()
+                    .map(|v| v.unwrap_or(false))
+            },
+            || {
+                b.map(|c| new.affected(c, changed, affected))
+                    .transpose()
+                    .map(|v| v.unwrap_or(false))
+            },
+        )?;
         if !selected {
             result.historical.insert(id.clone());
             continue;
@@ -317,10 +324,11 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
-    if units["schema"] != "chrono-github-units/v1"
-        || units["job_gating"]["startup"]["schema"] != "chrono-shared-startup/v1"
-        || startup["schema"] != "chrono-host-startup/v1"
-    {
+    if !startup_schema(
+        units["schema"].as_str(),
+        units["job_gating"]["startup"]["schema"].as_str(),
+        startup["schema"].as_str(),
+    ) {
         return Err("unsupported startup/units schema".into());
     }
     let consumer = &units["job_gating"]["startup"]["consumers"][&c.consumer];
@@ -366,15 +374,7 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     {
         return Err("producer/caller invocation mismatch".into());
     }
-    if produce.len() != 5
-        || produce[2] != "."
-        || produce[3] != c.startup
-        || produce[4] != "produce"
-        || install.len() != 6
-        || install[..4] != produce[..4]
-        || install[4] != "install"
-        || install[5] != c.consumer
-    {
+    if !startup_commands(&produce, &install, &c.startup, &c.consumer) {
         return Err("producer/caller not bound to startup/consumer".into());
     }
     let profiles = startup["consumers"][&c.consumer]
@@ -431,9 +431,7 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         }
         verify = verification;
     }
-    if verify.len() != 6
-        || verify[..4] != produce[..4]
-        || verify[4] != "verify"
+    if !verification_command(&produce, &verify)
         || !profiles.iter().any(|p| p == &verify[5])
         || startup["profiles"][&verify[5]]["build"] != true
     {
@@ -465,7 +463,10 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
             let destination = nonempty(&output["destination"])?;
             relative_path(source)?;
             relative_path(destination)?;
-            if !installed.insert(destination.to_owned()) || !sources.insert(source.to_owned()) {
+            if !unique_output(
+                installed.insert(destination.to_owned()),
+                sources.insert(source.to_owned()),
+            ) {
                 return Err("ambiguous installed output".into());
             }
             if let Some(data) = c.data_outputs.get(destination) {
@@ -642,9 +643,10 @@ pub fn check_scoped<'a>(
                 }
             }
         };
-        if check["policy"].get("causal_consumption").is_some()
-            && check["schema"] != "chrono-ci-check/v3"
-        {
+        if !scoped_profile(
+            check["policy"].get("causal_consumption").is_some(),
+            check["schema"].as_str(),
+        ) {
             return Err("E_CONSUMPTION_SCHEMA: scoped v3 profile required".into());
         }
         let (filemap, startup) =
@@ -701,6 +703,97 @@ use super::verified_text::equal_text;
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 verus! {
+pub fn contract_header(schema: &str, chains: usize) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-internal-causal-consumption/v1"@ && chains > 0),
+{
+    schema == "chrono-internal-causal-consumption/v1" && chains > 0
+}
+
+pub fn scoped_profile(adopted: bool, schema: Option<&str>) -> (ok: bool)
+    ensures ok == (!adopted || (schema matches Some(s) && s@ == "chrono-ci-check/v3"@)),
+{
+    !adopted || matches!(schema, Some(s) if s == "chrono-ci-check/v3")
+}
+
+pub fn data_binding(producer: &str, consumer: &str, prepared: bool) -> (ok: bool)
+    ensures ok == (prepared && producer@ != ""@ && consumer@ != ""@),
+{
+    prepared && producer != "" && consumer != ""
+}
+
+pub fn evidence_id(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() > 5 && bytes@[0] == 116 && bytes@[1] == 101
+        && bytes@[2] == 115 && bytes@[3] == 116 && bytes@[4] == 58),
+{
+    bytes.len() > 5 && bytes[0] == b't' && bytes[1] == b'e' && bytes[2] == b's'
+        && bytes[3] == b't' && bytes[4] == b':'
+}
+
+pub fn unique_output(destination: bool, source: bool) -> (ok: bool)
+    ensures ok == (destination && source),
+{
+    destination && source
+}
+
+/// A change selects immediately. Otherwise propagate the first lookup failure and
+/// consult the second endpoint only when the first did not select the chain.
+pub fn chain_selected<E, A: FnOnce() -> Result<bool,E>, B: FnOnce() -> Result<bool,E>>(
+    baseline: bool, unchanged: bool, previous: A, current: B) -> (selected: Result<bool,E>)
+    requires baseline && unchanged ==> previous.requires(()),
+        baseline && unchanged && previous.ensures((), Ok(false)) ==> current.requires(()),
+    ensures if !baseline || !unchanged { selected == Ok(true) } else {
+        (previous.ensures((), selected) && selected != Ok(false))
+        || (previous.ensures((), Ok(false)) && current.ensures((), selected))
+    },
+{
+    if !baseline || !unchanged { return Ok(true); }
+    match previous() { Ok(false) => current(), other => other }
+}
+
+pub fn startup_schema(units: Option<&str>, shared: Option<&str>, startup: Option<&str>) -> (ok: bool)
+    ensures ok == ((units matches Some(s) && s@ == "chrono-github-units/v1"@)
+        && (shared matches Some(s) && s@ == "chrono-shared-startup/v1"@)
+        && (startup matches Some(s) && s@ == "chrono-host-startup/v1"@)),
+{
+    matches!(units, Some(s) if s == "chrono-github-units/v1")
+        && matches!(shared, Some(s) if s == "chrono-shared-startup/v1")
+        && matches!(startup, Some(s) if s == "chrono-host-startup/v1")
+}
+
+pub open spec fn same_command(left: Seq<String>, right: Seq<String>) -> bool {
+    left.len() == 5 && right.len() == 6 && forall|i:int| 0 <= i < 4 ==> left[i]@ == right[i]@
+}
+
+fn common_command(left: &[String], right: &[String]) -> (ok: bool)
+    ensures ok == same_command(left@, right@),
+{
+    if left.len() != 5 || right.len() != 6 { return false; }
+    let mut i = 0usize;
+    while i < 4
+        invariant left.len() == 5, right.len() == 6, i <= 4,
+            forall|j:int| 0 <= j < i ==> left@[j]@ == right@[j]@,
+        decreases 4 - i,
+    {
+        if left[i].as_str() != right[i].as_str() { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn startup_commands(produce: &[String], install: &[String], startup: &str, consumer: &str) -> (ok: bool)
+    ensures ok == (same_command(produce@, install@) && produce@[2]@ == "."@ && produce@[3]@ == startup@
+        && produce@[4]@ == "produce"@ && install@[4]@ == "install"@ && install@[5]@ == consumer@),
+{
+    common_command(produce, install) && produce[2].as_str() == "." && produce[3].as_str() == startup
+        && produce[4].as_str() == "produce" && install[4].as_str() == "install" && install[5].as_str() == consumer
+}
+
+pub fn verification_command(produce: &[String], verify: &[String]) -> (ok: bool)
+    ensures ok == (same_command(produce@, verify@) && verify@[4]@ == "verify"@),
+{
+    common_command(produce, verify) && verify[4].as_str() == "verify"
+}
+
 
 /// Return the already admitted declarations for this exact commit.
 pub fn scoped_declarations<'a, T>(

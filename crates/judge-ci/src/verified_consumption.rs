@@ -7,6 +7,8 @@ pub mod rules;
 mod verified_text;
 #[cfg(not(verus_keep_ghost))]
 pub mod rules {
-    pub use crate::consumption::matches_preparation;
+    pub use crate::consumption::{
+        chain_selected, matches_preparation, startup_commands, verification_command,
+    };
 }
 pub use rules::*;

@@ -29,6 +29,128 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub fn candidate_allowed(has_path: bool, absolute: bool, name: bool, valid: bool) -> (ok: bool)
+    ensures ok == (has_path && absolute && name && valid),
+{
+    has_path && absolute && name && valid
+}
+
+pub fn producer_command(path: bool, argv: bool) -> (result: Result<(), &'static str>)
+    ensures result == if path && argv { Ok(()) } else { Err("unit judge command differs from profile") },
+{
+    if path && argv { Ok(()) } else { Err("unit judge command differs from profile") }
+}
+
+pub fn stored_report_error(schema: Option<&str>, expected: &str, path: Option<&str>, declared: &str)
+    -> (error: Option<&'static str>)
+    ensures error == if !(schema matches Some(v) && v@ == expected@) { Some("unit transport failed") }
+        else if !(path matches Some(v) && v@ == declared@) { Some("original report path mismatch") }
+        else { None },
+{
+    if !matches!(schema, Some(v) if v == expected) { Some("unit transport failed") }
+    else if !matches!(path, Some(v) if v == declared) { Some("original report path mismatch") }
+    else { None }
+}
+
+pub fn remaining_limit(limit: u64, consumed: u64) -> (left: u64)
+    ensures left == if consumed >= limit { 0int } else { limit - consumed },
+{
+    if consumed >= limit { 0 } else { limit - consumed }
+}
+
+pub fn report_source<'a,T>(retained: bool, decoded: &'a T, inline: &'a T) -> (source: &'a T)
+    ensures source == if retained { decoded } else { inline },
+{
+    if retained { decoded } else { inline }
+}
+
+pub fn preparation_matches(base: bool, actual: &str, candidate: &str, profile: &str,
+    expected: &str, scope: bool) -> (ok: bool)
+    ensures ok == (base && actual@ == candidate@ && profile@ == expected@ && scope),
+{
+    base && actual == candidate && profile == expected && scope
+}
+
+pub struct OriginalBinding<'a> {
+    pub protocol: &'a str,
+    pub scope: bool,
+    pub base: bool,
+    pub candidate: &'a str,
+    pub expected: &'a str,
+    pub initial: bool,
+    pub initial_expected: bool,
+    pub profile: &'a str,
+    pub profile_expected: &'a str,
+    pub config: &'a str,
+    pub digest: &'a str,
+    pub runner: Option<&'a str>,
+    pub expected_runner: &'a str,
+    pub producer: &'a str,
+    pub judge: &'a str,
+    pub stdin: &'a str,
+    pub request: &'a str,
+    pub response: bool,
+    pub cwd: bool,
+    pub failure: bool,
+}
+
+impl<'a> OriginalBinding<'a> {
+    pub fn matches(&self) -> (ok: bool)
+        ensures ok == (self.protocol@ == "chrono-ci-judge/v2"@ && self.scope && self.base && self.candidate@ == self.expected@
+            && self.initial == self.initial_expected && self.profile@ == self.profile_expected@ && self.config@ == self.digest@
+            && (self.runner matches Some(r) && r@ == self.expected_runner@) && self.producer@ == self.judge@
+            && self.stdin@ == self.request@ && self.response && self.cwd && !self.failure),
+    {
+        self.protocol == SCOPED_PROTOCOL && preparation_matches(self.base, self.candidate, self.expected, self.profile, self.profile_expected, self.scope)
+            && self.initial == self.initial_expected && self.config == self.digest && matches!(self.runner, Some(r) if r == self.expected_runner)
+            && self.producer == self.judge && self.stdin == self.request && self.response && self.cwd && !self.failure
+    }
+}
+
+pub struct Partition {
+    pub schema: bool,
+    pub base: bool,
+    pub candidate: bool,
+    pub scope: bool,
+    pub owned: bool,
+    pub global: bool,
+    pub required: bool,
+    pub other: bool,
+    pub excluded: bool,
+    pub unblocked: bool,
+}
+
+impl Partition {
+    pub fn matches(&self) -> (ok: bool)
+        ensures ok == (self.schema && self.base && self.candidate && self.scope && self.owned && self.global && self.required && self.other && self.excluded && self.unblocked),
+    {
+        self.schema && self.base && self.candidate && self.scope && self.owned && self.global && self.required && self.other && self.excluded && self.unblocked
+    }
+}
+
+pub struct VersionBinding<'a> {
+    pub program: &'a str,
+    pub declared: &'a str,
+    pub actual: &'a str,
+    pub digest: &'a str,
+    pub path: bool,
+    pub absolute: bool,
+    pub argv: bool,
+    pub root: bool,
+    pub environment: bool,
+    pub stdin: &'a str,
+    pub empty: &'a str,
+}
+
+impl<'a> VersionBinding<'a> {
+    pub fn matches(&self) -> (ok: bool)
+        ensures ok == (self.program@ == self.declared@ && self.actual@ == self.digest@ && self.path && self.absolute && self.argv
+            && self.root && self.environment && self.stdin@ == self.empty@),
+    {
+        self.program == self.declared && self.actual == self.digest && self.path && self.absolute && self.argv && self.root && self.environment && self.stdin == self.empty
+    }
+}
+
 /// Choose the collector's validation contract from the actual preparation and report label.
 pub fn identity_environment(label: Option<&str>, prepared: bool) -> (mode: Option<bool>)
     ensures mode == match label {
@@ -391,21 +513,23 @@ impl UnitOriginals {
                     let candidates: Vec<String> =
                         serde_json::from_value(wire["program_candidates_sha256"].clone())
                             .map_err(|_| "unit program candidate identities missing")?;
-                    producer.environment.contains_key("PATH")
-                        && producer.executable.is_absolute()
-                        && producer.executable.file_name() == Some(std::ffi::OsStr::new(program))
-                        && candidates.iter().all(|value| digest(value))
-                        && candidates.contains(&crate::codec::digest(&producer.executable)?)
+                    candidate_allowed(
+                        producer.environment.contains_key("PATH"),
+                        producer.executable.is_absolute(),
+                        producer.executable.file_name() == Some(std::ffi::OsStr::new(program)),
+                        candidates.iter().all(|value| digest(value)),
+                    ) && candidates.contains(&crate::codec::digest(&producer.executable)?)
                 }
             }
             None => return Err("unsupported unit environment representation".into()),
         };
         let expected_argv = std::iter::once(producer.executable.to_string_lossy().into_owned())
             .chain(config.judge.args.iter().cloned());
-        if !path_matches || !expected_argv.eq(producer.argv.iter().cloned()) {
-            return Err("unit judge command differs from profile".into());
-        }
-        Ok(())
+        producer_command(
+            path_matches,
+            expected_argv.eq(producer.argv.iter().cloned()),
+        )
+        .map_err(String::from)
     }
 }
 
@@ -450,18 +574,23 @@ pub fn unit_originals(
             requirements::admitted_report(&raw, &sha256(&raw), &reference.original.sha256)
                 .ok_or_else(|| format!("original report digest mismatch: {unit} ({path})"))?;
         let original = json(admitted)?;
-        if original["schema"] != report_schema {
-            return Err(format!("unit transport failed: {}", unit));
-        }
-        if original["retained_report"] != reference.original.path {
-            return Err(format!("original report path mismatch: {}", unit));
+        if let Some(cause) = stored_report_error(
+            original["schema"].as_str(),
+            report_schema,
+            original["retained_report"].as_str(),
+            &reference.original.path,
+        ) {
+            return Err(format!("{cause}: {unit}"));
         }
         retained_report_path = Some(path);
-        (original, limits.report_bytes - raw.len() as u64)
+        (
+            original,
+            remaining_limit(limits.report_bytes, raw.len() as u64),
+        )
     } else {
         (
             published,
-            limits.report_bytes.saturating_sub(bytes.len() as u64),
+            remaining_limit(limits.report_bytes, bytes.len() as u64),
         )
     };
     if !report_transport(
@@ -500,7 +629,7 @@ pub fn unit_originals(
             object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
             |original| {
                 let raw = read(original, remaining)?;
-                remaining -= raw.len() as u64;
+                remaining = remaining_limit(remaining, raw.len() as u64);
                 Ok(raw)
             },
         )?
@@ -734,41 +863,48 @@ fn collect_checked(
         {
             let prepared: PreparedCheck =
                 serde_json::from_value(binding["result"].clone()).map_err(|e| e.to_string())?;
-            if prepared.base != req.base
-                || prepared.candidate != req.candidate
-                || prepared.profile != req.config_path
-                || !crate::wire::scope_matches(&prepared.scope, &original.scope)
-            {
+            if !preparation_matches(
+                prepared.base == req.base,
+                &prepared.candidate,
+                &req.candidate,
+                &prepared.profile,
+                &req.config_path,
+                crate::wire::scope_matches(&prepared.scope, &original.scope),
+            ) {
                 return Err("original preparation differs from collected unit".into());
             }
         }
         let decoded = json(&producer.stdout_bytes)?;
-        let response_value = if retained_streams {
-            &decoded
-        } else {
-            &report["response"]
-        };
+        let response_value = report_source(retained_streams, &decoded, &report["response"]);
         let response = unit_response(response_value, &original.request_id, producer.exit_code)?;
-        if original.protocol != units::SCOPED_PROTOCOL
-            || !crate::wire::scope_matches(
+        let binding = OriginalBinding {
+            protocol: &original.protocol,
+            scope: crate::wire::scope_matches(
                 &original.scope,
                 &Some(Scope::Unit {
                     unit: input.unit.clone(),
                 }),
-            )
-            || original.base != req.base
-            || original.candidate != req.candidate
-            || original.initial != req.initial
-            || original.config_path != req.config_path
-            || original.config_sha256 != req.config_sha256
-            || report["runner"]["sha256"] != input.runner_sha256
-            || producer.sha256 != input.judge_sha256
-            || producer.stdin_sha256
-                != sha256(&serde_json::to_vec(&original).map_err(|e| e.to_string())?)
-            || &decoded != response_value
-            || producer.cwd != original.host_root
-            || producer.failure.is_some()
-        {
+            ),
+            base: original.base == req.base,
+            candidate: &original.candidate,
+            expected: &req.candidate,
+            initial: original.initial,
+            initial_expected: req.initial,
+            profile: &original.config_path,
+            profile_expected: &req.config_path,
+            config: &original.config_sha256,
+            digest: &req.config_sha256,
+            runner: report["runner"]["sha256"].as_str(),
+            expected_runner: &input.runner_sha256,
+            producer: &producer.sha256,
+            judge: &input.judge_sha256,
+            stdin: &producer.stdin_sha256,
+            request: &sha256(&serde_json::to_vec(&original).map_err(|e| e.to_string())?),
+            response: &decoded == response_value,
+            cwd: producer.cwd == original.host_root,
+            failure: producer.failure.is_some(),
+        };
+        if !binding.matches() {
             return Err(format!(
                 "unit endpoints/config/scope/executable/original response mismatch: {}",
                 input.unit
@@ -796,17 +932,20 @@ fn collect_checked(
         let unit_results = response.results;
         let owned = units::selection(&req.host_root, units, selected, &input.unit)?;
         let e = &response.evidence;
-        if e["scope"] != config.schema
-            || e["base"] != object!(req.base)
-            || e["candidate"] != req.candidate
-            || e["execution_scope"] != object!(original.scope)
-            || e["selected"] != object!(owned)
-            || e["global_selected"] != object!(selected)
-            || e["required_units"] != object!(required)
-            || e["assigned_elsewhere"] != object!(selected.difference(&owned).collect::<Vec<_>>())
-            || e["not_required"] != object!(not_required)
-            || e["blocked"] != object!([])
-        {
+        let binding = Partition {
+            schema: e["scope"] == config.schema,
+            base: e["base"] == object!(req.base),
+            candidate: e["candidate"] == req.candidate,
+            scope: e["execution_scope"] == object!(original.scope),
+            owned: e["selected"] == object!(owned),
+            global: e["global_selected"] == object!(selected),
+            required: e["required_units"] == object!(required),
+            other: e["assigned_elsewhere"]
+                == object!(selected.difference(&owned).collect::<Vec<_>>()),
+            excluded: e["not_required"] == object!(not_required),
+            unblocked: e["blocked"] == object!([]),
+        };
+        if !binding.matches() {
             return Err("unit obligation partition differs from current global plan".into());
         }
         let plan: Execution =
@@ -884,15 +1023,20 @@ fn collect_checked(
             )?;
             let mut argv = vec![tool.path.to_string_lossy().into_owned()];
             argv.extend(strings(&declaration["version_argv"])?);
-            if tool.program != declaration["program"].as_str().ok_or("tool program")?
-                || tool.version.sha256 != tool.sha256
-                || tool.version.executable != tool.path
-                || !tool.path.is_absolute()
-                || tool.version.argv != argv
-                || tool.version.cwd != plan.root
-                || tool.version.environment != plan.environment
-                || tool.version.stdin_sha256 != sha256(&[])
-            {
+            let binding = VersionBinding {
+                program: &tool.program,
+                declared: declaration["program"].as_str().ok_or("tool program")?,
+                actual: &tool.version.sha256,
+                digest: &tool.sha256,
+                path: tool.version.executable == tool.path,
+                absolute: tool.path.is_absolute(),
+                argv: tool.version.argv == argv,
+                root: tool.version.cwd == plan.root,
+                environment: tool.version.environment == plan.environment,
+                stdin: &tool.version.stdin_sha256,
+                empty: &sha256(&[]),
+            };
+            if !binding.matches() {
                 return Err("unit tool version/binding mismatch".into());
             }
             check_unit_version(

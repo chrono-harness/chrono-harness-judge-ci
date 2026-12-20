@@ -10,6 +10,56 @@ use chrono_judge_ci::verified_consumption as policy;
 mod consumption_tests;
 use vstd::prelude::*;
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn delta_stops_on_the_first_decisive_endpoint() {
+    let unexpected = || -> Result<bool, &str> { panic!("unexpected endpoint read") };
+    assert_eq!(
+        policy::chain_selected(false, true, unexpected, unexpected),
+        Ok(true)
+    );
+    assert_eq!(
+        policy::chain_selected(true, false, unexpected, unexpected),
+        Ok(true)
+    );
+    assert_eq!(
+        policy::chain_selected(true, true, || Err("base"), unexpected),
+        Err("base")
+    );
+    assert_eq!(
+        policy::chain_selected(true, true, || Ok(true), unexpected),
+        Ok(true)
+    );
+    assert_eq!(
+        policy::chain_selected(true, true, || Ok(false), || Err("candidate")),
+        Err("candidate")
+    );
+    assert_eq!(
+        policy::chain_selected::<(), _, _>(true, true, || Ok(false), || Ok(false)),
+        Ok(false)
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn startup_commands_share_the_producer_configuration() {
+    let produce = ["sh", "run", ".", "a", "produce"].map(String::from);
+    let mut install = ["sh", "run", ".", "a", "install", "unit_a"].map(String::from);
+    assert!(policy::startup_commands(&produce, &install, "a", "unit_a"));
+    assert!(!policy::startup_commands(
+        &produce,
+        &install[..5],
+        "a",
+        "unit_a"
+    ));
+    install[3] = "b".into();
+    assert!(!policy::startup_commands(&produce, &install, "a", "unit_a"));
+    install[4] = "verify".into();
+    assert!(!policy::verification_command(&produce, &install));
+    install[3] = "a".into();
+    assert!(policy::verification_command(&produce, &install));
+}
+
 // Cargo builds this same release obligation as an executable for the publishing workflow.
 mod release_observation {
     #[cfg(not(verus_keep_ghost))]
