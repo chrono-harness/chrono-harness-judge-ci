@@ -26,6 +26,10 @@
 | full-collect | base、candidate、context、scope | full 的汇总要求与 Git 观察。按需读取登记的历史转换报告 |
 | unit-originals | profile_sha256、unit、report、transport | 通过原件核验后的 unit、report_sha256 |
 
+含换行的查询回复超过 8 MiB 时，默认保留决策和路径，将存在的 `selection_explanation`、`git_facts` 和 `filemap_git_facts` 换成 `evidence_digests` 中的同名条目。每个条目的 `bytes` 和 `sha256` 对应该字段值的紧凑 JSON。使用 `requirements-v1 --full-evidence` 可在本次调用直接获取完整观察。重新调用会观察新的进程。决策字段本身仍须满足调用方的字节限制。
+
+准备后的判词超出 Runner 限制时，判官先保留 Git 事实原件。若仍超限，可将 `evidence.selection_explanation` 编成 `chrono-ci-evidence-zstd/v1`。按标准 Base64 解码 `base64`，在本地大小上限内使用 Zstandard 解压。使用前核对 JSON 原文的 `bytes` 和 `sha256`。Runner 仍执行原有上限。
+
 其中 `report` 包含原发布路径 `path` 和 `sha256`。`transport` 的 `source_directory` 标识上传目录，`directory` 标识本次下载目录。原件读取沿用宿主的报告限制、摘要和准备记录校验。常规判官仍直接从 stdin 接收判定请求。
 
 ## 排查收集失败

@@ -1,7 +1,7 @@
 chrono-judge-ci - verify original unit reports and aggregate CI results
   chrono-judge-ci --version
   chrono-judge-ci < request.json
-  chrono-judge-ci requirements-v1 < query.json
+  chrono-judge-ci requirements-v1 [--full-evidence] < query.json
   chrono-judge-ci --help [en|zh-CN]
 
 Send one JSON object up to 1 MiB on stdin. Read JSON on stdout.
