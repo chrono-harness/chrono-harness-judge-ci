@@ -313,6 +313,7 @@ pub fn check_tree_alias(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8a8240e13e40831a56c859e49a6ac409d85653d0f0cfa32f90e32954e4615e98 Deserialize profile policy and supply native environment, path and tool fields to profile_version, inherited_key_allowed, operation_bounds and units::validate.
 fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     units::reference_publication(root, c)?;
     let needs_facts = profile_version(&c.schema, c.policy.get("facts_config").is_some())?;
@@ -848,6 +849,7 @@ fn snapshot(
     Ok(snapshot)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a98fb1af5bd3f4e8f023a089a457c952e8ba2975f084dc62990238111d05963e Read the native checkout and index flags and supply checkout_error with the untracked artifact lookup.
 fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -863,7 +865,7 @@ fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<()
         reason: String,
     }
     let checkout: Checkout = reader.checkout(root, &p.artifacts)?;
-    if checkout.head != candidate {
+    if !verified_collection::verified_text::equal_text(&checkout.head, candidate) {
         return Err("checkout HEAD does not equal candidate".into());
     }
     let issue: Option<IndexIssue> = crate::runtime_session::Session::query(
@@ -871,27 +873,27 @@ fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<()
         "judge-evidence-v1",
         object!({"operation":"checkout-index-issue","flags":checkout.index_flags}),
     )?;
-    if let Some(issue) = issue {
-        return Err(format!(
+    match checkout_error(issue, checkout.tracked.len(), || {
+        checkout
+            .untracked
+            .into_iter()
+            .find(|path| !p.is_declared_artifact(path))
+    }) {
+        Some(CheckoutError::Index(issue)) => Err(format!(
             "unsupported index flags ({}): {}",
             issue.reason, issue.path
-        ));
+        )),
+        Some(CheckoutError::Tracked) => Err("dirty tracked candidate inputs/index".into()),
+        Some(CheckoutError::Unknown(path)) => Err(format!("untracked nonartifact input: {path}")),
+        None => Ok(()),
     }
-    if !checkout.tracked.is_empty() {
-        return Err("dirty tracked candidate inputs/index".into());
-    }
-    for path in checkout.untracked {
-        if !p.is_declared_artifact(&path) {
-            return Err(format!("untracked nonartifact input: {path}"));
-        }
-    }
-    Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ecfabdf0386431dfac7e2bd816849128e1f614b7830d78793b2df55b24c00b47 Enumerate both native BTreeMap key ranges and pass the two lookups and value comparator to endpoint_change.
 fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BTreeSet<String> {
     a.keys()
         .chain(b.keys())
-        .filter(|k| a.get(*k) != b.get(*k))
+        .filter(|k| endpoint_change(a.get(*k), b.get(*k), |left, right| left == right))
         .cloned()
         .collect()
 }
@@ -899,6 +901,7 @@ fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BT
 /// Existing declarations and file contents remain historical data; missing rows
 /// are not invented for the base. Their new candidate edges enter ordinary DELTA.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4457c30657196e66ba28d5ea7108a95a34f0a0967882a6c4a6fc132930668c1f Project native FILEMAP row sets and filesystem siblings for repair_file_allowed, repair_rows and repair_complete.
 pub fn forward_file_registration(
     base: &str,
     filemap_path: &str,
@@ -948,18 +951,17 @@ pub fn forward_file_registration(
             return Err(reject("non-FILEMAP bytes or file mode changed"));
         }
     }
-    if missing
-        .iter()
-        .any(|path| !regular_blob_mode(&before_tree[path].0))
-    {
-        return Err(reject("missing historical file is not a regular blob"));
-    }
-    if before_rows
-        .iter()
-        .any(|(path, row)| candidate_rows.get(path) != Some(row))
-    {
-        return Err(reject("existing file row changed or was removed"));
-    }
+    repair_rows(
+        missing
+            .iter()
+            .all(|path| regular_blob_mode(&before_tree[path].0)),
+        || {
+            before_rows
+                .iter()
+                .all(|(path, row)| candidate_rows.get(path) == Some(row))
+        },
+    )
+    .map_err(reject)?;
     let added: BTreeSet<_> = candidate_rows
         .keys()
         .filter(|path| !before_rows.contains_key(*path))
@@ -987,6 +989,7 @@ pub fn forward_file_registration(
 }
 /// Check the actual document before projections consume reservations or expand configuration edges.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0a114c4040a684fd8bc8410f1660a8f0a18ff27e141ee7e26a583b48831902cc Extract the two JSON file arrays into ordered maps and supply their lookups to registration_conflict.
 pub fn registration_document_additions(
     mut before: Value,
     mut candidate: Value,
@@ -1011,22 +1014,34 @@ pub fn registration_document_additions(
         Ok(by_path)
     };
     let old_rows = files(&mut before)?;
-    let mut new_rows = files(&mut candidate)?;
-    if before != candidate {
-        return Err("non-file FILEMAP declaration changed".into());
-    }
-    for (path, old_row) in old_rows {
-        if new_rows.remove(&path).as_ref() != Some(&old_row) {
-            return Err(format!("existing file row changed or moved: {path}"));
+    let new_rows = files(&mut candidate)?;
+    let conflict = registration_conflict(
+        before == candidate,
+        || {
+            old_rows
+                .iter()
+                .find(|(path, row)| new_rows.get(*path) != Some(*row))
+                .map(|(path, _)| path.clone())
+        },
+        || {
+            new_rows
+                .keys()
+                .find(|path| !old_rows.contains_key(*path) && !missing.contains(*path))
+                .cloned()
+        },
+    );
+    match conflict {
+        Some(RowConflict::Metadata) => Err("non-file FILEMAP declaration changed".into()),
+        Some(RowConflict::Existing(path)) => {
+            Err(format!("existing file row changed or moved: {path}"))
         }
+        Some(RowConflict::Extra(path)) => Err(format!("added row was already registered: {path}")),
+        None => Ok(()),
     }
-    if let Some(path) = new_rows.keys().find(|path| !missing.contains(*path)) {
-        return Err(format!("added row was already registered: {path}"));
-    }
-    Ok(())
 }
 /// Include changed row identities even when only a FILEMAP shard changed in Git.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b6c60d029d5f773b5c7764d6b9e80b3d9c18705f00ca00a33a59253d2fd084f8 Union the changed row keys with Git paths in a BTreeSet using the verified file_seed name.
 pub fn file_row_seeds(
     paths: &BTreeSet<String>,
     before_rows: &BTreeMap<String, Value>,
@@ -1036,7 +1051,7 @@ pub fn file_row_seeds(
         .iter()
         .cloned()
         .chain(changed(before_rows, candidate_rows))
-        .map(|path| format!("file:{path}"))
+        .map(|path| file_seed(&path))
         .collect()
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
@@ -2008,9 +2023,11 @@ fn inventory_profile(
                 )?;
             }
         }
-        if !repaired.is_empty()
-            && (old.registry != new.registry || old.policy.units != new.policy.units)
-        {
+        if !repair_declarations(
+            repaired.len(),
+            || old.registry == new.registry,
+            || old.policy.units == new.policy.units,
+        ) {
             return Err(format!(
                 "unregistered tracked path at {}: {}; forward registration denied: projects or CI unit declarations changed",
                 base.ok_or("missing previous commit")?,
@@ -2637,6 +2654,84 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn endpoint_change<'a,T, F: FnOnce(&'a T, &'a T) -> bool>(before: Option<&'a T>, after: Option<&'a T>, same: F)
+    -> (changed: bool)
+    requires match (before,after) { (Some(a),Some(b)) => same.requires((a,b)), _ => true },
+    ensures match (before,after) {
+        (None,None) => !changed, (Some(a),Some(b)) => same.ensures((a,b), !changed), _ => changed,
+    },
+{
+    match (before,after) { (None,None) => false, (Some(a),Some(b)) => !same(a,b), _ => true }
+}
+
+pub fn file_seed(path: &str) -> (seed: String)
+    ensures seed@ == "file:"@ + path@,
+{
+    let mut seed = "file:".to_string();
+    seed.push_str(path);
+    seed
+}
+
+pub enum RowConflict { Metadata, Existing(String), Extra(String) }
+
+pub fn registration_conflict<A: FnOnce() -> Option<String>, B: FnOnce() -> Option<String>>(
+    same_metadata: bool, changed: A, extra: B) -> (error: Option<RowConflict>)
+    requires same_metadata ==> changed.requires(()),
+        same_metadata && changed.ensures((), None) ==> extra.requires(()),
+    ensures match error {
+        Some(RowConflict::Metadata) => !same_metadata,
+        Some(RowConflict::Existing(path)) => same_metadata && changed.ensures((), Some(path)),
+        Some(RowConflict::Extra(path)) => same_metadata && changed.ensures((), None) && extra.ensures((), Some(path)),
+        None => same_metadata && changed.ensures((), None) && extra.ensures((), None),
+    },
+{
+    if !same_metadata { return Some(RowConflict::Metadata); }
+    if let Some(path) = changed() { return Some(RowConflict::Existing(path)); }
+    if let Some(path) = extra() { return Some(RowConflict::Extra(path)); }
+    None
+}
+
+pub enum CheckoutError<T> { Index(T), Tracked, Unknown(String) }
+
+pub fn checkout_error<T,F: FnOnce() -> Option<String>>(issue: Option<T>, tracked_count: usize, unknown: F)
+    -> (error: Option<CheckoutError<T>>)
+    requires issue.is_none() && tracked_count == 0 ==> unknown.requires(()),
+    ensures match issue {
+        Some(value) => error == Some(CheckoutError::Index(value)),
+        None => if tracked_count > 0 { error == Some(CheckoutError::Tracked) }
+            else { match error {
+                Some(CheckoutError::Unknown(path)) => unknown.ensures((), Some(path)),
+                None => unknown.ensures((), None),
+                _ => false,
+            } },
+    },
+{
+    if let Some(value) = issue { return Some(CheckoutError::Index(value)); }
+    if tracked_count != 0 { return Some(CheckoutError::Tracked); }
+    match unknown() { Some(path) => Some(CheckoutError::Unknown(path)), None => None }
+}
+
+pub fn repair_rows<F: FnOnce() -> bool>(regular: bool, preserved: F) -> (result: Result<(), &'static str>)
+    requires regular ==> preserved.requires(()),
+    ensures if !regular { result == Err("missing historical file is not a regular blob") }
+        else { (preserved.ensures((),true) && result == Ok(()))
+            || (preserved.ensures((),false) && result == Err("existing file row changed or was removed")) },
+{
+    if !regular { return Err("missing historical file is not a regular blob"); }
+    if !preserved() { return Err("existing file row changed or was removed"); }
+    Ok(())
+}
+
+pub fn repair_declarations<A: FnOnce() -> bool, B: FnOnce() -> bool>(count: usize, registry: A, units: B)
+    -> (ok: bool)
+    requires count > 0 ==> registry.requires(()),
+        count > 0 && registry.ensures((), true) ==> units.requires(()),
+    ensures if count == 0 { ok }
+        else { (registry.ensures((), false) && !ok) || (registry.ensures((), true) && units.ensures((), ok)) },
+{
+    count == 0 || (registry() && units())
+}
+
 pub fn same_registries(before: &str, after: &str, projects: &str, current: &str) -> (ok: bool)
     ensures ok == (before@ == after@ && projects@ == current@),
 {

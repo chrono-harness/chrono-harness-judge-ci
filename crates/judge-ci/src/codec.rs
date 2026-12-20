@@ -4,7 +4,7 @@ use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 276dd6eba2c27efca127f69d0a83f0f78ce7d76eb6afd5e056192055717cdae8 Use the Serde visitor protocol to deserialize a JSON value recursively.
+// verus-boundary 551a11d8b3d7086ae50f1208dc30f6ef5fc84d27a7ae853865b2509cfd0fbf7a Use the Serde visitor protocol to deserialize a JSON value recursively.
 fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     struct Strict;
     impl<'de> serde::de::Visitor<'de> for Strict {
@@ -55,15 +55,21 @@ fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D:
             }
             Ok(out.into())
         }
+        // verus-boundary 7fe43d86da6b9060d4b079d59314f577cae0d14e9ddf09ce32c48e3c311c2647 Use the Serde map entry API to reject an occupied key before deserializing its duplicate value.
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
             let mut out = serde_json::Map::new();
             while let Some(k) = a.next_key::<String>()? {
-                if out.contains_key(&k) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate JSON member {k}"
-                    )));
+                match out.entry(k) {
+                    serde_json::map::Entry::Occupied(entry) => {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON member {}",
+                            entry.key()
+                        )));
+                    }
+                    serde_json::map::Entry::Vacant(entry) => {
+                        entry.insert(a.next_value::<StrictValue>()?.0);
+                    }
                 }
-                out.insert(k, a.next_value::<StrictValue>()?.0);
             }
             Ok(Value::Object(out))
         }

@@ -84,6 +84,15 @@ fn inventory_distinguishes_gitlinks_symlinks_and_reservations() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn duplicate_member_is_rejected_before_reading_its_value() {
+    use chrono_judge_ci::codec::json;
+    let error = json(br#"{"input":{"unit":1,"unit":}}"#).unwrap_err();
+    assert!(error.contains("duplicate JSON member unit"), "{error}");
+    assert!(json(br#"{"input":{"unit":1},"output":{"unit":2}}"#).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod report_inventory {
     fn collection_entry(unit: &str) -> serde_json::Value {
         serde_json::json!({
