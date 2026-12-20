@@ -12,7 +12,6 @@ use std::{
     path::Path,
 };
 
-
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[cfg(not(verus_keep_ghost))]
@@ -58,7 +57,13 @@ pub(crate) struct Obligations {
 #[cfg(not(verus_keep_ghost))]
 impl Obligations {
     pub fn require_valid(&self, error: &str) -> Result<(), String> {
-        if has_error(&self.findings.iter().map(|f| f.level.as_str()).collect::<Vec<_>>()) {
+        if has_error(
+            &self
+                .findings
+                .iter()
+                .map(|f| f.level.as_str())
+                .collect::<Vec<_>>(),
+        ) {
             return Err(format!(
                 "{error}: {}",
                 serde_json::to_string(&self.findings).map_err(|e| e.to_string())?
