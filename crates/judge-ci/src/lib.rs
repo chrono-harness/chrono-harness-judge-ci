@@ -108,6 +108,7 @@ pub struct CollectionLimits {
 
 #[cfg(not(verus_keep_ghost))]
 impl Default for CollectionLimits {
+    // verus-boundary 9557f7ea8688c4f9b0f2dccb3b0ddaa9ecac93ee1d8a48df701f6ba1baec27fd Materialize the deserialized collection defaults in native policy units of bytes.
     fn default() -> Self {
         Self {
             manifest_bytes: 64 * 1024 * 1024,
@@ -270,6 +271,7 @@ fn tree(reader: &Reader, root: &Path, oid: &str) -> Result<InventoryTree, String
 }
 /// Validate a declared alias against this commit's flat tree inventory.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 634153d568ebb6031a3f6cd7d3a9abb6657828acc57ffa992a6ce9e332f686b6 Resolve parent components through std::path and feed Git tree mode lookups to regular_blob_mode and alias_directory.
 pub fn check_tree_alias(
     tree: &BTreeMap<String, (String, String)>,
     path: &str,
@@ -299,7 +301,10 @@ pub fn check_tree_alias(
     let mut children = tree
         .range(prefix.clone()..)
         .take_while(|(key, _)| key.starts_with(&prefix));
-    if children.clone().next().is_some() && children.all(|(_, (mode, _))| regular_blob_mode(mode)) {
+    if alias_directory(
+        children.clone().next().is_some(),
+        children.all(|(_, (mode, _))| regular_blob_mode(mode)),
+    ) {
         return Ok(());
     }
     Err(format!(
@@ -310,15 +315,7 @@ pub fn check_tree_alias(
 #[cfg(not(verus_keep_ghost))]
 fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     units::reference_publication(root, c)?;
-    if !matches!(
-        c.schema.as_str(),
-        "chrono-ci-check/v1" | "chrono-ci-check/v2" | "chrono-ci-check/v3"
-    ) {
-        return Err("unsupported CI profile".into());
-    }
-    if c.schema == "chrono-ci-check/v1" && c.policy.get("facts_config").is_some() {
-        return Err("v1 cannot declare facts_config, including null".into());
-    }
+    let needs_facts = profile_version(&c.schema, c.policy.get("facts_config").is_some())?;
     let p: Policy = serde_json::from_value(c.policy.clone()).map_err(|e| e.to_string())?;
     if p.registration_config.is_some() && !p.inherit_environment.is_empty() {
         return Err(
@@ -334,13 +331,13 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     }) {
         return Err("invalid or overlapping inherited operation environment key".into());
     }
-    if c.schema == "chrono-ci-check/v2" {
+    if needs_facts {
         let path = p
             .facts_config
             .as_deref()
             .ok_or("v2 requires facts_config")?;
         relative_path(path)?;
-        if !path.starts_with(".chrono-harness/") {
+        if !artifact_matches(b".chrono-harness/", path.as_bytes(), true) {
             return Err("facts_config must reside in .chrono-harness/".into());
         }
     }
@@ -369,10 +366,7 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     if let Some(b) = &p.adoption_base {
         full_oid(b)?
     }
-    if p.operation_timeout_seconds == 0
-        || p.operation_output_limit_bytes == 0
-        || p.operation_output_limit_bytes > 64 * 1024 * 1024
-    {
+    if !operation_bounds(p.operation_timeout_seconds, p.operation_output_limit_bytes) {
         return Err("invalid operation bounds".into());
     }
     units::validate(c, &p)?;
@@ -385,6 +379,7 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 37fcb6ffc3f88f48cbbd7325fdb0917b14d75523bcf98460d41f02ce3ad1459b Read registered tool documents or native scoped tool declarations and reject duplicate map entries.
 fn endpoint_tools(
     reader: &Reader,
     root: &Path,
@@ -701,12 +696,16 @@ fn snapshot(
     }
     nodes.extend(execute.keys().cloned());
     for (test, binding) in &p.bindings {
-        if !test.starts_with("test:") || !nodes.contains(test) || binding.is_empty() {
+        if !test_binding(
+            test.starts_with("test:"),
+            nodes.contains(test),
+            binding.len(),
+        ) {
             return Err(format!("invalid check binding {test}"));
         }
         let mut seen = BTreeSet::new();
         for op in binding {
-            if !ops.contains_key(op) || !seen.insert(op) {
+            if !bound_operation(ops.contains_key(op), seen.insert(op)) {
                 return Err(format!("invalid bound operation {op}"));
             }
         }
@@ -718,16 +717,7 @@ fn snapshot(
         if !owners.contains(text(f, "owner")?) {
             return Err(format!("unknown file owner: {path}"));
         }
-        if !matches!(
-            text(f, "surface")?,
-            "product"
-                | "test"
-                | "documentation"
-                | "membership"
-                | "instruction-policy"
-                | "judge-policy"
-                | "judge-implementation"
-        ) {
+        if !known_surface(text(f, "surface")?) {
             return Err(format!("unknown surface: {path}"));
         }
         text(f, "cost")?;
@@ -748,22 +738,26 @@ fn snapshot(
         let (mode, _) = tree
             .get(path)
             .ok_or_else(|| format!("registered path absent from {oid}: {path}"))?;
-        match (mode.as_str(), f.get("symlink")) {
-            ("120000", Some(Value::String(target))) => {
+        let declaration = f.get("symlink");
+        match link_action(mode, declaration.map(Value::is_string)) {
+            LinkAction::Read => {
+                let target = declaration
+                    .and_then(Value::as_str)
+                    .ok_or("missing symlink target")?;
                 if String::from_utf8(at(reader, root, oid, path)?).map_err(|e| e.to_string())?
-                    != *target
+                    != target
                 {
                     return Err(format!("symlink target mismatch: {path}"));
                 }
                 check_tree_alias(&tree, path, target)?;
             }
-            ("120000", _) => return Err(format!("undeclared symlink: {path}")),
-            (_, Some(_)) => {
+            LinkAction::Missing => return Err(format!("undeclared symlink: {path}")),
+            LinkAction::WrongMode => {
                 return Err(format!(
                     "declared symlink has incompatible mode {mode}: {path}"
                 ));
             }
-            _ => {}
+            LinkAction::Plain => {}
         }
     }
     for required in p.required_inputs.iter().chain([&p.filemap, &p.projects]) {
@@ -778,26 +772,23 @@ fn snapshot(
     let mut add = |from: &str, e: &Value| -> Result<(), String> {
         let kind = text(e, "kind")?;
         let to = text(e, "to")?;
-        if !matches!(
+        match edge_action(
             kind,
-            "compile" | "build-input" | "runtime-input" | "test-execution" | "judge-trigger"
+            to.starts_with("judge:"),
+            to.starts_with("test:"),
+            nodes.contains(from),
+            nodes.contains(to),
+            p.bindings.contains_key(to),
         ) {
-            return Err(format!("unsupported edge kind {kind}"));
-        }
-        if kind == "judge-trigger" {
-            if !to.starts_with("judge:") {
+            EdgeAction::Unsupported => return Err(format!("unsupported edge kind {kind}")),
+            EdgeAction::WrongJudge => {
                 return Err("judge-trigger target requires judge namespace".into());
             }
-            return Ok(());
-        }
-        if !nodes.contains(from) || !nodes.contains(to) {
-            return Err(format!("unresolved edge {from} -> {to}"));
-        }
-        if kind == "test-execution" && (!to.starts_with("test:") || !p.bindings.contains_key(to)) {
-            return Err(format!("test edge lacks active binding: {to}"));
-        }
-        if kind != "test-execution" && to.starts_with("test:") {
-            return Err("test target requires test-execution edge".into());
+            EdgeAction::Trigger => return Ok(()),
+            EdgeAction::Unresolved => return Err(format!("unresolved edge {from} -> {to}")),
+            EdgeAction::Unbound => return Err(format!("test edge lacks active binding: {to}")),
+            EdgeAction::WrongTest => return Err("test target requires test-execution edge".into()),
+            EdgeAction::Insert => {}
         }
         if !edges.insert(Edge {
             from: from.into(),
@@ -974,7 +965,10 @@ pub fn forward_file_registration(
         .filter(|path| !before_rows.contains_key(*path))
         .cloned()
         .collect();
-    if added != missing || candidate_rows.keys().ne(candidate_tree.keys()) {
+    if !repair_complete(
+        added == missing,
+        candidate_rows.keys().eq(candidate_tree.keys()),
+    ) {
         return Err(reject(
             "candidate does not cover exactly the missing file rows",
         ));
@@ -1171,13 +1165,13 @@ fn ci_impact(
         if !changed_tools.is_empty() || changed_environment {
             for s in [old, new] {
                 for (test, ops) in &s.policy.bindings {
-                    if changed_environment
-                        || ops.iter().any(|op| {
+                    if extra_selection(changed_environment, || {
+                        ops.iter().any(|op| {
                             s.operations
                                 .get(op)
                                 .is_some_and(|(_, tool, _, _)| changed_tools.contains(tool))
                         })
-                    {
+                    }) {
                         let reasons = extras.entry(test.clone()).or_default();
                         if changed_environment {
                             reasons.insert("changed environment".into());
@@ -1242,6 +1236,7 @@ fn ci_impact(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 06cd9eacf566bc899805cb97fdff6aff07e701d8db255819445682fd51fb2fed Supply the platform stderr sink for judge_with_diagnostic_sink.
 pub fn judge(req: &Request) -> Response {
     #[cfg(unix)]
     let sink = diagnostic_session::Stderr;
@@ -1380,6 +1375,7 @@ struct Inventory {
 /// Registration names the decoder test units; the collector reads DELTA-required
 /// reports separately after the shared selection owner returns its requirements.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5382ffa429936e166a79c92c6d3d5973366573f2d04fb514278915f87be42228 Pass the caller's native context path and original-report reader to full_collection_at.
 pub fn full_collection_requirements_with_inputs(
     root: &Path,
     profile: &str,
@@ -1402,6 +1398,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eaebe7c1be534c24477a915ae8410c1d3fe6df966f14c3354ad08927c78263f9 Check collection_runner_binding against the filesystem, invoke the registered projection and route queries and serialize required units and observations.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1517,6 +1514,7 @@ fn full_collection_at(
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
 /// External effective-input changes remain the final full collection owner's obligation.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ecacbe1adfcae99b34ca5e6759edfe91e80f4b84cbe75a0992ff3cb6499b74b8 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
 pub fn full_scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1614,6 +1612,7 @@ pub fn full_scheduling_requirements(
 /// Scheduling uses the same scoped inventory without requiring a materialized host checkout.
 /// Registry bytes are still bound to the fixed candidate; this grants no check admission.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 873d66ebd8a8b45760b39ea355d737b633e4ad73cb069b98a045968835b25571 Read the profile, supply a schedule-only inventory request and encode the units admitted by can_validate_selected_plan.
 pub fn scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1653,6 +1652,7 @@ pub fn scheduling_requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9ddd9209f70eb6629b91ec78635e3367ff4cbc27dfd44bed4a41144c8b531e18 Read the profile, supply a collection inventory request and check the checkout before encoding required units.
 pub fn collection_requirements(
     root: &Path,
     profile: &str,
@@ -1709,6 +1709,7 @@ struct Profile {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Profile {
+    // verus-boundary 27317c841b9128dcd6f5f7e61a175bb9be0ded4fe417d609e4a3722b9e72dccc Read the checked profile bytes, apply request_header and profile_matches and deserialize the policy.
     fn load(req: &Request) -> Result<Self, String> {
         if !crate::wire::request_header(&req.scope, &req.protocol, &req.request_id) {
             return Err("invalid request protocol/identity".into());
@@ -1737,6 +1738,7 @@ impl Profile {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a5fe1fc3d9cf73d371e90f0a21b524a412cf712b396cd29887ca8288f5370f74 Load the native profile before passing it to inventory_profile.
 fn inventory(
     req: &Request,
     reader: &mut Reader,
@@ -1756,6 +1758,7 @@ fn inventory(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8ce9092865a424f886d00a2b2d43d74a0e488383c353bacc4b04e2e62b73dd3d Request a registered document check and compare the service's effective path with equal_text.
 fn check_registration_documents(
     query: &Query<'_>,
     program: &str,
@@ -1786,6 +1789,7 @@ struct TransitionReply<T> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<T> TransitionReply<T> {
+    // verus-boundary 5ba2094247f700019946483dc4303bfff1dc79cb1af14343b3057d705f6a55ed Deserialize a transition reply, check endpoints_match and record the native Git facts before returning the service result.
     fn checked(
         self,
         evidence: &mut source_observations::GitEvidence,
@@ -1913,7 +1917,7 @@ fn inventory_profile(
                 serde_json::from_value(original.clone()).map_err(|e| e.to_string())?;
             let op = policy(root, &c)?;
             previous = c.schema;
-            if op.filemap != p.filemap || op.projects != p.projects {
+            if !same_registries(&op.filemap, &p.filemap, &op.projects, &p.projects) {
                 return Err("registry path migration unsupported".into());
             }
             op
@@ -2320,6 +2324,7 @@ fn inventory_profile(
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 10c179b4b4a86c10e2f927779a01681d055d6d5cbb0c59d553b07a4ad35a1d52 Obtain the scoped report path from the registered runner or the global report path from the profile.
 fn report_path(root: &Path, req: &Request, config: &CheckConfig) -> Result<String, String> {
     Ok(req
         .scope
@@ -2330,12 +2335,14 @@ fn report_path(root: &Path, req: &Request, config: &CheckConfig) -> Result<Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4dae0efd052496e1f1e2d727ff812bc313d5cf91060815f5a49ab89ed0b62bab Serialize the native scoped request coordinates for the route planner.
 fn scoped_binding(req: &Request) -> Value {
     object!({"base":req.base,"candidate":req.candidate,"config":req.config_sha256,
         "run":req.request_id,"entry":req.observations["entry"]})
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 671b620b5bd8b9f5eba7dc1ae02d376e7c32905cd5a27bbd50313ee65ef766cd Project native methods and declarations into Graph::prepare and supply the checked report path.
 fn prepare_plan(
     req: &Request,
     config: &CheckConfig,
@@ -2370,6 +2377,7 @@ fn prepare_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5e3ef1480fdd11c552f22692d0544bb7f386229e9e08f7197fab47d2e76259e4 Send the prepared plan and native operation limits to the projects process.
 fn execute_plan(
     req: &Request,
     plan: &route_wire::Execution,
@@ -2512,13 +2520,13 @@ fn evaluate(
             &plan.operations,
             &new.filemap,
         )?;
-        let compact = if !retained_results
-            && outcome
+        let compact = if compact_receipts(retained_results, || {
+            outcome
                 .executed
                 .iter()
                 .chain(&outcome.blocked)
                 .any(|row| row.receipt.is_some())
-        {
+        }) {
             Some(crate::storage::Storage::open(&req.host_root)?)
         } else {
             None
@@ -2629,6 +2637,116 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn same_registries(before: &str, after: &str, projects: &str, current: &str) -> (ok: bool)
+    ensures ok == (before@ == after@ && projects@ == current@),
+{
+    before == after && projects == current
+}
+
+pub fn extra_selection<F: FnOnce() -> bool>(environment: bool, changed_tool: F) -> (selected: bool)
+    requires !environment ==> changed_tool.requires(()),
+    ensures if environment { selected } else { changed_tool.ensures((), selected) },
+{
+    environment || changed_tool()
+}
+
+pub fn compact_receipts<F: FnOnce() -> bool>(retained: bool, has_receipts: F) -> (compact: bool)
+    requires !retained ==> has_receipts.requires(()),
+    ensures if retained { !compact } else { has_receipts.ensures((), compact) },
+{
+    !retained && has_receipts()
+}
+
+pub fn profile_version(schema: &str, facts: bool) -> (needs_facts: Result<bool, &'static str>)
+    ensures needs_facts == if schema@ == "chrono-ci-check/v1"@ {
+        if facts { Err("v1 cannot declare facts_config, including null") } else { Ok(false) }
+    } else if schema@ == "chrono-ci-check/v2"@ { Ok(true) }
+    else if schema@ == "chrono-ci-check/v3"@ { Ok(false) }
+    else { Err("unsupported CI profile") },
+{
+    if schema == "chrono-ci-check/v1" {
+        if facts { return Err("v1 cannot declare facts_config, including null"); }
+        Ok(false)
+    } else if schema == "chrono-ci-check/v2" { Ok(true) }
+    else if schema == "chrono-ci-check/v3" { Ok(false) }
+    else { Err("unsupported CI profile") }
+}
+
+pub fn operation_bounds(timeout: u64, output: usize) -> (ok: bool)
+    ensures ok == (timeout > 0 && 0 < output <= 67108864),
+{
+    timeout != 0 && output != 0 && output <= 64 * 1024 * 1024
+}
+
+pub fn alias_directory(children: bool, regular: bool) -> (valid: bool)
+    ensures valid == (children && regular),
+{
+    children && regular
+}
+
+pub fn repair_complete(added_missing: bool, covers_tree: bool) -> (ok: bool)
+    ensures ok == (added_missing && covers_tree),
+{
+    added_missing && covers_tree
+}
+
+pub fn test_binding(namespace: bool, registered: bool, operations: usize) -> (ok: bool)
+    ensures ok == (namespace && registered && operations > 0),
+{
+    namespace && registered && operations > 0
+}
+
+pub fn bound_operation(known: bool, first: bool) -> (ok: bool)
+    ensures ok == (known && first),
+{
+    known && first
+}
+
+pub fn known_surface(name: &str) -> (ok: bool)
+    ensures ok == (name@ == "product"@ || name@ == "test"@ || name@ == "documentation"@
+        || name@ == "membership"@ || name@ == "instruction-policy"@ || name@ == "judge-policy"@
+        || name@ == "judge-implementation"@),
+{
+    name == "product" || name == "test" || name == "documentation" || name == "membership"
+        || name == "instruction-policy" || name == "judge-policy" || name == "judge-implementation"
+}
+
+pub enum LinkAction { Read, Missing, WrongMode, Plain }
+
+pub fn link_action(mode: &str, declaration: Option<bool>) -> (action: LinkAction)
+    ensures action == if mode@ == "120000"@ {
+        if declaration == Some(true) { LinkAction::Read } else { LinkAction::Missing }
+    } else if declaration.is_some() { LinkAction::WrongMode } else { LinkAction::Plain },
+{
+    if mode == "120000" {
+        if declaration == Some(true) { LinkAction::Read } else { LinkAction::Missing }
+    } else if declaration.is_some() { LinkAction::WrongMode } else { LinkAction::Plain }
+}
+
+pub enum EdgeAction { Unsupported, WrongJudge, Trigger, Unresolved, Unbound, WrongTest, Insert }
+
+pub fn edge_action(kind: &str, judge: bool, test: bool, source: bool, target: bool, bound: bool)
+    -> (action: EdgeAction)
+    ensures action == if kind@ == "judge-trigger"@ {
+        if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }
+    } else if kind@ != "compile"@ && kind@ != "build-input"@ && kind@ != "runtime-input"@ && kind@ != "test-execution"@ {
+        EdgeAction::Unsupported
+    } else if !source || !target { EdgeAction::Unresolved }
+    else if kind@ == "test-execution"@ && (!test || !bound) { EdgeAction::Unbound }
+    else if kind@ != "test-execution"@ && test { EdgeAction::WrongTest }
+    else { EdgeAction::Insert },
+{
+    if kind == "judge-trigger" { return if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }; }
+    let execution = kind == "test-execution";
+    if !execution && kind != "compile" && kind != "build-input" && kind != "runtime-input" {
+        return EdgeAction::Unsupported;
+    }
+    if !source || !target { return EdgeAction::Unresolved; }
+    if execution && (!test || !bound) { return EdgeAction::Unbound; }
+    if !execution && test { return EdgeAction::WrongTest; }
+    EdgeAction::Insert
+}
+
 pub open spec fn id_char(c: u8) -> bool {
     48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122 || c == 46 || c == 95 || c == 45
 }

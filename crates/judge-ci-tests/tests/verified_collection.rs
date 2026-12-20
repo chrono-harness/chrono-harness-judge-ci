@@ -525,6 +525,35 @@ fn project_replies_require_the_planned_test_and_operation_identities() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn edge_and_link_admission_keep_error_precedence() {
+    use policy::judge_request::{EdgeAction, LinkAction, edge_action, link_action, operation_bounds};
+    expect(matches!(edge_action("judge-trigger", true, false, false, false, false), EdgeAction::Trigger));
+    expect(matches!(edge_action("judge-trigger", false, true, true, true, true), EdgeAction::WrongJudge));
+    expect(matches!(edge_action("test-execution", false, true, true, false, false), EdgeAction::Unresolved));
+    expect(matches!(edge_action("test-execution", false, true, true, true, false), EdgeAction::Unbound));
+    expect(matches!(edge_action("test-execution", false, true, true, true, true), EdgeAction::Insert));
+    expect(matches!(edge_action("compile", false, true, true, true, true), EdgeAction::WrongTest));
+    expect(matches!(link_action("120000", Some(true)), LinkAction::Read));
+    expect(matches!(link_action("120000", Some(false)), LinkAction::Missing));
+    expect(matches!(link_action("100644", Some(true)), LinkAction::WrongMode));
+    expect(!operation_bounds(0, 1));
+    expect(operation_bounds(1, 67108864));
+    expect(!operation_bounds(1, 67108865));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn only_ready_runs_the_session_and_migration_cannot_repeat() {
+    use policy::diagnostic_status::{Reply, Setup, setup};
+    use policy::registration_reply::{Outcome, final_projection};
+    expect(matches!(setup::<u8,u8>(Ok(Reply::Ready)), Setup::Ready));
+    expect(matches!(setup::<u8,u8>(Ok(Reply::Accepted)), Setup::Protocol(None)));
+    expect(matches!(setup::<u8,u8>(Ok(Reply::Finished(Vec::new()))), Setup::Protocol(None)));
+    expect(matches!(setup::<u8,u8>(Err(7)), Setup::Protocol(Some(7))));
+    expect(matches!(final_projection::<u8>(Outcome::Ready(5)), Ok(5)));
+    expect(final_projection::<u8>(Outcome::Needed(Vec::new())).is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn endpoint_and_failure_precedence() {
     use policy::{diagnostic_status::diagnostic_exit, git_terminal::endpoint_name,
         judge_request::failed_replacement, route_reply::adoption_allowed};

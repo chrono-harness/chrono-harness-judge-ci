@@ -103,7 +103,8 @@ pub mod registration_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod registration_reply {
     pub use crate::full_registration::{
-        collection_runner_binding, collection_scope, endpoints_match, projection_matches,
+        Outcome, collection_runner_binding, collection_scope, endpoints_match, final_projection,
+        projection_matches,
     };
 }
 #[cfg(verus_keep_ghost)]
@@ -129,7 +130,7 @@ pub mod session_frame {
 pub mod diagnostic_status;
 #[cfg(not(verus_keep_ghost))]
 pub mod diagnostic_status {
-    pub use crate::diagnostic_session::{diagnostic_exit, terminal_matches};
+    pub use crate::diagnostic_session::{Reply, Setup, diagnostic_exit, setup, terminal_matches};
 }
 #[cfg(verus_keep_ghost)]
 #[path = "scheduling_git.rs"]
@@ -168,7 +169,8 @@ pub mod judge_request;
 #[cfg(not(verus_keep_ghost))]
 pub mod judge_request {
     pub use crate::{
-        artifact_declared, failed_replacement, inherited_key_allowed, valid_oid_bytes,
+        EdgeAction, LinkAction, artifact_declared, edge_action, failed_replacement,
+        inherited_key_allowed, link_action, operation_bounds, valid_oid_bytes,
     };
 }
 #[cfg(verus_keep_ghost)]

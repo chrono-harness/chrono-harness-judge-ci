@@ -52,19 +52,35 @@ struct Reply {
     commits: [String; 2],
     #[serde(default)]
     git_facts: Value,
-    outcome: Outcome,
+    outcome: Outcome<FullPlanning>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Outcome {
-    Ready(FullPlanning),
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
+pub enum Outcome<T> {
+    Ready(T),
     Needed(Vec<String>),
     Error(String),
 }
 
+pub fn final_projection<T>(outcome: Outcome<T>) -> (result: Result<T, String>)
+    ensures match outcome {
+        Outcome::Ready(plan) => result == Ok(plan),
+        Outcome::Error(message) => result == Err(message),
+        Outcome::Needed(_) => result matches Err(error) && error@ == "E_COLLECTION_INPUT: repeated migration request"@,
+    },
+{
+    match outcome {
+        Outcome::Ready(plans) => Ok(plans),
+        Outcome::Error(error) => Err(error),
+        Outcome::Needed(_) => Err("E_COLLECTION_INPUT: repeated migration request".to_string()),
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 98edba540ccaef2e0df9fe7d6a1b74cc89d36854a5723d51aa5c1ad128195c14 Read both Git snapshots, call impact-views-v1 with projection_matches checks and supply migration_units and final_projection the decoded replies.
 pub(super) fn collection(
     request: &Coordinates,
     original: &Value,
@@ -87,7 +103,7 @@ pub(super) fn collection(
     ];
     let (binding, offset) = source_observations::binding(&reader.observation()?)?;
     let mut message = json!({"operation":{"mode":"ci-collection","request":original,"migration":null},"originals":documents});
-    let mut read_projection = |message: &Value| -> Result<Outcome, String> {
+    let mut read_projection = |message: &Value| -> Result<Outcome<FullPlanning>, String> {
         let reply: Reply = query.read("chrono-judge-registration", "impact-views-v1", message)?;
         if !projection_matches(
             (
@@ -114,11 +130,7 @@ pub(super) fn collection(
         message["operation"]["migration"] = migration.clone();
         outcome = read_projection(&message)?;
     }
-    match outcome {
-        Outcome::Ready(plans) => Ok((plans, migration)),
-        Outcome::Error(error) => Err(error),
-        Outcome::Needed(_) => Err("E_COLLECTION_INPUT: repeated migration request".into()),
-    }
+    Ok((final_projection(outcome)?, migration))
 }
 
 #[cfg(verus_keep_ghost)]

@@ -463,6 +463,7 @@ pub struct UnitOriginals {
 impl UnitOriginals {
     /// Verify the recorded command and its represented environment on the
     /// producer's host, including a bare program selected from its search path.
+    // verus-boundary 82ca799a375cf4032fd039821177d48232f883f7b57cfbc85022880fb4ced898 Obtain native environment digests, search path and executable observations for identity_environment, candidate_allowed and producer_command.
     pub fn validate_producer(&self, config: &CheckConfig) -> Result<(), String> {
         let producer = &self.producer;
         let original = &self.request;

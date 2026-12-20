@@ -155,12 +155,14 @@ pub struct Endpoint {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Endpoint {
+    // verus-boundary f3bdfdee21416afa137459fb9c995485ec0f41fd4673bf37701540509c59db39 Borrow decoded startup declarations or return the missing-document diagnostic.
     fn declarations(&self) -> Result<&StartupDeclarations, String> {
         self.startup
             .as_ref()
             .ok_or_else(|| "missing startup execution declarations".to_owned())
     }
 
+    // verus-boundary 1f88d12945a1ec140657ccf2346470fa667ca51b072e49e4abe22e73c5988b0d Resolve a FILEMAP path in the native JSON document cache and preserve read failures.
     fn document(&self, path: &str) -> Result<&Value, String> {
         if !self.filemap["files"]
             .as_array()
@@ -180,6 +182,7 @@ impl Endpoint {
             )
         })
     }
+    // verus-boundary 9c61a23f079f1bc4c6228d78a92b705610f16b8755434d280033e3bc7a669f23 Enumerate configuration, startup, preparation and profile document references from native JSON.
     fn paths(&self, c: &Chain) -> BTreeSet<String> {
         let mut paths = self.config_paths.clone();
         paths.extend([c.units.clone(), c.startup.clone()]);
@@ -205,6 +208,7 @@ impl Endpoint {
         }
         paths
     }
+    // verus-boundary f48bb157137252a6728c84f83d0ccea4372506231608c8e6eade5d2f96fdc2eb Collect operation identifiers from the decoded chain, its output records and profile documents.
     fn operations(&self, c: &Chain) -> BTreeSet<String> {
         let mut operations = BTreeSet::from([
             c.producer.clone(),
@@ -311,12 +315,14 @@ pub fn validate_delta(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0a4be587917a1749ed27a016ff357a7147531cf1157c66d9abe7c6090481efde Decode a nonempty JSON string field.
 fn nonempty(v: &Value) -> Result<&str, String> {
     v.as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "expected nonempty string".into())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b61dad1b4e152cd76492c66124f4e56e95346a00dc5b13d7c2180ba71c990b28 Decode the native JSON argument array and propagate element errors.
 fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
@@ -595,14 +601,17 @@ pub trait ScopedDocuments {
 
 #[cfg(not(verus_keep_ghost))]
 impl ScopedDocuments for (&Reader, &Path) {
+    // verus-boundary c50c2f6f0fe103bee3cf04d6b8d8c0d83555df7300c7ff8e4696ec02c0a32f7b Read and decode a document from the fixed Git commit.
     fn read_json(&self, commit: &str, path: &str) -> Result<Value, String> {
         json(&self.0.blob(self.1, commit, path)?)
     }
 
+    // verus-boundary acb1b821171140ac707d26c1002e12393ad5af34a5c93c7ac9f34fe9092ea00e Query path membership from the Git reader's native tree map.
     fn contains(&self, commit: &str, path: &str) -> Result<bool, String> {
         Ok(self.0.tree(self.1, commit)?.contains_key(path))
     }
 
+    // verus-boundary ad27522d07b911022ae6526b25b95c81fa14ec655f3cc2d3b82153141f27555d Read the effective registration document and its path at a fixed Git endpoint.
     fn configuration(&self, commit: &str, path: &str) -> Result<(String, Value), String> {
         let mut snapshot = self.0.registry_snapshot(self.1, commit, path)?;
         let config = snapshot

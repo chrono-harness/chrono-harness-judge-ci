@@ -13,15 +13,34 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Reply {
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
+pub enum Reply<T> {
     Ready,
     Accepted,
     Write(String),
     Flush,
-    Finished(Vec<Value>),
+    Finished(Vec<T>),
+}
+
+pub enum Setup<T, E> { Ready, Failed(Vec<T>), Protocol(Option<E>) }
+
+pub fn setup<T,E>(reply: Result<Reply<T>,E>) -> (state: Setup<T,E>)
+    ensures state == match reply {
+        Ok(Reply::Ready) => Setup::Ready,
+        Ok(Reply::Finished(rows)) if rows.len() > 0 => Setup::Failed(rows),
+        Err(error) => Setup::Protocol(Some(error)),
+        _ => Setup::Protocol(None),
+    },
+{
+    match reply {
+        Ok(Reply::Ready) => Setup::Ready,
+        Ok(Reply::Finished(rows)) if diagnostic_exit(rows.len()) != 0 => Setup::Failed(rows),
+        Err(error) => Setup::Protocol(Some(error)),
+        _ => Setup::Protocol(None),
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -49,8 +68,8 @@ impl<I: Write, O: BufRead, W: Write> Channel<I, O, W> {
         self.input.flush()
     }
 
-    // verus-boundary daf7006b4cdb1f1a4476b29eeb6340de99f4f0414ba89d274198a5c83be6eef6 Read complete_line frames and return the native sink's write and flush acknowledgments.
-    fn reply(&mut self) -> io::Result<Reply> {
+    // verus-boundary eeb4f943964f35f12a391aa98f80da0be64514492a42357bf6cd75a4703449dd Decode complete_line frames on the child pipe and acknowledge the native sink's writes and flushes.
+    fn reply(&mut self) -> io::Result<Reply<Value>> {
         let mut line = String::new();
         loop {
             line.clear();
@@ -134,6 +153,7 @@ pub(super) fn run<T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary edc4dbe057d2e49f37e2fe4001a6d27e2964b78084827cdf03b4c163239a12f3 Drive the tracing subscriber and pipe acknowledgments using setup for the handshake and diagnostic_exit for terminal records.
 fn session<I, O, W, T>(
     mut channel: Channel<I, O, W>,
     errors: &mut Vec<Value>,
@@ -144,9 +164,9 @@ where
     O: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
-    match channel.reply() {
-        Ok(Reply::Ready) => (),
-        Ok(Reply::Finished(records)) if diagnostic_exit(records.len()) != 0 => {
+    match setup(channel.reply()) {
+        Setup::Ready => (),
+        Setup::Failed(records) => {
             let message = records[0]["error"]["message"]
                 .as_str()
                 .unwrap_or("diagnostics setup failed")
@@ -154,9 +174,8 @@ where
             errors.extend(records);
             return (Err(message), Some(2));
         }
-        reply => {
-            let message = reply
-                .err()
+        Setup::Protocol(error) => {
+            let message = error
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "missing diagnostics ready reply".into());
             errors.push(failure("E_LOG_PROTOCOL", &message));
