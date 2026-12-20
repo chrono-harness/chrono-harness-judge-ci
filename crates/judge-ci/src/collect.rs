@@ -29,6 +29,30 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// A missing mandatory unit rejects the entire inventory before the first
+/// report read. Preserve the first error from a complete inventory's consumer.
+pub fn consume_inventory<T,E,F: FnOnce() -> Result<(),E>>(missing: &[T], inspect: F)
+    -> (result: Option<Result<(), E>>)
+    requires missing.len() == 0 ==> inspect.requires(()),
+    ensures match result {
+        Some(reply) => missing.len() == 0 && inspect.ensures((), reply),
+        None => missing.len() > 0,
+    },
+{
+    if missing.len() != 0 { None } else { Some(inspect()) }
+}
+
+pub fn preparation_error(prepared: bool, transported: bool, separate_response: bool, retained: bool)
+    -> (error: Option<&'static str>)
+    ensures error == if !prepared && transported { Some("native short report missing original preparation") }
+        else if retained && separate_response { Some("retained-stream report cannot contain a separate response") }
+        else { None },
+{
+    if !prepared && transported { return Some("native short report missing original preparation"); }
+    if retained && separate_response { return Some("retained-stream report cannot contain a separate response"); }
+    None
+}
+
 pub fn candidate_allowed(has_path: bool, absolute: bool, name: bool, valid: bool) -> (ok: bool)
     ensures ok == (has_path && absolute && name && valid),
 {
@@ -535,6 +559,7 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9895da297bb0de497b68f7a23bbd5fe744bb88567434e2a83a6cd5c843711d33 Decode the transport, resolve and restore bounded original streams using stored_report_error, remaining_limit, report_transport, scope_matches, preparation_error and git_facts_needed.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
@@ -603,11 +628,11 @@ pub fn unit_originals(
     }
     let original: Request =
         serde_json::from_value(report["request"].clone()).map_err(|e| e.to_string())?;
-    if let Some(binding) = original
+    let preparation = original
         .observations
         .get("preparation")
-        .filter(|b| b.is_object())
-    {
+        .filter(|b| b.is_object());
+    if let Some(binding) = preparation {
         originals::with_originals::<()>(
             root,
             object!({"operation":"validate-portable-binding","binding":binding,"transport":transport}),
@@ -618,13 +643,16 @@ pub fn unit_originals(
         if !crate::wire::scope_matches(&prepared.scope, &original.scope) {
             return Err("original preparation scope differs from collected unit".into());
         }
-    } else if transport.is_some() {
-        return Err("native short report missing original preparation".into());
+    }
+    if let Some(error) = preparation_error(
+        preparation.is_some(),
+        transport.is_some(),
+        report.get("response").is_some(),
+        retained_streams,
+    ) {
+        return Err(error.into());
     }
     let producer: ProcessResult = if retained_streams {
-        if report.get("response").is_some() {
-            return Err("retained-stream report cannot contain a separate response".into());
-        }
         originals::with_originals(
             root,
             object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
@@ -650,7 +678,7 @@ pub fn unit_originals(
             originals::git_facts_reference(&original.observations, &decoded["evidence"])?
         {
             let raw = read(&reference, remaining)?;
-            if sha256(&raw) != reference.sha256 {
+            if !equal_text(&sha256(&raw), &reference.sha256) {
                 return Err("unit Git facts original digest mismatch".into());
             }
             git_facts_path = Some(originals::original_path(root, &reference, transport)?);
@@ -712,6 +740,7 @@ pub(super) fn collect(
 /// Check the whole inventory before consuming reports. A failed admission must
 /// identify the rejected row without presenting unvisited rows as verified.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 67a137f87e99cc34c8a025c7da07935a77391b275f7dec670554e884cb9c0063 Read native manifest rows and preserve locator diagnostics while report_error, missing_reports and consume_inventory gate the inspection callback.
 pub fn inspect_collection(
     bytes: Result<Vec<u8>, String>,
     manifest: &str,
@@ -727,7 +756,7 @@ pub fn inspect_collection(
     let mut rejected = None;
     let check = (|| -> Result<(), String> {
         let inputs: Manifest = decode(&bytes?)?;
-        if inputs.schema != "chrono-ci-collection/v1" {
+        if !equal_text(&inputs.schema, "chrono-ci-collection/v1") {
             return Err("unsupported collection manifest".into());
         }
         let mut supplied = BTreeSet::new();
@@ -749,19 +778,15 @@ pub fn inspect_collection(
             return Err(format!("{reason} in CI unit report: {}", input.unit));
         }
         missing = missing_reports(&pending.iter().copied().collect::<Vec<_>>(), &supplied);
-        if !missing.is_empty() {
-            return Err(format!(
-                "missing required CI unit report: {}",
-                missing.join(", ")
-            ));
-        }
-        // Nonselected units may report successful inventory too.
-        for input in &inputs.reports {
-            let row = inspect(input).inspect_err(|_| rejected = Some(locator(input)))?;
-            reports.push(row);
-            pending.remove(input.unit.as_str());
-        }
-        Ok(())
+        consume_inventory(&missing, || {
+            for input in &inputs.reports {
+                let row = inspect(input).inspect_err(|_| rejected = Some(locator(input)))?;
+                reports.push(row);
+                pending.remove(input.unit.as_str());
+            }
+            Ok(())
+        })
+        .ok_or_else(|| format!("missing required CI unit report: {}", missing.join(", ")))?
     })();
     match (check, manifest_sha256) {
         (Ok(()), Some(digest)) => Ok((digest, reports)),

@@ -94,7 +94,9 @@ pub use original_sizes::{bounded_original, original_read_cap, original_size_allo
 pub mod original_identity;
 #[cfg(not(verus_keep_ghost))]
 pub mod original_identity {
-    pub use crate::requirements::{admitted_report, profile_matches, report_path_matches};
+    pub use crate::requirements::{
+        admitted_report, profile_matches, read_reports, report_path_matches,
+    };
 }
 pub use original_identity::{admitted_report, profile_matches, report_path_matches};
 #[cfg(verus_keep_ghost)]

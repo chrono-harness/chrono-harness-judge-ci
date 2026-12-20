@@ -93,6 +93,27 @@ fn duplicate_member_is_rejected_before_reading_its_value() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn migration_stops_at_the_first_unreadable_original() {
+    use policy::original_identity::read_reports;
+    let seen = std::cell::RefCell::new(Vec::new());
+    let result = read_reports(&[3, 1, 2], |unit| {
+        seen.borrow_mut().push(*unit);
+        if *unit == 1 {
+            Err("missing")
+        } else {
+            Ok(*unit)
+        }
+    });
+    assert_eq!(result, Err("missing"));
+    assert_eq!(*seen.borrow(), [3, 1]);
+    assert_eq!(
+        read_reports(&[3, 1, 2], |unit| Ok::<_, ()>(*unit)),
+        Ok(vec![3, 1, 2])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod report_inventory {
     fn collection_entry(unit: &str) -> serde_json::Value {
         serde_json::json!({
