@@ -17,7 +17,10 @@ fn unit_version_accepts_different_observations_only_after_a_successful_probe() {
     use chrono_judge_ci::check_unit_version;
     use serde_json::json;
     let unused = |_: &serde_json::Value| panic!("no feature check expected");
-    for declaration in [json!({}), json!({"expected_version":null})] {
+    for declaration in [
+        json!({}),
+        json!({"id":"tool","program":"tool","version_argv":["--version"]}),
+    ] {
         for stdout in ["tool 2.0.0\n", "tool 2.1.0\n"] {
             check_unit_version(&declaration, 0, None, stdout, unused).unwrap();
             assert!(check_unit_version(&declaration, 2, None, stdout, unused).is_err());
@@ -25,11 +28,13 @@ fn unit_version_accepts_different_observations_only_after_a_successful_probe() {
         }
     }
     let exact = json!({"expected_version":"tool 2.0.0"});
-    check_unit_version(&exact, 0, None, "tool 2.0.0\n", unused).unwrap();
+    assert!(check_unit_version(&exact, 0, None, "tool 2.0.0\n", unused).is_err());
     assert!(check_unit_version(&exact, 0, None, "tool 2.1.0", unused).is_err());
-    for invalid in [json!(false), json!(" "), json!(123)] {
-        let declaration = json!({"expected_version":invalid});
-        assert!(check_unit_version(&declaration, 0, None, "tool 2.0.0", unused).is_err());
+    for field in ["expected_version", "sha256", "binary_id"] {
+        for invalid in [json!(null), json!(false), json!(" "), json!(123)] {
+            let declaration = json!({(field):invalid});
+            assert!(check_unit_version(&declaration, 0, None, "tool 2.0.0", unused).is_err());
+        }
     }
 }
 
