@@ -22,7 +22,11 @@ use super::{
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::{units::SCOPED_PROTOCOL, verified_collection::verified_text::equal_text};
+#[cfg(verus_keep_ghost)]
+use std::collections::BTreeSet;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
 /// Choose the collector's validation contract from the actual preparation and report label.
@@ -130,11 +134,77 @@ fn read(
     verified_collection::bounded_original(bytes, limit).map_err(|size| overflow(size as u64))
 }
 
-#[cfg(not(verus_keep_ghost))]
-pub(super) fn digest(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+verus! {
+pub open spec fn lower_hex(c: u8) -> bool {
+    48 <= c <= 57 || 97 <= c <= 102
+}
+
+pub(super) fn digest(s: &str) -> (valid: bool)
+    ensures valid == valid_digest(s),
+{
+    let b = s.as_bytes();
+    if b.len() != 64 { return false; }
+    let mut i = 0usize;
+    while i < b.len()
+        invariant b@ == s.spec_bytes(), i <= b.len() == 64, forall|j:int| 0 <= j < i ==> lower_hex(#[trigger] b@[j]),
+        decreases b.len() - i,
+    {
+        let c = b[i];
+        if !(b'0' <= c && c <= b'9' || b'a' <= c && c <= b'f') {
+            assert(!lower_hex(s.spec_bytes()[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn report_error(registered: bool, new_unit: bool, new_path: bool,
+    report: &str, runner: &str, judge: &str) -> (error: Option<&'static str>)
+    ensures error == if !registered { Some("unknown unit") }
+        else if !new_unit { Some("duplicate unit") }
+        else if !new_path { Some("colliding path") }
+        else if !valid_digest(report) || !valid_digest(runner) || !valid_digest(judge) {
+            Some("invalid identity")
+        } else { None },
+{
+    if !registered { Some("unknown unit") }
+    else if !new_unit { Some("duplicate unit") }
+    else if !new_path { Some("colliding path") }
+    else if !digest(report) || !digest(runner) || !digest(judge) { Some("invalid identity") }
+    else { None }
+}
+
+pub open spec fn valid_digest(s: &str) -> bool {
+    s.spec_bytes().len() == 64 && forall|i: int| 0 <= i < 64 ==> lower_hex(#[trigger] s.spec_bytes()[i])
+}
+
+pub fn missing_reports<'a>(required: &[&'a str], supplied: &BTreeSet<&str>)
+    -> (missing: Vec<&'a str>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(), vstd::std_specs::btree::btree_set_inv(supplied),
+    ensures missing@ == required@.filter(|unit: &str| !supplied.deep_view().contains(unit@)),
+{
+    let mut missing = Vec::new();
+    let mut i = 0usize;
+    let ghost absent = |unit: &str| !supplied.deep_view().contains(unit@);
+    while i < required.len()
+        invariant i <= required.len(), absent == (|unit: &str| !supplied.deep_view().contains(unit@)), missing@ == required@.take(i as int).filter(absent),
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(), vstd::std_specs::btree::btree_set_inv(supplied),
+        decreases required.len() - i,
+    {
+        let unit = required[i];
+        let found = supplied.contains(&unit);
+        assert(!found == absent(unit));
+        if !found { missing.push(unit); }
+        proof {
+            assert(required@.take(i+1) =~= required@.take(i as int).push(unit));
+            required@.take(i as int).lemma_filter_push(unit, absent);
+        }
+        i += 1;
+    }
+    assert(required@.take(i as int) =~= required@);
+    missing
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -460,29 +530,20 @@ pub fn inspect_collection(
         let locator =
             |r: &originals::ReportInput| object!({"unit":r.unit, "path":r.path, "sha256":r.sha256});
         for input in &inputs.reports {
-            let reason = if !units.contains_key(&input.unit) {
-                "unknown unit"
-            } else if !supplied.insert(input.unit.as_str()) {
-                "duplicate unit"
-            } else if !paths.insert(input.path.as_str()) {
-                "colliding path"
-            } else if ![&input.sha256, &input.runner_sha256, &input.judge_sha256]
-                .iter()
-                .all(|s| digest(s))
-            {
-                "invalid identity"
-            } else {
+            let Some(reason) = report_error(
+                units.contains_key(&input.unit),
+                supplied.insert(input.unit.as_str()),
+                paths.insert(input.path.as_str()),
+                &input.sha256,
+                &input.runner_sha256,
+                &input.judge_sha256,
+            ) else {
                 continue;
             };
             rejected = Some(locator(input));
             return Err(format!("{reason} in CI unit report: {}", input.unit));
         }
-        missing.extend(
-            pending
-                .iter()
-                .copied()
-                .filter(|unit| !supplied.contains(*unit)),
-        );
+        missing = missing_reports(&pending.iter().copied().collect::<Vec<_>>(), &supplied);
         if !missing.is_empty() {
             return Err(format!(
                 "missing required CI unit report: {}",

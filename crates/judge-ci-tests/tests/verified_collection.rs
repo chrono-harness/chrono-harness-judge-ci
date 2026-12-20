@@ -116,6 +116,53 @@ mod report_inventory {
     }
 
     #[test]
+    fn malformed_inventories_stop_before_consumption_and_preserve_error_priority() {
+        let mut entries = Vec::new();
+        for field in ["sha256", "runner_sha256", "judge_sha256"] {
+            for bad in [
+                "0".repeat(63),
+                "a".repeat(65),
+                "A".repeat(64),
+                "f".repeat(63) + "g",
+            ] {
+                let mut row = collection_entry("test");
+                row[field] = serde_json::json!(bad);
+                entries.push((row, "invalid identity", "test"));
+            }
+        }
+        for (unit, reason) in [
+            ("unknown", "unknown unit"),
+            ("build", "duplicate unit"),
+            ("test", "colliding path"),
+        ] {
+            let mut row = collection_entry(unit);
+            row["path"] = serde_json::json!("build/check.json");
+            row["sha256"] = serde_json::json!("");
+            entries.push((row, reason, unit));
+        }
+        for (row, reason, unit) in entries {
+            let mut visited = vec![];
+            let (error, evidence) = collect_reports(
+                Some(vec![collection_entry("build"), row]),
+                None,
+                &mut visited,
+            )
+            .unwrap_err();
+            assert_eq!(error, format!("{reason} in CI unit report: {unit}"));
+            assert!(visited.is_empty());
+            assert_eq!(evidence["reports"], serde_json::json!([]));
+            assert_eq!(evidence["rejected_report"]["unit"], unit);
+        }
+        let mut visited = vec![];
+        let (_, evidence) = collect_reports(Some(vec![]), None, &mut visited).unwrap_err();
+        assert_eq!(
+            evidence["missing_units"],
+            serde_json::json!(["build", "test"])
+        );
+        assert!(visited.is_empty());
+    }
+
+    #[test]
     fn incomplete_manifest_reports_missing_units_before_any_report_is_used() {
         let mut visited = vec![];
         let (_, evidence) =
