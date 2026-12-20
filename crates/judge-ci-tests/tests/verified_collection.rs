@@ -13,28 +13,31 @@ use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn unit_version_accepts_different_observations_only_after_a_successful_probe() {
+fn only_successful_probes_with_supported_declarations_are_accepted() {
     use chrono_judge_ci::check_unit_version;
     use serde_json::json;
     let unused = |_: &serde_json::Value| panic!("no feature check expected");
-    for declaration in [
-        json!({}),
-        json!({"id":"tool","program":"tool","version_argv":["--version"]}),
-    ] {
-        for stdout in ["tool 2.0.0\n", "tool 2.1.0\n"] {
-            check_unit_version(&declaration, 0, None, stdout, unused).unwrap();
-            assert!(check_unit_version(&declaration, 2, None, stdout, unused).is_err());
-            assert!(check_unit_version(&declaration, 0, Some("timeout"), stdout, unused).is_err());
+    let declaration = json!({"id":"tool","program":"tool","version_argv":["--version"]});
+    check_unit_version(&declaration, 0, None, unused).unwrap();
+    assert!(check_unit_version(&declaration, 2, None, unused).is_err());
+    assert!(check_unit_version(&declaration, 0, Some("timeout"), unused).is_err());
+    for field in ["expected_version", "sha256", "binary_id"] {
+        for invalid in [
+            json!("tool 2.0.0"),
+            json!(null),
+            json!(false),
+            json!(" "),
+            json!(123),
+        ] {
+            let mut pinned = declaration.clone();
+            pinned[field] = invalid;
+            assert!(check_unit_version(&pinned, 0, None, unused).is_err());
         }
     }
-    let exact = json!({"expected_version":"tool 2.0.0"});
-    assert!(check_unit_version(&exact, 0, None, "tool 2.0.0\n", unused).is_err());
-    assert!(check_unit_version(&exact, 0, None, "tool 2.1.0", unused).is_err());
-    for field in ["expected_version", "sha256", "binary_id"] {
-        for invalid in [json!(null), json!(false), json!(" "), json!(123)] {
-            let declaration = json!({(field):invalid});
-            assert!(check_unit_version(&declaration, 0, None, "tool 2.0.0", unused).is_err());
-        }
+    for invalid in [json!(null), json!([]), json!("1")] {
+        assert!(
+            check_unit_version(&json!({"version_requirements":invalid}), 0, None, unused).is_err()
+        );
     }
 }
 
@@ -45,12 +48,12 @@ fn feature_replay_propagates_the_original_route_diagnostic() {
     use serde_json::json;
     let requirements = json!([{"consumer":"build","feature":"format","minimum":"2.1.0"}]);
     let declaration = json!({"version_requirements":requirements});
-    let rejected = check_unit_version(&declaration, 0, None, "tool 2.0.0", |input| {
+    let rejected = check_unit_version(&declaration, 0, None, |input| {
         assert_eq!(input, &requirements);
         Err("build requires format".into())
     });
     assert_eq!(rejected.unwrap_err(), "build requires format");
-    check_unit_version(&declaration, 0, None, "tool 2.1.0", |_| Ok(())).unwrap();
+    check_unit_version(&declaration, 0, None, |_| Ok(())).unwrap();
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -538,25 +541,13 @@ fn full_collection_runner_binding_preserves_the_first_failure_and_recovery() {
     proof {
         reveal_strlit("digest");
         reveal_strlit("other");
-        reveal_strlit("version");
         assert("digest"@.len() != "other"@.len());
-        assert("version"@.len() != "other"@.len());
     }
     let unreadable = || -> (result: Result<String, String>)
         ensures match result { Err(original) => original@ == "read failed"@, Ok(_) => false }
         { Err("read failed".to_string()) };
-    expect(matches!(collection_runner_binding(false, Some("digest"), Some("version"),
-        "digest", "version", unreadable), Ok(false)));
-    expect(matches!(collection_runner_binding(true, Some("other"), Some("version"),
-        "digest", "version", unreadable), Ok(false)));
-    expect(matches!(collection_runner_binding(true, Some("digest"), Some("other"),
-        "digest", "version", unreadable), Ok(false)));
-    expect(matches!(collection_runner_binding(true, None, Some("version"),
-        "digest", "version", unreadable), Ok(false)));
-    expect(matches!(collection_runner_binding(true, Some("digest"), None,
-        "digest", "version", unreadable), Ok(false)));
-    match collection_runner_binding(true, Some("digest"), Some("version"),
-        "digest", "version", unreadable) {
+    expect(matches!(collection_runner_binding(false, "digest", unreadable), Ok(false)));
+    match collection_runner_binding(true, "digest", unreadable) {
         Err(original) => expect(equal_text(original.as_str(), "read failed")),
         Ok(_) => expect(false),
     }
@@ -564,14 +555,12 @@ fn full_collection_runner_binding_preserves_the_first_failure_and_recovery() {
     let changed = || -> (result: Result<String, String>)
         ensures match result { Ok(sha256) => sha256@ == "other"@, Err(_) => false }
         { Ok("other".to_string()) };
-    expect(matches!(collection_runner_binding(true, Some("digest"), Some("version"),
-        "digest", "version", changed), Ok(false)));
+    expect(matches!(collection_runner_binding(true, "digest", changed), Ok(false)));
 
     let restored = || -> (result: Result<String, String>)
         ensures match result { Ok(sha256) => sha256@ == "digest"@, Err(_) => false }
         { Ok("digest".to_string()) };
-    expect(matches!(collection_runner_binding(true, Some("digest"), Some("version"),
-        "digest", "version", restored), Ok(true)));
+    expect(matches!(collection_runner_binding(true, "digest", restored), Ok(true)));
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
