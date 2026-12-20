@@ -161,7 +161,8 @@ pub mod retained_session;
 #[cfg(not(verus_keep_ghost))]
 pub mod retained_session {
     pub use crate::storage::{
-        CloseFailure, close_result, descriptor_batch, descriptor_header, descriptor_offset,
+        CloseFailure, close_last, close_result, descriptor_batch, descriptor_header, descriptor_offset,
+        reuse_or_open,
     };
 }
 

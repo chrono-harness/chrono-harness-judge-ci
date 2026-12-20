@@ -2209,7 +2209,7 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2b7a50cdfad3b74cf2f0c2b647caf20562f0791b1906ae952adb59281acabafe Exchange check-invocation-v1 and ci-transition-v1 using registration_checks, checked endpoint identities and retirement_binding before applying the registered replacement map.
+// verus-boundary fd899c51687c032c03755e484c93c9ca66b550e1d0e900a1e51e403267ba23a3 Exchange check-invocation-v1 and ci-transition-v1 with registration_checks, missing_plans and retirement_binding. Pass the registered replacements to apply_retirement.
 fn registration_inputs(
     req: &Request,
     reader: &Reader,
@@ -2294,11 +2294,11 @@ fn registration_inputs(
             &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
         )?;
         (environment, environment_policy) = registered_environment(b_config, p)?;
-        let retired: BTreeSet<_> = selected
-            .iter()
-            .filter(|test| !new.plans.contains_key(*test))
-            .cloned()
-            .collect();
+        let retired: BTreeSet<_> =
+            missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
+                .into_iter()
+                .cloned()
+                .collect();
         // The caller already owns this binding and its process history.
         reader.verify_config(root, &req.candidate)?;
         let facts = reader.observation()?;
@@ -2324,10 +2324,7 @@ fn registration_inputs(
             let replacement = retirement.replacement;
             retirement_context[&test] = retirement.context;
             removed.insert(test.clone(), replacement.clone());
-            selected.remove(&test);
-            if let Some(replacement) = replacement {
-                selected.insert(replacement);
-            }
+            apply_retirement(selected, &test, replacement);
         }
     }
 
@@ -2343,7 +2340,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b82d260feebc4395bc94e81cd8df4e9900be27d2837b8053450d22aab8f52b63 Connect native Git and registration readers to require_facts, scoped_base, previous_snapshot, repaired_inventory and adoption_issue and pass only an admitted selection to the external source planner.
+// verus-boundary 426e9e54ee45c4ac08fe4ca2d7f9558eeda24b2b51c2b1517fc60151bfaab744 Connect native Git and registration readers to require_facts, scoped_base, previous_snapshot, repaired_inventory and adoption_issue and route the remaining missing_plans diagnostics through can_validate_selected_plan.
 fn inventory_profile(
     req: &Request,
     reader: &mut Reader,
@@ -2517,12 +2514,10 @@ fn inventory_profile(
         &new,
         &mut selected,
     )?;
-    let mut blocked = vec![];
-    for test in &selected {
-        if !new.plans.contains_key(test) {
-            blocked.push(format!("affected binding removed: {test}"));
-        }
-    }
+    let blocked: Vec<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
+        .into_iter()
+        .map(|test| format!("affected binding removed: {test}"))
+        .collect();
     let methods: BTreeMap<_, _> = new
         .operations
         .iter()
@@ -2854,6 +2849,60 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn apply_retirement(selected: &mut std::collections::BTreeSet<String>, test: &String,
+    replacement: Option<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(selected)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(selected)),
+        final(selected).deep_view() == match replacement {
+            None => old(selected).deep_view().remove(test@),
+            Some(next) => old(selected).deep_view().remove(test@).insert(next@),
+        },
+{
+    selected.remove(test);
+    if let Some(next) = replacement { selected.insert(next); }
+}
+
+pub open spec fn plan_exists<V>(plans: &std::collections::BTreeMap<String,V>, test: &String) -> bool {
+    exists|key:String| #[trigger] plans@.contains_key(key) && key@ == test@
+}
+
+/// Before retirement these are the transition obligations. Afterwards any
+/// remaining missing plan must block execution and collection.
+pub fn missing_plans<'a,V>(selected: &[&'a String], plans: &std::collections::BTreeMap<String,V>)
+    -> (missing: Vec<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(plans),
+    ensures missing@ == selected@.filter(|test: &String| !plan_exists(plans, test)),
+{
+    let mut missing = Vec::new();
+    let mut i = 0usize;
+    let ghost absent = |test: &String| !plan_exists(plans, test);
+    while i < selected.len()
+        invariant i <= selected.len(), absent == (|test: &String| !plan_exists(plans, test)),
+            missing@ == selected@.take(i as int).filter(absent),
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(plans),
+        decreases selected.len() - i,
+    {
+        let test = selected[i];
+        let present = plans.contains_key(test);
+        proof {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+            assert(!present == absent(test));
+        }
+        if !present { missing.push(test); }
+        proof {
+            assert(selected@.take(i+1) =~= selected@.take(i as int).push(test));
+            selected@.take(i as int).lemma_filter_push(test, absent);
+        }
+        i += 1;
+    }
+    assert(selected@.take(i as int) =~= selected@);
+    missing
+}
+
 pub fn registration_checks(version: Option<u64>, transition: bool) -> (checks: (bool,bool))
     ensures checks.0 == (version == Some(4u64)), checks.1 == (transition || version == Some(4u64)),
 {

@@ -36,8 +36,8 @@ use crate::verified_collection as collection_policy;
 verus! {
 /// A missing mandatory unit rejects the entire inventory before the first
 /// report read. Preserve the first error from a complete inventory's consumer.
-pub fn consume_inventory<T,E,F: FnOnce() -> Result<(),E>>(missing: &[T], inspect: F)
-    -> (result: Option<Result<(), E>>)
+pub fn consume_inventory<T,R,F: FnOnce() -> R>(missing: &[T], inspect: F)
+    -> (result: Option<R>)
     requires missing.len() == 0 ==> inspect.requires(()),
     ensures match result {
         Some(reply) => missing.len() == 0 && inspect.ensures((), reply),
@@ -794,14 +794,14 @@ pub(super) fn collect(
 /// Check the whole inventory before consuming reports. A failed admission must
 /// identify the rejected row without presenting unvisited rows as verified.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 67a137f87e99cc34c8a025c7da07935a77391b275f7dec670554e884cb9c0063 Read native manifest rows and preserve locator diagnostics while report_error, missing_reports and consume_inventory gate the inspection callback.
+// verus-boundary 0c112f0468c1d100bdd2896b05d71b9b2d3e64947a474e9430f8237bac28cb00 Decode the native manifest and attach locator diagnostics to report_error, missing_reports and the prefix returned by consume_inventory and read_prefix.
 pub fn inspect_collection(
     bytes: Result<Vec<u8>, String>,
     manifest: &str,
     output: &str,
     units: &BTreeMap<String, crate::wire::Unit>,
     required: &[String],
-    mut inspect: impl FnMut(&originals::ReportInput) -> Result<Value, String>,
+    inspect: impl FnMut(&originals::ReportInput) -> Result<Value, String>,
 ) -> Result<(String, Vec<Value>), (String, Value)> {
     let manifest_sha256 = bytes.as_ref().ok().map(|raw| sha256(raw));
     let mut reports = vec![];
@@ -832,15 +832,20 @@ pub fn inspect_collection(
             return Err(format!("{reason} in CI unit report: {}", input.unit));
         }
         missing = missing_reports(&pending.iter().copied().collect::<Vec<_>>(), &supplied);
-        consume_inventory(&missing, || {
-            for input in &inputs.reports {
-                let row = inspect(input).inspect_err(|_| rejected = Some(locator(input)))?;
-                reports.push(row);
+        let inspect = std::cell::RefCell::new(inspect);
+        let (prefix, failure) = consume_inventory(&missing, || {
+            requirements::read_prefix(&inputs.reports, |input| inspect.borrow_mut()(input))
+        })
+        .ok_or_else(|| format!("missing required CI unit report: {}", missing.join(", ")))?;
+        reports = prefix;
+        if let Some(error) = failure {
+            rejected = Some(locator(&inputs.reports[reports.len()]));
+            for input in &inputs.reports[..reports.len()] {
                 pending.remove(input.unit.as_str());
             }
-            Ok(())
-        })
-        .ok_or_else(|| format!("missing required CI unit report: {}", missing.join(", ")))?
+            return Err(error);
+        }
+        Ok(())
     })();
     match (check, manifest_sha256) {
         (Ok(()), Some(digest)) => Ok((digest, reports)),

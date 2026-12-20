@@ -198,6 +198,30 @@ pub fn read_reports<'a,T,R,E,F: Fn(&'a T) -> Result<R,E>>(units: &'a [T], read: 
             forall|j:int| 0 <= j < i ==> read_succeeded(&read, &units@[j]),
     },
 {
+    let (reports, failure) = read_prefix(units, read);
+    match failure {
+        None => Ok(reports),
+        Some(error) => {
+            assert forall|j:int| 0 <= j < reports.len() implies read_succeeded(&read, &units@[j]) by {
+                assert(read.ensures((&units@[j],), Ok(reports@[j])));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Both migration and collection stop at the first error. Collection also
+/// retains the verified prefix and uses its length to locate the rejected row.
+pub fn read_prefix<'a,T,R,E,F: Fn(&'a T) -> Result<R,E>>(units: &'a [T], read: F)
+    -> (out: (Vec<R>, Option<E>))
+    requires forall|i:int| 0 <= i < units.len() ==> read.requires((&units@[i],)),
+    ensures out.0.len() <= units.len(),
+        forall|i:int| 0 <= i < out.0.len() ==> read.ensures((&units@[i],), Ok(out.0@[i])),
+        match out.1 {
+            None => out.0.len() == units.len(),
+            Some(error) => out.0.len() < units.len() && read.ensures((&units@[out.0.len() as int],), Err(error)),
+        },
+{
     let mut reports = Vec::new();
     while reports.len() < units.len()
         invariant reports.len() <= units.len(),
@@ -208,15 +232,10 @@ pub fn read_reports<'a,T,R,E,F: Fn(&'a T) -> Result<R,E>>(units: &'a [T], read: 
         let index = reports.len();
         match read(&units[index]) {
             Ok(row) => reports.push(row),
-            Err(error) => {
-                assert forall|j:int| 0 <= j < index implies read_succeeded(&read, &units@[j]) by {
-                    assert(read.ensures((&units@[j],), Ok(reports@[j])));
-                }
-                return Err(error);
-            }
+            Err(error) => return (reports, Some(error)),
         }
     }
-    Ok(reports)
+    (reports, None)
 }
 
 /// Identifies the exact profile before its bytes can be decoded.

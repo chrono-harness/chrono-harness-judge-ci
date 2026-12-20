@@ -21,24 +21,25 @@ use std::{
 pub(crate) struct Storage(Rc<RefCell<Session>>);
 #[cfg(not(verus_keep_ghost))]
 impl Storage {
-    // verus-boundary 84e42108a9e2a3f63f3b46010231252f960fbe088d5229742b2f517ae82e1956 Maintain the per-thread native process handle cache keyed by host root and runner.
+    // verus-boundary 964f05fc497c2823a93311b6e8427236c16d3720256db6b04043dce40a2e3ab7 Obtain the native weak handle by root and runner. reuse_or_open requests a new process only on a miss.
     pub fn open(root: &Path) -> Result<Self, String> {
         let program = crate::observed::installed(root)?;
         let key = (root.to_owned(), program.to_owned());
-        if let Some(session) = ACTIVE.with(|all| all.borrow().get(&key).and_then(Weak::upgrade)) {
-            return Ok(Self(session));
-        }
-        let session = Rc::new(RefCell::new(Session::open(
-            root,
-            &program,
-            "retained-artifacts-v1",
-        )?));
-        ACTIVE.with(|all| {
-            let mut all = all.borrow_mut();
-            all.retain(|_, weak| weak.strong_count() > 0);
-            all.insert(key, Rc::downgrade(&session));
-        });
-        Ok(Self(session))
+        let cached = ACTIVE.with(|all| all.borrow().get(&key).and_then(Weak::upgrade));
+        reuse_or_open(cached, || {
+            let session = Rc::new(RefCell::new(Session::open(
+                root,
+                &program,
+                "retained-artifacts-v1",
+            )?));
+            ACTIVE.with(|all| {
+                let mut all = all.borrow_mut();
+                all.retain(|_, weak| weak.strong_count() > 0);
+                all.insert(key, Rc::downgrade(&session));
+            });
+            Ok(session)
+        })
+        .map(Self)
     }
     // verus-boundary e8ba8111fe3c989df717c399d41a7d012b9c84c3a2ef5561571b0bab86e48ae6 Acquire a retained session and apply close_result to callback and process close results.
     pub fn with<T>(
@@ -54,12 +55,9 @@ impl Storage {
             CloseFailure::Single(error) => error,
         })
     }
-    // verus-boundary ac1c99a59393ab66401168b5c446412eefadb9b954ae0d34e100bc979c770757 Close the native process only when this Rc holds the last reference.
+    // verus-boundary 61ac867ff8a1546397d9093fc5dffc475ff629f9748f26876ce83c398b11e953 Pass Rc ownership to close_last and close the Unix session on the exclusive handle.
     pub fn close(self) -> Result<(), String> {
-        match Rc::try_unwrap(self.0) {
-            Ok(session) => session.into_inner().close(),
-            Err(_) => Ok(()),
-        }
+        close_last(Rc::try_unwrap(self.0), |session| session.into_inner().close())
     }
     // verus-boundary a2e3f8b6728983c8a8c54195589509af5bd021c920aca805009285531587c649 Borrow the local session and transfer the JSON request over its socket.
     pub fn call<T: DeserializeOwned>(&self, op: Value) -> Result<T, String> {
@@ -160,6 +158,22 @@ impl Session {
 
 use vstd::prelude::*;
 verus! {
+pub fn reuse_or_open<T,E,F: FnOnce() -> Result<T,E>>(cached: Option<T>, open: F)
+    -> (out: Result<T,E>)
+    requires cached.is_none() ==> open.requires(()),
+    ensures match cached { Some(session) => out == Ok(session), None => open.ensures((), out) },
+{
+    match cached { Some(session) => Ok(session), None => open() }
+}
+
+pub fn close_last<T,S,E,F: FnOnce(T) -> Result<(),E>>(owned: Result<T,S>, close: F)
+    -> (out: Result<(),E>)
+    requires forall|session:T| owned == Ok(session) ==> close.requires((session,)),
+    ensures match owned { Ok(session) => close.ensures((session,), out), Err(_) => out == Ok(()) },
+{
+    match owned { Ok(session) => close(session), Err(_) => Ok(()) }
+}
+
 pub fn descriptor_batch(count: usize, limit: usize) -> (batch: Result<Option<bool>, &'static str>)
     ensures batch == if count == 0 { Ok(None) }
         else if count > limit { Err("invalid retained descriptor count") }

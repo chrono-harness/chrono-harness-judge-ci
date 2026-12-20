@@ -94,6 +94,43 @@ fn duplicate_member_is_rejected_before_reading_its_value() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn replacement_stays_blocked_until_its_own_plan_exists() {
+    use chrono_judge_ci::{apply_retirement, missing_plans};
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut plans = BTreeMap::from([("other".to_owned(), ())]);
+    let mut selected = BTreeSet::from(["old".to_owned(), "other".to_owned()]);
+    let blocked = |selected: &BTreeSet<String>, plans: &BTreeMap<String, ()>| {
+        missing_plans(&selected.iter().collect::<Vec<_>>(), plans)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(blocked(&selected, &plans), ["old"]);
+    apply_retirement(&mut selected, &"old".to_owned(), Some("next".to_owned()));
+    assert_eq!(blocked(&selected, &plans), ["next"]);
+    plans.insert("next".to_owned(), ());
+    assert!(blocked(&selected, &plans).is_empty());
+    apply_retirement(&mut selected, &"next".to_owned(), None);
+    assert_eq!(selected, BTreeSet::from(["other".to_owned()]));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_session_reuses_live_handles_and_closes_only_the_last_owner() {
+    use policy::retained_session::{close_last, reuse_or_open};
+    let live = std::rc::Rc::new(7u8);
+    let reused = reuse_or_open::<_, (), _>(Some(live.clone()), || panic!("reopened")).unwrap();
+    assert!(std::rc::Rc::ptr_eq(&live, &reused));
+    let shared = std::rc::Rc::try_unwrap(reused);
+    close_last::<_, _, (), _>(shared, |_| panic!("closed shared handle")).unwrap();
+    let exclusive = std::rc::Rc::try_unwrap(live);
+    assert_eq!(close_last(exclusive, |value| Err(value)), Err(7));
+    assert_eq!(reuse_or_open::<u8, _, _>(None, || Err("open")), Err("open"));
+    assert_eq!(reuse_or_open::<_, (), _>(None, || Ok(9)), Ok(9));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn migration_stops_at_the_first_unreadable_original() {
     use policy::original_identity::read_reports;
     let seen = std::cell::RefCell::new(Vec::new());
@@ -285,7 +322,14 @@ mod report_inventory {
                 collect_reports(Some(rows.clone()), Some("test"), &mut visited).unwrap_err();
             assert_eq!(failure, "candidate differs");
             assert_eq!(evidence["rejected_report"]["unit"], "test");
-            assert_eq!(visited.last().unwrap(), "test");
+            if first == "test" {
+                assert_eq!(visited, ["test"]);
+                assert_eq!(evidence["reports"], serde_json::json!([]));
+                assert_eq!(evidence["unverified_units"], serde_json::json!(["build", "test"]));
+            } else {
+                assert_eq!(visited, ["build", "test"]);
+                assert_eq!(evidence["unverified_units"], serde_json::json!(["test"]));
+            }
 
             let good = collect_reports(Some(rows), None, &mut vec![]).unwrap();
             let mut accepted: Vec<_> = good.iter().map(|x| x["unit"].as_str().unwrap()).collect();
