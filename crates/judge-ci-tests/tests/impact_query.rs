@@ -3,40 +3,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 #[test]
-fn aggregate_impact_queries_have_separate_bounded_replies_in_both_schedulers() {
-    use chrono_judge_ci::observed::observed_frame;
-
-    let policy = serde_json::from_value(json!({
-        "filemap":"files", "projects":"projects", "artifacts":[], "required_inputs":[],
-        "operation_timeout_seconds":13, "operation_output_limit_bytes":2097152
-    }))
-    .unwrap();
-    let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":4096}});
-    let root = Path::new(".");
-    for (query, ordinary) in [
-        (Query::scoped(root, &policy).unwrap(), 2097152),
-        (Query::full(root, &config).unwrap(), 4096),
-    ] {
-        for (op, limit) in [
-            ("filemap-tree-view-v1", 64 * 1024 * 1024),
-            ("closure-v1", 64 * 1024 * 1024),
-            ("source-plan-v1", 64 * 1024 * 1024),
-            ("filemap-view-v1", ordinary),
-        ] {
-            query
-                .read_with::<Value>("registration", op, &json!({}), |spec, _| {
-                    assert_eq!(spec.output_limit_bytes, limit);
-                    assert_eq!(spec.timeout_seconds, 13);
-                    assert!(observed_frame(b'O', 1, limit - 1, 0, limit).is_ok());
-                    assert!(observed_frame(b'O', 1, limit, 0, limit).is_err());
-                    Ok((0, b"{}".to_vec(), Vec::new()))
-                })
-                .unwrap();
-        }
-    }
-}
-
-#[test]
 fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_child_result() {
     let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":4096}});
     let observed = json!({"environment":{"inherited":{
