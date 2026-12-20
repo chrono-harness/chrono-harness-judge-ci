@@ -600,6 +600,27 @@ fn blocked_collection_does_not_start_and_unit_selection_is_preserved() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn execution_publication_and_bound_changes() {
+    use policy::judge_request::{Publication, publication, plan_change};
+    expect(matches!(publication::<u8>(None, true), Publication::Absent));
+    expect(matches!(publication(Some(3u8), true), Publication::Original(3)));
+    expect(matches!(publication(Some(3u8), false), Publication::Compact(3)));
+    let timeout = plan_change(true, Some((1,2,3,3,true)));
+    expect(timeout[0].is_none() && timeout[1].is_some() && timeout[2].is_none() && timeout[3].is_none());
+    let output = plan_change(true, Some((1,1,3,4,true)));
+    expect(output[0].is_none() && output[1].is_none() && output[2].is_some() && output[3].is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn absent_receipts_do_not_require_compact_storage() {
+    use policy::judge_request::compact_receipts;
+    assert!(!compact_receipts(false, || false));
+    assert!(compact_receipts(false, || true));
+    assert!(!compact_receipts(true, || panic!("retained results do not need compact storage")));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn endpoint_and_failure_precedence() {
     use policy::{diagnostic_status::diagnostic_exit, git_terminal::endpoint_name,
         judge_request::failed_replacement, route_reply::adoption_allowed};

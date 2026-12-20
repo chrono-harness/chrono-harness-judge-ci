@@ -28,6 +28,11 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
+#[cfg(verus_keep_ghost)]
+use super as collection_policy;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_collection as collection_policy;
+
 verus! {
 /// A missing mandatory unit rejects the entire inventory before the first
 /// report read. Preserve the first error from a complete inventory's consumer.
@@ -68,6 +73,17 @@ pub fn same_execution_plan<A: FnOnce() -> bool, B: FnOnce() -> bool>(scheduling:
     scheduling && selected() && ordered()
 }
 
+pub fn environment_valid<F: FnOnce() -> bool>(literals: bool, allowed: F) -> (ok: Result<(), &'static str>)
+    requires literals ==> allowed.requires(()),
+    ensures if !literals { ok == Err("unit environment differs from registered literal values") }
+        else { (allowed.ensures((), true) && ok == Ok(())) ||
+            (allowed.ensures((), false) && ok == Err("unit environment contains unregistered inherited input")) },
+{
+    if !literals { return Err("unit environment differs from registered literal values"); }
+    if !allowed() { return Err("unit environment contains unregistered inherited input"); }
+    Ok(())
+}
+
 pub fn preparation_error(prepared: bool, transported: bool, separate_response: bool, retained: bool)
     -> (error: Option<&'static str>)
     ensures error == if !prepared && transported { Some("native short report missing original preparation") }
@@ -77,6 +93,18 @@ pub fn preparation_error(prepared: bool, transported: bool, separate_response: b
     if !prepared && transported { return Some("native short report missing original preparation"); }
     if retained && separate_response { return Some("retained-stream report cannot contain a separate response"); }
     None
+}
+
+pub fn original_failure(status: Status, rows: &Vec<CheckResult>) -> (failure: Option<Option<usize>>)
+    ensures match failure {
+        None => status == Status::Passed,
+        Some(None) => status != Status::Passed && !collection_policy::report_failure(rows@),
+        Some(Some(i)) => status != Status::Passed && i < rows.len() &&
+            (rows@[i as int].status == Status::Failed || rows@[i as int].status == Status::Blocked)
+            && forall|j:int| 0 <= j < i ==> rows@[j].status != Status::Failed && rows@[j].status != Status::Blocked,
+    },
+{
+    if matches!(status, Status::Passed) { None } else { Some(collection_policy::first_failure(rows)) }
 }
 
 pub fn candidate_allowed(has_path: bool, absolute: bool, name: bool, valid: bool) -> (ok: bool)
@@ -828,6 +856,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8e6f9f1088282316d616f18569dfddf0891db7dd4320574a28a260efef80d6ef Consume the manifest via inspect_collection and decode_unit_input, serialize original_failure or replay the bound plan and receipts and publish rejected_collection or response_status with native evidence.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -869,102 +898,22 @@ fn collect_checked(
     let mut retained_originals = Vec::new();
     let retained_streams = units::reference_publication(&req.host_root, config)?;
     let inspect = |input: &originals::ReportInput| -> Result<Value, String> {
-        let bytes = read(
-            &req.host_root,
-            &input.path,
-            p,
-            "report_bytes",
-            limits.report_bytes,
-        )?;
-        let admitted = requirements::admitted_report(&bytes, &sha256(&bytes), &input.sha256)
-            .ok_or_else(|| format!("unit report digest mismatch: {}", input.unit))?;
-        if input
-            .artifacts
-            .as_ref()
-            .is_some_and(|t| !p.in_artifact_directory(&t.directory))
-        {
-            return Err("original evidence transport is not a declared artifact".into());
-        }
-        let originals = unit_originals(
-            &req.host_root,
-            config,
-            &input.unit,
-            admitted,
-            input.artifacts.as_ref(),
-            |o, limit| {
-                let path = originals::original_path(&req.host_root, o, input.artifacts.as_ref())?;
-                read(
-                    &req.host_root,
-                    &path,
-                    p,
-                    "report_bytes (original/stream budget)",
-                    limit,
-                )
-            },
-        )?;
-        originals.validate_producer(config)?;
+        let originals = read_unit_input(req, input, config, p, &limits)?;
         retained_originals.extend(originals.retained_report_path);
         retained_originals.extend(originals.git_facts_path);
-        let report = originals.report;
         let original = originals.request;
         let producer = originals.producer;
-        if let Some(binding) = original
-            .observations
-            .get("preparation")
-            .filter(|b| b.is_object())
-        {
-            let prepared: PreparedCheck =
-                serde_json::from_value(binding["result"].clone()).map_err(|e| e.to_string())?;
-            if !preparation_matches(
-                prepared.base == req.base,
-                &prepared.candidate,
-                &req.candidate,
-                &prepared.profile,
-                &req.config_path,
-                crate::wire::scope_matches(&prepared.scope, &original.scope),
-            ) {
-                return Err("original preparation differs from collected unit".into());
-            }
-        }
-        let decoded = json(&producer.stdout_bytes)?;
-        let response_value = report_source(retained_streams, &decoded, &report["response"]);
-        let response = unit_response(response_value, &original.request_id, producer.exit_code)?;
-        let binding = OriginalBinding {
-            protocol: &original.protocol,
-            scope: crate::wire::scope_matches(
-                &original.scope,
-                &Some(Scope::Unit {
-                    unit: input.unit.clone(),
-                }),
-            ),
-            base: original.base == req.base,
-            candidate: &original.candidate,
-            expected: &req.candidate,
-            initial: original.initial,
-            initial_expected: req.initial,
-            profile: &original.config_path,
-            profile_expected: &req.config_path,
-            config: &original.config_sha256,
-            digest: &req.config_sha256,
-            runner: report["runner"]["sha256"].as_str(),
-            expected_runner: &input.runner_sha256,
-            producer: &producer.sha256,
-            judge: &input.judge_sha256,
-            stdin: &producer.stdin_sha256,
-            request: &sha256(&serde_json::to_vec(&original).map_err(|e| e.to_string())?),
-            response: &decoded == response_value,
-            cwd: producer.cwd == original.host_root,
-            failure: producer.failure.is_some(),
-        };
-        if !binding.matches() {
-            return Err(format!(
-                "unit endpoints/config/scope/executable/original response mismatch: {}",
-                input.unit
-            ));
-        }
-        if response.status != Status::Passed {
+        let response = decode_unit_input(
+            req,
+            input,
+            &originals.report,
+            &original,
+            &producer,
+            retained_streams,
+        )?;
+        if let Some(index) = original_failure(response.status, &response.results) {
             let reference = format!("original report {} ({})", input.path, input.sha256);
-            let cause = match verified_collection::first_failure(&response.results) {
+            let cause = match index {
                 Some(index) => {
                     let row = &response.results[index];
                     format!("{} | {} ({reference})", row.id, row.cause)
@@ -1014,28 +963,7 @@ fn collect_checked(
         if plan.root != original.host_root {
             return Err("unit plan binding mismatch".into());
         }
-        let literals = environment_policy["values"]
-            .as_object()
-            .ok_or("environment literals missing")?;
-        if literals.iter().any(|(key, value)| {
-            plan.environment.get(key).map(|s| object!(s)) != Some(value.clone())
-        }) {
-            return Err("unit environment differs from registered literal values".into());
-        }
-        if let Some(inherit) = environment_policy["inherit"].as_array() {
-            let allowed: BTreeSet<_> = inherit
-                .iter()
-                .filter_map(Value::as_str)
-                .chain(literals.keys().map(String::as_str))
-                .collect();
-            if plan
-                .environment
-                .keys()
-                .any(|key| !allowed.contains(key.as_str()))
-            {
-                return Err("unit environment contains unregistered inherited input".into());
-            }
-        }
+        check_environment(environment_policy, &plan)?;
         let super::route_query::Ordered {
             selected: chosen,
             operations,
@@ -1055,136 +983,18 @@ fn collect_checked(
                 "unit execution plan differs from registered operations/order/bounds".into(),
             );
         }
-        let tool_ids: BTreeSet<_> = operations.iter().map(|o| o.method.tool.clone()).collect();
-        if plan.tools.keys().cloned().collect::<BTreeSet<_>>() != tool_ids {
-            return Err("unit tool set differs from plan".into());
-        }
-        for (id, tool) in &plan.tools {
-            let definitions: Vec<_> = declarations
-                .as_array()
-                .ok_or("tool declarations missing")?
-                .iter()
-                .filter(|v| v["id"] == *id)
-                .collect();
-            if definitions.len() != 1 {
-                return Err("unit tool declaration missing/ambiguous".into());
-            }
-            let declaration = definitions[0];
-            process(
-                &tool.version,
-                tool.version.environment_digest == crate::codec::digest(&tool.version.environment)?,
-            )?;
-            let mut argv = vec![tool.path.to_string_lossy().into_owned()];
-            argv.extend(strings(&declaration["version_argv"])?);
-            let binding = VersionBinding {
-                program: &tool.program,
-                declared: declaration["program"].as_str().ok_or("tool program")?,
-                actual: &tool.version.sha256,
-                digest: &tool.sha256,
-                path: tool.version.executable == tool.path,
-                absolute: tool.path.is_absolute(),
-                argv: tool.version.argv == argv,
-                root: tool.version.cwd == plan.root,
-                environment: tool.version.environment == plan.environment,
-                stdin: &tool.version.stdin_sha256,
-                empty: &sha256(&[]),
-            };
-            if !binding.matches() {
-                return Err("unit tool version/binding mismatch".into());
-            }
-            check_unit_version(
-                declaration,
-                tool.version.exit_code,
-                tool.version.failure.as_deref(),
-                &tool.version.stdout,
-                |requirements| {
-                    let consumers: Vec<_> = operations
-                        .iter()
-                        .filter(|op| op.method.tool == *id)
-                        .map(|op| &op.method.operation)
-                        .collect();
-                    let reply: Value = super::route_query::read(
-                        &req.host_root,
-                        &routes,
-                        "retained-tool-v1",
-                        &object!({
-                            "tool":tool, "program":tool.program, "version_argv":declaration["version_argv"],
-                            "environment":plan.environment, "root":plan.root, "expected_version":null,
-                            "version_requirements":requirements, "consumers":consumers
-                        }),
-                    )?;
-                    if reply != object!({"sha256":tool.sha256}) {
-                        return Err("unit tool replay digest mismatch".into());
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-        let expected_ops: Vec<_> = operations
-            .iter()
-            .map(|o| o.method.operation.clone())
-            .collect();
-        let expected_ids = verified_collection::borrow_texts(&expected_ops);
-        let binding = source_binding::Binding::prepare(
+        replay_tools(req, &routes, &plan, &operations, declarations)?;
+        replay_receipts(
+            req,
             reader,
-            &req.host_root,
+            snapshot,
+            &routes,
+            &plan,
             &operations,
-            &snapshot.filemap,
+            &unit_results,
+            &not_required,
+            e,
         )?;
-        let not_required_ids = verified_collection::borrow_texts(&not_required);
-        let executed = e["executed"].as_array().ok_or("unit executions missing")?;
-        if let Some(error) = verified_collection::execution_error(
-            e["operations"] == object!(expected_ops),
-            executed.len(),
-            operations.len(),
-            e["execution_evidence_schema"].as_str(),
-        ) {
-            return Err(error.into());
-        }
-        let program = crate::observed::installed(&req.host_root)?;
-        let mut evidence =
-            crate::runtime_session::Session::open(&req.host_root, &program, "judge-evidence-v1")?;
-        let receipts: Vec<_> = executed
-            .iter()
-            .map(|row| expanded_receipt(&mut evidence, row))
-            .collect();
-        evidence.close()?;
-        let supplied = operations
-            .iter()
-            .zip(&receipts)
-            .filter_map(|(op, result)| {
-                result
-                    .as_ref()
-                    .ok()
-                    .map(|receipt| (op.method.operation.as_str(), receipt))
-            })
-            .collect();
-        let mut checks =
-            super::route_query::check_receipts(&req.host_root, &routes, &plan, supplied)?;
-        for ((operation, row), receipt) in operations.iter().zip(executed).zip(receipts) {
-            bind_receipt(
-                receipt.as_ref().map_err(Clone::clone),
-                || checks.remove(&operation.method.operation).flatten(),
-                |receipt| {
-                    binding.check("passed", operation.method.operation.as_str(), Some(receipt))?;
-                    if !verified_collection::operation_accepted(
-                        &unit_results,
-                        &operation.method.operation,
-                        row["operation"].as_str(),
-                        receipt.process.exit_code,
-                        receipt.process.failure.is_some(),
-                    ) {
-                        return Err("unit operation original evidence failed or disagrees".into());
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-        // Successful replacement markers are not emitted by the scoped producer.
-        if !verified_collection::coverage_accepted(&unit_results, &expected_ids, &not_required_ids)
-        {
-            return Err("unit result coverage differs from plan".into());
-        }
         results.push(CheckResult {
             id: format!("ci.unit.{}", input.unit),
             status: Status::Passed,
@@ -1233,4 +1043,301 @@ fn collect_checked(
             "input_closure":"incomplete: report identity pins are caller supplied; build provenance and external input closure are not certified",
             "parity":"unestablished"}),
     })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 16adeb6aed102fabfaa41788bf4a54992568e547e2689aadbf503d7adf6e17e9 Read the report within the configured bound and restore its transport through admitted_report, unit_originals and validate_producer.
+fn read_unit_input(
+    req: &Request,
+    input: &originals::ReportInput,
+    config: &CheckConfig,
+    p: &Policy,
+    limits: &CollectionLimits,
+) -> Result<UnitOriginals, String> {
+    let bytes = read(
+        &req.host_root,
+        &input.path,
+        p,
+        "report_bytes",
+        limits.report_bytes,
+    )?;
+    let admitted = requirements::admitted_report(&bytes, &sha256(&bytes), &input.sha256)
+        .ok_or_else(|| format!("unit report digest mismatch: {}", input.unit))?;
+    if input
+        .artifacts
+        .as_ref()
+        .is_some_and(|t| !p.in_artifact_directory(&t.directory))
+    {
+        return Err("original evidence transport is not a declared artifact".into());
+    }
+    let originals = unit_originals(
+        &req.host_root,
+        config,
+        &input.unit,
+        admitted,
+        input.artifacts.as_ref(),
+        |o, limit| {
+            let path = originals::original_path(&req.host_root, o, input.artifacts.as_ref())?;
+            read(
+                &req.host_root,
+                &path,
+                p,
+                "report_bytes (original/stream budget)",
+                limit,
+            )
+        },
+    )?;
+    originals.validate_producer(config)?;
+
+    Ok(originals)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary bd6c5c5abe80cba769e31a04e2be65b33d210aae4fce17f5f487f77cf93cb4d7 Deserialize the prepared request and stdout into preparation_matches, report_source and OriginalBinding and preserve native host paths.
+fn decode_unit_input(
+    req: &Request,
+    input: &originals::ReportInput,
+    report: &Value,
+    original: &Request,
+    producer: &ProcessResult,
+    retained_streams: bool,
+) -> Result<Response, String> {
+    if let Some(binding) = original
+        .observations
+        .get("preparation")
+        .filter(|b| b.is_object())
+    {
+        let prepared: PreparedCheck =
+            serde_json::from_value(binding["result"].clone()).map_err(|e| e.to_string())?;
+        if !preparation_matches(
+            prepared.base == req.base,
+            &prepared.candidate,
+            &req.candidate,
+            &prepared.profile,
+            &req.config_path,
+            crate::wire::scope_matches(&prepared.scope, &original.scope),
+        ) {
+            return Err("original preparation differs from collected unit".into());
+        }
+    }
+    let decoded = json(&producer.stdout_bytes)?;
+    let response_value = report_source(retained_streams, &decoded, &report["response"]);
+    let response = unit_response(response_value, &original.request_id, producer.exit_code)?;
+    let binding = OriginalBinding {
+        protocol: &original.protocol,
+        scope: crate::wire::scope_matches(
+            &original.scope,
+            &Some(Scope::Unit {
+                unit: input.unit.clone(),
+            }),
+        ),
+        base: original.base == req.base,
+        candidate: &original.candidate,
+        expected: &req.candidate,
+        initial: original.initial,
+        initial_expected: req.initial,
+        profile: &original.config_path,
+        profile_expected: &req.config_path,
+        config: &original.config_sha256,
+        digest: &req.config_sha256,
+        runner: report["runner"]["sha256"].as_str(),
+        expected_runner: &input.runner_sha256,
+        producer: &producer.sha256,
+        judge: &input.judge_sha256,
+        stdin: &producer.stdin_sha256,
+        request: &sha256(&serde_json::to_vec(original).map_err(|e| e.to_string())?),
+        response: &decoded == response_value,
+        cwd: producer.cwd == original.host_root,
+        failure: producer.failure.is_some(),
+    };
+    if !binding.matches() {
+        return Err(format!(
+            "unit endpoints/config/scope/executable/original response mismatch: {}",
+            input.unit
+        ));
+    }
+
+    Ok(response)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary f29d9f325e56758eeb41153f7e6e26419faba5b2317006d8003cb891b9ed4350 Obtain literal and inherited keys from native JSON maps for environment_valid.
+fn check_environment(environment_policy: &Value, plan: &Execution) -> Result<(), String> {
+    let literals = environment_policy["values"]
+        .as_object()
+        .ok_or("environment literals missing")?;
+    environment_valid(
+        literals.iter().all(|(key, value)| {
+            plan.environment.get(key).map(|s| object!(s)).as_ref() == Some(value)
+        }),
+        || {
+            environment_policy["inherit"]
+                .as_array()
+                .is_none_or(|inherit| {
+                    let allowed: BTreeSet<_> = inherit
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .chain(literals.keys().map(String::as_str))
+                        .collect();
+                    plan.environment
+                        .keys()
+                        .all(|key| allowed.contains(key.as_str()))
+                })
+        },
+    )
+    .map_err(String::from)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 411157d1dc177f006dc9c65f8cd9e519bdbd32c25acea8d39bd1f41d0607d43f Resolve the declared tool set and supply captured processes to VersionBinding and check_unit_version, including the routes replay.
+fn replay_tools(
+    req: &Request,
+    routes: &Path,
+    plan: &Execution,
+    operations: &[crate::route_wire::Operation],
+    declarations: &Value,
+) -> Result<(), String> {
+    let tool_ids: BTreeSet<_> = operations.iter().map(|o| o.method.tool.clone()).collect();
+    if plan.tools.keys().cloned().collect::<BTreeSet<_>>() != tool_ids {
+        return Err("unit tool set differs from plan".into());
+    }
+    for (id, tool) in &plan.tools {
+        let definitions: Vec<_> = declarations
+            .as_array()
+            .ok_or("tool declarations missing")?
+            .iter()
+            .filter(|v| v["id"] == *id)
+            .collect();
+        if definitions.len() != 1 {
+            return Err("unit tool declaration missing/ambiguous".into());
+        }
+        let declaration = definitions[0];
+        process(
+            &tool.version,
+            tool.version.environment_digest == crate::codec::digest(&tool.version.environment)?,
+        )?;
+        let mut argv = vec![tool.path.to_string_lossy().into_owned()];
+        argv.extend(strings(&declaration["version_argv"])?);
+        let binding = VersionBinding {
+            program: &tool.program,
+            declared: declaration["program"].as_str().ok_or("tool program")?,
+            actual: &tool.version.sha256,
+            digest: &tool.sha256,
+            path: tool.version.executable == tool.path,
+            absolute: tool.path.is_absolute(),
+            argv: tool.version.argv == argv,
+            root: tool.version.cwd == plan.root,
+            environment: tool.version.environment == plan.environment,
+            stdin: &tool.version.stdin_sha256,
+            empty: &sha256(&[]),
+        };
+        if !binding.matches() {
+            return Err("unit tool version/binding mismatch".into());
+        }
+        check_unit_version(
+            declaration,
+            tool.version.exit_code,
+            tool.version.failure.as_deref(),
+            &tool.version.stdout,
+            |requirements| {
+                let consumers: Vec<_> = operations
+                    .iter()
+                    .filter(|op| op.method.tool == *id)
+                    .map(|op| &op.method.operation)
+                    .collect();
+                let reply: Value = super::route_query::read(
+                    &req.host_root,
+                    &routes,
+                    "retained-tool-v1",
+                    &object!({
+                        "tool":tool, "program":tool.program, "version_argv":declaration["version_argv"],
+                        "environment":plan.environment, "root":plan.root, "expected_version":null,
+                        "version_requirements":requirements, "consumers":consumers
+                    }),
+                )?;
+                if reply != object!({"sha256":tool.sha256}) {
+                    return Err("unit tool replay digest mismatch".into());
+                }
+                Ok(())
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 694fea485c225971dabf5bd8d60b21697ba56ba0f5034e1f845707ee5226ec47 Expand native process receipts and query routes in order for execution_error, bind_receipt, operation_accepted and coverage_accepted.
+fn replay_receipts(
+    req: &Request,
+    reader: &Reader,
+    snapshot: &Snapshot,
+    routes: &Path,
+    plan: &Execution,
+    operations: &[crate::route_wire::Operation],
+    unit_results: &Vec<CheckResult>,
+    not_required: &Vec<String>,
+    e: &Value,
+) -> Result<(), String> {
+    let expected_ops: Vec<_> = operations
+        .iter()
+        .map(|o| o.method.operation.clone())
+        .collect();
+    let expected_ids = verified_collection::borrow_texts(&expected_ops);
+    let binding =
+        source_binding::Binding::prepare(reader, &req.host_root, operations, &snapshot.filemap)?;
+    let not_required_ids = verified_collection::borrow_texts(not_required);
+    let executed = e["executed"].as_array().ok_or("unit executions missing")?;
+    if let Some(error) = verified_collection::execution_error(
+        e["operations"] == object!(expected_ops),
+        executed.len(),
+        operations.len(),
+        e["execution_evidence_schema"].as_str(),
+    ) {
+        return Err(error.into());
+    }
+    let program = crate::observed::installed(&req.host_root)?;
+    let mut evidence =
+        crate::runtime_session::Session::open(&req.host_root, &program, "judge-evidence-v1")?;
+    let receipts: Vec<_> = executed
+        .iter()
+        .map(|row| expanded_receipt(&mut evidence, row))
+        .collect();
+    evidence.close()?;
+    let supplied = operations
+        .iter()
+        .zip(&receipts)
+        .filter_map(|(op, result)| {
+            result
+                .as_ref()
+                .ok()
+                .map(|receipt| (op.method.operation.as_str(), receipt))
+        })
+        .collect();
+    let mut checks = super::route_query::check_receipts(&req.host_root, routes, plan, supplied)?;
+    for ((operation, row), receipt) in operations.iter().zip(executed).zip(receipts) {
+        bind_receipt(
+            receipt.as_ref().map_err(Clone::clone),
+            || checks.remove(&operation.method.operation).flatten(),
+            |receipt| {
+                binding.check("passed", operation.method.operation.as_str(), Some(receipt))?;
+                if !verified_collection::operation_accepted(
+                    unit_results,
+                    &operation.method.operation,
+                    row["operation"].as_str(),
+                    receipt.process.exit_code,
+                    receipt.process.failure.is_some(),
+                ) {
+                    return Err("unit operation original evidence failed or disagrees".into());
+                }
+                Ok(())
+            },
+        )?;
+    }
+    // Successful replacement markers are not emitted by the scoped producer.
+    if !verified_collection::coverage_accepted(unit_results, &expected_ids, &not_required_ids) {
+        return Err("unit result coverage differs from plan".into());
+    }
+
+    Ok(())
 }

@@ -171,8 +171,9 @@ pub mod judge_request;
 #[cfg(not(verus_keep_ghost))]
 pub mod judge_request {
     pub use crate::{
-        EdgeAction, LinkAction, artifact_declared, edge_action, failed_replacement,
-        inherited_key_allowed, link_action, operation_bounds, valid_oid_bytes,
+        EdgeAction, LinkAction, Publication, artifact_declared, compact_receipts, edge_action,
+        failed_replacement, inherited_key_allowed, link_action, operation_bounds, plan_change,
+        publication, valid_oid_bytes,
     };
 }
 #[cfg(verus_keep_ghost)]

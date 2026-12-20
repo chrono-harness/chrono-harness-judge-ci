@@ -15,6 +15,14 @@
       "root": "crates/judge-ci",
       "test_project": "judge-ci-tests",
       "actions": {
+        "validate_contracts": {
+          "operation": "validate.judge-ci-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json"
+          ]
+        },
         "prepare_proof_directory": {
           "operation": "prepare.admission-proof-directory",
           "tool": "bash",

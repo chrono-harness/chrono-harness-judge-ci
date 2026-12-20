@@ -1929,6 +1929,16 @@
     },
     {
       "kind": "runtime-input",
+      "from": "tool:chrono-judge-registration",
+      "to": "project:judge-ci-tests"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "input:chrono-judge-registration",
+      "to": "project:judge-ci-tests"
+    },
+    {
+      "kind": "runtime-input",
       "from": "tool:chrono-judge-filemap",
       "to": "judge:filemap"
     },
@@ -2326,6 +2336,7 @@
   "execution_plans": {
     "test:judge-ci-tests": {
       "operations": [
+        "validate.judge-ci-contracts",
         "prepare.admission-proof-directory",
         "verify.ci-collection",
         "verify.ci-collection-tests",
