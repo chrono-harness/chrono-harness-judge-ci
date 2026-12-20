@@ -618,7 +618,7 @@ use super::judge_request::{oid_format, valid_oid_bytes};
 #[cfg(verus_keep_ghost)]
 use super::verified_text::equal_text;
 #[cfg(not(verus_keep_ghost))]
-use crate::valid_oid_bytes;
+use crate::verified_collection::judge_request::valid_oid_bytes;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
