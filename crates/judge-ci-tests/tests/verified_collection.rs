@@ -325,7 +325,10 @@ mod report_inventory {
             if first == "test" {
                 assert_eq!(visited, ["test"]);
                 assert_eq!(evidence["reports"], serde_json::json!([]));
-                assert_eq!(evidence["unverified_units"], serde_json::json!(["build", "test"]));
+                assert_eq!(
+                    evidence["unverified_units"],
+                    serde_json::json!(["build", "test"])
+                );
             } else {
                 assert_eq!(visited, ["build", "test"]);
                 assert_eq!(evidence["unverified_units"], serde_json::json!(["test"]));

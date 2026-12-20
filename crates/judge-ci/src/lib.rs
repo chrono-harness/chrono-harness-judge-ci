@@ -2294,11 +2294,10 @@ fn registration_inputs(
             &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
         )?;
         (environment, environment_policy) = registered_environment(b_config, p)?;
-        let retired: BTreeSet<_> =
-            missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
-                .into_iter()
-                .cloned()
-                .collect();
+        let retired: BTreeSet<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
+            .into_iter()
+            .cloned()
+            .collect();
         // The caller already owns this binding and its process history.
         reader.verify_config(root, &req.candidate)?;
         let facts = reader.observation()?;

@@ -55,9 +55,11 @@ impl Storage {
             CloseFailure::Single(error) => error,
         })
     }
-    // verus-boundary 61ac867ff8a1546397d9093fc5dffc475ff629f9748f26876ce83c398b11e953 Pass Rc ownership to close_last and close the Unix session on the exclusive handle.
+    // verus-boundary 749f1e0fcd21979d9c5688c4076a2d7bca86b80c76bb9b12154606b0b5e3499c Pass Rc ownership to close_last and close the Unix session on the exclusive handle.
     pub fn close(self) -> Result<(), String> {
-        close_last(Rc::try_unwrap(self.0), |session| session.into_inner().close())
+        close_last(Rc::try_unwrap(self.0), |session| {
+            session.into_inner().close()
+        })
     }
     // verus-boundary a2e3f8b6728983c8a8c54195589509af5bd021c920aca805009285531587c649 Borrow the local session and transfer the JSON request over its socket.
     pub fn call<T: DeserializeOwned>(&self, op: Value) -> Result<T, String> {
