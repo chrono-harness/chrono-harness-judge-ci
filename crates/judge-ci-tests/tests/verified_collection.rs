@@ -493,6 +493,38 @@ fn full_collection_runner_binding_preserves_the_first_failure_and_recovery() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn collection_limits_include_the_wire_newline_and_reject_collisions() {
+    use policy::original_sizes::{compact_candidate, retain_observation, saved_identity};
+    use policy::unit_protocol::{unit_assignment, unit_schema, valid_limit};
+    expect(!retain_observation(63, 64, true));
+    expect(retain_observation(64, 64, true));
+    expect(!retain_observation(65, 64, false));
+    expect(!compact_candidate(1023, None));
+    expect(!compact_candidate(1024, Some(1024)));
+    expect(compact_candidate(1024, Some(1023)));
+    expect(!saved_identity("a", "a", "dir/x", "dir/y"));
+    expect(!saved_identity("a", "b", "dir/x", "dir/x"));
+    expect(valid_limit(1, 2) && !valid_limit(0, 2) && !valid_limit(2, 2));
+    expect(unit_schema("chrono-ci-check/v2", true, false, false, false).is_err());
+    expect(unit_schema("chrono-ci-check/v3", true, true, true, false).is_err());
+    expect(unit_assignment(true, true, 1));
+    expect(!unit_assignment(true, false, 1));
+    expect(!unit_assignment(true, true, 0));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn project_replies_require_the_planned_test_and_operation_identities() {
+    use policy::reply_validation::{plan_selected, receipt_bound};
+    expect(!plan_selected("p", "p", true, false));
+    expect(!plan_selected("p", "q", true, true));
+    expect(plan_selected("p", "p", true, true));
+    expect(receipt_bound(Some(true), "op", "p", Some(("op", "p"))));
+    expect(!receipt_bound(None, "op", "p", Some(("op", "p"))));
+    expect(!receipt_bound(Some(false), "op", "p", Some(("other", "p"))));
+    expect(!receipt_bound(Some(true), "op", "p", Some(("op", "q"))));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn endpoint_and_failure_precedence() {
     use policy::{diagnostic_status::diagnostic_exit, git_terminal::endpoint_name,
         judge_request::failed_replacement, route_reply::adoption_allowed};

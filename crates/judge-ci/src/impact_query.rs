@@ -56,6 +56,7 @@ pub(crate) struct Obligations {
 
 #[cfg(not(verus_keep_ghost))]
 impl Obligations {
+    // verus-boundary c2d8b642557b3e825a17feee1da08cd6cf140f7b71b71df2fe990359f55bb48f Extract Serde finding levels for has_error and preserve the original findings in its diagnostic.
     pub fn require_valid(&self, error: &str) -> Result<(), String> {
         if has_error(
             &self
@@ -83,6 +84,7 @@ pub struct Query<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Query<'a> {
+    // verus-boundary 4bd79cf74dd2974da051053d27e18eba91d43737ddbd3dd549faacc06d79c7ee Bind policy time and output limits to the native search path.
     pub fn scoped(root: &'a Path, policy: &Policy) -> Result<Self, String> {
         Ok(Self {
             root,
@@ -92,6 +94,7 @@ impl<'a> Query<'a> {
         })
     }
 
+    // verus-boundary 288f3ecfa6ca2ecde556a20b3a15b28c04849f50ac8cf9831a1c276c44c7f767 Decode protocol limits from JSON and capture the process search path.
     pub fn full(root: &'a Path, config: &Value) -> Result<Self, String> {
         Ok(Self {
             root,
@@ -108,6 +111,7 @@ impl<'a> Query<'a> {
 
     /// Only endpoint scheduling observes the host environment afresh. Pass
     /// precisely the non-null inherited inputs from CI's bound Git reader.
+    // verus-boundary 591de6b08fa3bb5938eae737cc855a841495f379080ed06234a722d892c78288 Apply the runner's nullable inherited environment map to the child process environment.
     pub fn with_git_environment(mut self, observation: &Value) -> Result<Self, String> {
         if !observation.is_null() {
             let inherited: BTreeMap<String, Option<String>> =
@@ -127,6 +131,7 @@ impl<'a> Query<'a> {
         Ok(self)
     }
 
+    // verus-boundary 30e807e4201d5ae7a10401e46dd01afc6fc35af3951a5853ec6fbf1498301129 Supply run_bound as the native process callback to read_with.
     pub fn read<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -138,6 +143,7 @@ impl<'a> Query<'a> {
         })
     }
 
+    // verus-boundary 0a32f94c32be597ad3a6cc37bc75aa0708e20ff8191d81dad81f6ceefdfb5ad8 Serialize the command with output_limit and decode the bytes admitted by query_stream.
     pub fn read_with<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -165,6 +171,7 @@ impl<'a> Query<'a> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d517836cf96e571f398b7030c2c22665188e638adf5dd21e22c126f8a716d62e Read the OS search path as a UTF-8 process input.
 fn search_path() -> Result<BTreeMap<String, String>, String> {
     Ok(BTreeMap::from([(
         "PATH".into(),
@@ -173,6 +180,7 @@ fn search_path() -> Result<BTreeMap<String, String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 355b609e80fffefb27cdbbb089e40fc21c13bd00559a37d7c7a3466685464d9d Resolve and hash the executable and return observed process streams or its original launch failure.
 pub(crate) fn run_bound(
     root: &Path,
     mut command: CommandSpec,

@@ -47,6 +47,7 @@ pub(super) struct FullOperations {
 
 /// Schedule and collect against the same interpreted endpoint, including retired bindings.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dc5cfc0aa2aaebbb5f30431634ee6bc8de90d136a364925c906216c3eefba8d2 Decode the full route response and pass its ordered key, plan and assignment comparisons to selected_plans and required_units.
 pub(super) fn full_operations(
     root: &Path,
     query: &crate::impact_query::Query<'_>,
@@ -81,6 +82,7 @@ pub(super) fn full_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4bfd92b0c488806511ad19197ae971d3cb855070ed7498b1a0fece466b99e16e Read the optional registered program from JSON and resolve it in the host filesystem.
 pub(super) fn installed(
     root: &Path,
     tools: &BTreeMap<String, Value>,
@@ -98,6 +100,7 @@ pub(super) fn installed(
 
 #[cfg(not(verus_keep_ghost))]
 impl Graph<'_> {
+    // verus-boundary 833dcdbf1640ec0498a754888d47f2aead02fd185012dd0a99b6c3ae0876b6dc Compare ordered map keys and native Plan values for selected_plans.
     fn check_selection(&self, selected: &BTreeMap<String, Plan>) -> Result<(), ReplyMismatch> {
         let keys_match = selected.keys().eq(self.selected.iter());
         let plans_match = keys_match

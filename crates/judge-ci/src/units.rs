@@ -8,6 +8,39 @@ use crate::wire::{Scope, Unit};
 use vstd::prelude::*;
 
 verus! {
+pub fn unit_schema(schema: &str, units: bool, shared: bool, limits: bool, parsed: bool)
+    -> (enabled: Result<bool, &'static str>)
+    ensures enabled == if schema@ != "chrono-ci-check/v3"@ {
+        if units || shared || limits { Err("CI units require chrono-ci-check/v3") } else { Ok(false) }
+    } else if limits && !parsed { Err("collection_limits must be an object when supplied") }
+    else { Ok(true) },
+{
+    if schema != "chrono-ci-check/v3" {
+        if units || shared || limits { return Err("CI units require chrono-ci-check/v3"); }
+        return Ok(false);
+    }
+    if limits && !parsed { return Err("collection_limits must be an object when supplied"); }
+    Ok(true)
+}
+
+pub fn valid_limit(value: u64, maximum: u64) -> (ok: bool)
+    ensures ok == (0 < value < maximum),
+{
+    value > 0 && value < maximum
+}
+
+pub fn unit_assignment(declared: bool, unique: bool, tests: usize) -> (ok: bool)
+    ensures ok == (declared && unique && tests > 0),
+{
+    declared && unique && tests != 0
+}
+
+pub fn acceptance(unit: bool) -> (label: &'static str)
+    ensures label == if unit { "unit-only; global completion requires collection" } else { "global" },
+{
+    if unit { "unit-only; global completion requires collection" } else { "global" }
+}
+
 pub const SCOPED_PROTOCOL: &'static str = "chrono-ci-judge/v2";
 
 /// Decide whether a plan is affected by changes to its execution unit membership or report.
@@ -31,9 +64,10 @@ pub(super) fn scope_protocol(req: &Request) -> &str {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 44e6483d4cf2d9a745c6dff93d257152229ddbd57c5600df5d4f39fcfc2bb178 Report path errors from relative_path and the directory-only artifact_matches check for host state.
 pub(super) fn artifact_path(path: &str) -> Result<(), String> {
     relative_path(path)?;
-    if !path.starts_with(".chrono-harness/state/") {
+    if !crate::artifact_matches(".chrono-harness/state/".as_bytes(), path.as_bytes(), true) {
         return Err(
             "unit reports and collection manifests must reside in .chrono-harness/state/".into(),
         );
@@ -69,25 +103,23 @@ pub(super) fn report_path(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ccd7f880e9c24cdcc1f9d0d6f574c7ffa5a292377287c9ca6845ac26f67023b8 Decode unit_schema inputs and enumerate native report paths using valid_limit, unit_assignment and artifact_matches.
 pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), String> {
-    if config.schema != "chrono-ci-check/v3" {
-        if config.policy.get("units").is_some()
-            || config.policy.get("shared_operations").is_some()
-            || config.policy.get("collection_limits").is_some()
-        {
-            return Err("CI units require chrono-ci-check/v3".into());
-        }
+    if !unit_schema(
+        &config.schema,
+        config.policy.get("units").is_some(),
+        config.policy.get("shared_operations").is_some(),
+        config.policy.get("collection_limits").is_some(),
+        policy.collection_limits.is_some(),
+    )? {
         return Ok(());
-    }
-    if config.policy.get("collection_limits").is_some() && policy.collection_limits.is_none() {
-        return Err("collection_limits must be an object when supplied".into());
     }
     if let Some(limits) = &policy.collection_limits {
         for (name, value) in [
             ("manifest_bytes", limits.manifest_bytes),
             ("report_bytes", limits.report_bytes),
         ] {
-            if value == 0 || value >= usize::MAX as u64 {
+            if !valid_limit(value, usize::MAX as u64) {
                 return Err(format!("invalid collection limit {name}: {value}"));
             }
         }
@@ -104,10 +136,11 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
     for (key, unit) in units {
         id(key).map_err(|_| format!("invalid CI unit ID: {key:?}"))?;
         artifact_path(&unit.report_path)?;
-        if !policy.in_artifact_directory(&unit.report_path)
-            || !paths.insert(unit.report_path.clone())
-            || unit.tests.is_empty()
-        {
+        if !unit_assignment(
+            policy.in_artifact_directory(&unit.report_path),
+            paths.insert(unit.report_path.clone()),
+            unit.tests.len(),
+        ) {
             return Err(
                 "CI unit report collision, undeclared artifact or empty test assignment".into(),
             );
@@ -115,7 +148,7 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
     }
     for a in &paths {
         for b in &paths {
-            if a != b && b.starts_with(&format!("{a}/")) {
+            if crate::artifact_matches(format!("{a}/").as_bytes(), b.as_bytes(), true) {
                 return Err("CI report paths overlap".into());
             }
         }
@@ -197,6 +230,7 @@ pub(super) fn required(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary afb542fbd456e053ee392c67701cff2f83967535c78dd30cbe09f4a89f3ae5a1 Serialize required units and ordered selection differences with the scope-specific acceptance label.
 pub(super) fn decorate(
     req: &Request,
     snapshot: &Snapshot,
@@ -209,11 +243,7 @@ pub(super) fn decorate(
         evidence["execution_scope"] = object!(req.scope);
         let own: BTreeSet<String> = serde_json::from_value(evidence["selected"].clone()).unwrap();
         evidence["assigned_elsewhere"] = object!(selected.difference(&own).collect::<Vec<_>>());
-        evidence["acceptance"] = object!(if matches!(req.scope, Some(Scope::Unit { .. })) {
-            "unit-only; global completion requires collection"
-        } else {
-            "global"
-        });
+        evidence["acceptance"] = object!(acceptance(matches!(req.scope, Some(Scope::Unit { .. }))));
     }
     Ok(())
 }

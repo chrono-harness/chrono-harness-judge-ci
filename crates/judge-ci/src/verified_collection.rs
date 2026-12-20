@@ -17,7 +17,9 @@ use result_types::{CheckResult, Status};
 pub mod reply_validation;
 #[cfg(not(verus_keep_ghost))]
 pub mod reply_validation {
-    pub use crate::project_execution::{ReplyGap, needs_receipt, reply_gap, retained_global};
+    pub use crate::project_execution::{
+        ReplyGap, needs_receipt, plan_selected, receipt_bound, reply_gap, retained_global,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -52,7 +54,7 @@ pub mod unit_admission;
 pub mod unit_protocol;
 #[cfg(not(verus_keep_ghost))]
 pub mod unit_protocol {
-    pub use crate::units::assignment_affected;
+    pub use crate::units::{assignment_affected, unit_assignment, unit_schema, valid_limit};
 }
 
 #[cfg(verus_keep_ghost)]
@@ -82,7 +84,8 @@ pub mod original_sizes;
 #[cfg(not(verus_keep_ghost))]
 pub mod original_sizes {
     pub use crate::originals::{
-        bounded_original, needs_original, original_read_cap, original_size_allowed,
+        bounded_original, compact_candidate, needs_original, original_read_cap,
+        original_size_allowed, retain_observation, saved_identity,
     };
 }
 pub use original_sizes::{bounded_original, original_read_cap, original_size_allowed};

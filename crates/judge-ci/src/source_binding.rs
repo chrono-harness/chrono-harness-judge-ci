@@ -76,6 +76,7 @@ pub(super) struct Binding<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Binding<'a> {
+    // verus-boundary dc967991a1a701d24ee1d9eceaf0f69542bcfeff50ee3f31cd2785d0ca483b8f Project native methods for compiler_outputs and native_original after asking the reader to prepare bindings.
     pub fn prepare(
         reader: &'a Reader,
         root: &'a Path,
@@ -109,10 +110,12 @@ impl<'a> Binding<'a> {
         })
     }
 
+    // verus-boundary 06d70d435c37d962e681e79fe17d853cc1ca4f42b36860cc58b4b75ce7256741 Expose the operation lookup in the StringHashSet returned by compiler_outputs.
     pub fn requires_compiler_output(&self, operation: &str) -> bool {
         self.compiler_outputs.contains(operation)
     }
 
+    // verus-boundary 55865359229edd0cf973873915b6c6b88fbc5656083770dc558ed728024eee7b Encode binding_original and the native compiler artifacts for the runner's bind-operation-output exchange.
     pub fn check(
         &self,
         state: &str,

@@ -107,7 +107,7 @@ pub(super) fn collection(
     let mut outcome = read_projection(&message)?;
     let mut migration = Value::Null;
     if let Outcome::Needed(units) = outcome {
-        if units.is_empty() || units.iter().collect::<BTreeSet<_>>().len() != units.len() {
+        if !migration_units(units.len(), units.iter().collect::<BTreeSet<_>>().len()) {
             return Err("E_COLLECTION_INPUT: invalid migration unit selection".into());
         }
         migration = json!({"units":units, "originals":originals(&units)?});
@@ -128,6 +128,12 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+pub fn migration_units(requested: usize, unique: usize) -> (valid: bool)
+    ensures valid == (requested > 0 && requested == unique),
+{
+    requested != 0 && unique == requested
+}
+
 pub open spec fn runner_declaration_matches(
     path_matches: bool, declared_sha256: Option<&str>, declared_version: Option<&str>,
     requested_sha256: &str, requested_version: &str,
