@@ -107,6 +107,7 @@ impl Graph<'_> {
         selected_plans(keys_match, plans_match)
     }
 
+    // verus-boundary fc8eafbd368eaffe8758647dac7d222c16d6e9d3bf14d1a025b650c00e678e36 Read scoped operations from the installed routes process and call check_selection on its native plan map.
     pub fn ordered(
         &self,
         root: &Path,
@@ -124,6 +125,7 @@ impl Graph<'_> {
         Ok(result)
     }
 
+    // verus-boundary 727feffb93926c599ac6f7af5ee0da1651e09262c7fed6fb1033498afacb1458 Encode the scheduling request, replay the scoped plan, and pass canonical Path and native plan comparisons to prepared_plan.
     pub fn prepare(
         &self,
         root: &Path,
@@ -159,6 +161,7 @@ struct PlanIdentity {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2eb25b64c28297931d8a59223faa75732ec6e45d0672bbb065b02e8b9e8c1b61 Decode the route process replay and translate plan_identity to its protocol message.
 pub(super) fn check_scoped_plan(
     root: &Path,
     program: &Path,
@@ -185,6 +188,7 @@ struct ReceiptChecks {
 
 /// One replay for all receipts. The caller still reports the first error in plan order.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 3c86aaad2e1e637cf114bac218ad69fac1ca59338205c701091ad0fa0a7567b8 Read the typed replay and supply native operation-key lookup to receipt_operations.
 pub(super) fn check_receipts(
     root: &Path,
     program: &Path,
@@ -214,6 +218,7 @@ pub(super) fn check_receipts(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 92208d04981d28447875459161d62511788b91150c9004765fa03ad642181330 Capture the executable identity, run the routes process with a concurrent JSON writer and decode its response.
 pub(super) fn read<T: serde::de::DeserializeOwned>(
     root: &Path,
     program: &Path,
@@ -250,7 +255,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
     }
     sent.map_err(|_| "routes request writer panicked")?
         .map_err(|e| e.to_string())?;
-    if crate::files::file_identity(program)?.0 != digest {
+    if !equal_text(&crate::files::file_identity(program)?.0, &digest) {
         return Err("E_PLAN_BINDING: routes executable changed".into());
     }
     crate::codec::decode(&output.stdout)
@@ -267,6 +272,7 @@ pub(super) struct SourceEndpoint<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> SourceEndpoint<'a> {
+    // verus-boundary 4f3d71ccda55a8ea1665f8ff2a379a32a5a00405d99a93388714c3a0c4218294 Borrow deserialized snapshot documents and copy artifact paths into a scoped wire endpoint.
     pub fn scoped(commit: &'a str, snapshot: &'a Snapshot) -> Self {
         Self {
             commit,
@@ -276,6 +282,7 @@ impl<'a> SourceEndpoint<'a> {
         }
     }
 
+    // verus-boundary 43fbca1750faa17c55466404c975ba90776c899966b078fe0c80fd1eacc027d1 Request artifact directories from the runner for the supplied registered documents.
     pub fn registered(
         root: &Path,
         commit: &'a str,
@@ -299,6 +306,7 @@ impl<'a> SourceEndpoint<'a> {
 /// The route planner owns proof admission. Keep its real Git observations in the
 /// same sequence as the caller's facts, and accept them only for the same binding.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fb4feb106ed26529b3f7c8914b93abe34117924967457d3d349af054729fea59 Serialize source-plan-v1 using adoption_allowed and forward the typed process reply to GitEvidence::admit.
 pub(super) fn source_plan(
     query: &crate::impact_query::Query<'_>,
     program: &str,
@@ -319,7 +327,7 @@ pub(super) fn source_plan(
         "methods":methods, "operations":operations
     });
     if let Some(adoption) = adoption {
-        if previous.is_some() || offset.is_none() {
+        if !adoption_allowed(previous.is_some(), offset.is_some()) {
             return Err("E_PLAN_BINDING: adoption requires a bound first registration".into());
         }
         request["adoption"] = adoption;
@@ -340,9 +348,23 @@ use super::verified_text::equal_text;
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
-#[cfg(not(verus_keep_ghost))]
+verus! {
+pub fn adoption_allowed(has_previous: bool, bound: bool) -> (ok: bool)
+    ensures ok == (!has_previous && bound),
+{
+    bound && !has_previous
+}
+
 impl ReplyMismatch {
-    fn message(self) -> &'static str {
+    fn message(self) -> (error: &'static str)
+        ensures error == match self {
+            Self::Selection => "E_PLAN_BINDING: routes selected different test plans",
+            Self::RequiredUnits => "E_UNIT_ASSIGNMENT: routes returned different required units",
+            Self::PreparedPlan => "E_PLAN_BINDING: prepared plan differs from request",
+            Self::PlanIdentity => "E_PLAN_IDENTITY: routes returned a different plan",
+            Self::ReceiptOperations => "E_PLAN_BINDING: routes returned different receipt operations",
+        },
+    {
         match self {
             Self::Selection => "E_PLAN_BINDING: routes selected different test plans",
             Self::RequiredUnits => "E_UNIT_ASSIGNMENT: routes returned different required units",
@@ -355,7 +377,6 @@ impl ReplyMismatch {
     }
 }
 
-verus! {
 pub enum ReplyMismatch {
     Selection,
     RequiredUnits,

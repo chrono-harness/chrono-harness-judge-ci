@@ -49,6 +49,41 @@ fn feature_replay_propagates_the_original_route_diagnostic() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn relative_paths_and_declared_artifacts_preserve_component_boundaries() {
+    use policy::{file_counts::relative_bytes, judge_request::artifact_declared};
+    for path in ["a/./b", "a//b", "a/...", "..b", "a/..b", ".hidden", "a/"] {
+        assert!(relative_bytes(path.as_bytes()), "{path:?}");
+    }
+    for path in [
+        "", ".", "./a", "/a", "a/..", "../b", "a/../b", "a//../b", "a\\b", "a\0b", "a\rb", "a\nb",
+    ] {
+        assert!(!relative_bytes(path.as_bytes()), "{path:?}");
+    }
+    let names = ["out/".to_owned(), "exact".to_owned()];
+    assert!(artifact_declared(&names, "out/file", true));
+    assert!(artifact_declared(&names, "out/", false));
+    assert!(!artifact_declared(&names, "outside/file", false));
+    assert!(artifact_declared(&names, "exact", false));
+    assert!(!artifact_declared(&names, "exact", true));
+    assert!(!artifact_declared(&names, "exact/file", false));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_distinguishes_gitlinks_symlinks_and_reservations() {
+    use policy::git_terminal::{supported_entry, valid_origin};
+    assert!(supported_entry("160000", "commit", &"1".repeat(40)));
+    assert!(!supported_entry("160000", "commit", &"0".repeat(40)));
+    assert!(!supported_entry("160000", "blob", &"1".repeat(40)));
+    assert!(supported_entry("120000", "blob", "oid"));
+    assert!(!valid_origin("f", "f", true, Some("120000")));
+    assert!(valid_origin("f", "f", true, Some("100755")));
+    assert!(!valid_origin("f", "g", true, Some("100755")));
+    assert!(!valid_origin("f", "f", false, Some("100644")));
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod report_inventory {
     fn collection_entry(unit: &str) -> serde_json::Value {
         serde_json::json!({
@@ -455,6 +490,23 @@ fn full_collection_runner_binding_preserves_the_first_failure_and_recovery() {
         { Ok("digest".to_string()) };
     expect(matches!(collection_runner_binding(true, Some("digest"), Some("version"),
         "digest", "version", restored), Ok(true)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn endpoint_and_failure_precedence() {
+    use policy::{diagnostic_status::diagnostic_exit, git_terminal::endpoint_name,
+        judge_request::failed_replacement, route_reply::adoption_allowed};
+    expect(endpoint_name("b", "a", None).is_none());
+    expect(matches!(endpoint_name("a", "a", Some("a")), Some(name) if name == "candidate"));
+    expect(matches!(endpoint_name("b", "a", Some("b")), Some(name) if name == "base"));
+    expect(adoption_allowed(false, true));
+    expect(!adoption_allowed(true, true));
+    expect(!adoption_allowed(false, false));
+    expect(!failed_replacement(false, None));
+    expect(!failed_replacement(true, Some("passed")));
+    expect(failed_replacement(true, None));
+    expect(failed_replacement(true, Some("failed")));
+    expect(diagnostic_exit(0) == 0 && diagnostic_exit(1) == 2);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]

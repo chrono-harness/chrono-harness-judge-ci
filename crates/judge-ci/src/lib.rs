@@ -165,14 +165,14 @@ pub struct Policy {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Policy {
+    // verus-boundary 2dde6a946e0c6562f489fe7f08a6bb8020f60a1213e9012a28417f2e0ac2b0c3 Borrow the native policy's artifact slice for directory-only artifact_declared.
     pub fn in_artifact_directory(&self, path: &str) -> bool {
-        self.artifacts
-            .iter()
-            .any(|a| a.ends_with('/') && path.starts_with(a))
+        artifact_declared(&self.artifacts, path, true)
     }
 
+    // verus-boundary f727624a9a8526dc09e6b069c24c2368ad3070820dfde77a95c11e296bc111cc Borrow the native policy's artifact slice for artifact_declared including exact filenames.
     pub fn is_declared_artifact(&self, path: &str) -> bool {
-        self.in_artifact_directory(path) || self.artifacts.iter().any(|a| a == path)
+        artifact_declared(&self.artifacts, path, false)
     }
 }
 
@@ -208,18 +208,21 @@ struct Snapshot {
 #[cfg(not(verus_keep_ghost))]
 use scheduling_git::{FilemapReservations, InventoryTree, Reader, regular_blob_mode};
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1ae5c32657b4790762227bcc976f1618294557a9ae83801d77d8b8faf67994d7 Read a required string from a Serde JSON object with a field-specific diagnostic.
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
     v.get(k)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing/string field {k}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 157b56f8beb622e57fbffeaee901f6d5e1f60a5c11f5dff6b360256b3953a6d1 Borrow an array field from a Serde JSON object.
 fn array<'a>(v: &'a Value, k: &str) -> Result<&'a Vec<Value>, String> {
     v.get(k)
         .and_then(Value::as_array)
         .ok_or_else(|| format!("missing/array field {k}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 708b091beebd4b4128d1b878526a2fd51431377d1d66e87ee35be2ee40ca63ba Convert a JSON array of strings into owned Rust strings.
 fn strings(v: &Value) -> Result<Vec<String>, String> {
     v.as_array()
         .ok_or("expected string array")?
@@ -232,17 +235,15 @@ fn strings(v: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe5aec9d652a8a3bb768698e70c486572d9ec7e5bc2041ac22a0ddbfb8672877 Format the invalid ID diagnostic for a rejected valid_id byte sequence.
 fn id(s: &str) -> Result<(), String> {
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
+    if !valid_id(s.as_bytes()) {
         return Err(format!("invalid ID {s:?}"));
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2040592c41f88e8171af5624424b225256e6e7a97f37e2c09b3626732ed37866 Format the caller's diagnostic for a rejected valid_oid_bytes sequence.
 pub fn full_oid(s: &str) -> Result<(), String> {
     if !valid_oid_bytes(s.as_bytes()) {
         return Err(format!("expected full nonzero lowercase OID: {s}"));
@@ -250,17 +251,20 @@ pub fn full_oid(s: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7847133e195d70f3286cea6231353006caba4ab18ec2341364b03d0ac615eac9 Require valid_oid_bytes and query the snapshot reader for the supplied object.
 fn verify_oid(reader: &Reader, root: &Path, oid: &str) -> Result<(), String> {
     full_oid(oid)?;
     reader.verify_oid(root, oid)?;
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 24955a05a14d616a1c650a8b1b2d3aa6640e93fa55fef48419682eda0cb56a44 Validate the lexical path and ask the registered reader for the pinned blob.
 fn at(reader: &Reader, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
     relative_path(path)?;
     reader.blob(root, oid, path)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d843cf4fed37f85d7ecfe3201a9e9089e58c50831ea0bd99a66dae56355f55ee Decode the registered Git reader's tree records using the inventory adapter.
 fn tree(reader: &Reader, root: &Path, oid: &str) -> Result<InventoryTree, String> {
     scheduling_git::inventory(reader.tree(root, oid)?)
 }
@@ -949,7 +953,7 @@ pub fn forward_file_registration(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("filemap.") && name.ends_with(".json"));
-        if mode != new_mode || (oid != new_oid && path != filemap_path && !sibling) {
+        if !repair_file_allowed(mode, new_mode, oid, new_oid, path, filemap_path, sibling) {
             return Err(reject("non-FILEMAP bytes or file mode changed"));
         }
     }
@@ -2460,7 +2464,7 @@ fn evaluate(
             unit,
         )?;
     }
-    let plan = if blocked.is_empty() {
+    let plan = if verified_collection::can_validate_selected_plan(&blocked) {
         Some(prepare_plan(
             req,
             &config,
@@ -2563,9 +2567,10 @@ fn evaluate(
             .iter()
             .filter_map(|(old, to)| to.as_ref().map(|to| (old, to)))
         {
-            if selected.contains(replacement)
-                && outcome.tests.get(replacement).map(String::as_str) != Some("passed")
-            {
+            if failed_replacement(
+                selected.contains(replacement),
+                outcome.tests.get(replacement).map(String::as_str),
+            ) {
                 results.push(CheckResult {
                     id: format!("replacement:{old}"),
                     status: Status::Failed,
@@ -2621,7 +2626,96 @@ fn evaluate(
 }
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub open spec fn id_char(c: u8) -> bool {
+    48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122 || c == 46 || c == 95 || c == 45
+}
+
+pub fn valid_id(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() > 0 && forall|j:int| 0 <= j < bytes.len() ==> id_char(#[trigger] bytes@[j])),
+{
+    let mut i = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> id_char(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        let c = bytes[i];
+        if !(b'0' <= c && c <= b'9' || b'A' <= c && c <= b'Z' || b'a' <= c && c <= b'z'
+            || c == b'.' || c == b'_' || c == b'-') { return false; }
+        i += 1;
+    }
+    i != 0
+}
+
+pub open spec fn artifact_match(name: Seq<u8>, path: Seq<u8>, directory: bool) -> bool {
+    (!directory && name == path) || (0 < name.len() <= path.len() && name.last() == 47
+        && name == path.take(name.len() as int))
+}
+
+pub fn artifact_matches(name: &[u8], path: &[u8], directory: bool) -> (ok: bool)
+    ensures ok == artifact_match(name@, path@, directory),
+{
+    if name.len() > path.len() { return false; }
+    let exact = !directory && name.len() == path.len();
+    if !exact && (name.len() == 0 || name[name.len()-1] != b'/') { return false; }
+    let mut i = 0usize;
+    while i < name.len()
+        invariant i <= name.len() <= path.len(),
+            forall|j:int| 0 <= j < i ==> name@[j] == path@[j],
+        decreases name.len() - i,
+    {
+        if name[i] != path[i] {
+            assert(path@.take(name.len() as int)[i as int] == path@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(name@ =~= path@.take(name.len() as int));
+    if exact { assert(name@ =~= path@); }
+    true
+}
+
+pub open spec fn artifact_string(name: Seq<char>, path: &str, directory: bool) -> bool {
+    exists|s:&str| s@ == name && artifact_match(s.spec_bytes(), path.spec_bytes(), directory)
+}
+
+pub fn artifact_declared(entries: &[String], path: &str, directory: bool) -> (ok: bool)
+    ensures ok == (exists|j:int| 0 <= j < entries.len()
+        && artifact_string((#[trigger] entries@[j])@, path, directory)),
+{
+    let mut i = 0usize;
+    while i < entries.len()
+        invariant i <= entries.len(), forall|j:int| 0 <= j < i ==>
+            !artifact_string((#[trigger] entries@[j])@, path, directory),
+        decreases entries.len() - i,
+    {
+        let name = entries[i].as_str();
+        if artifact_matches(name.as_bytes(), path.as_bytes(), directory) {
+            assert(artifact_string(entries@[i as int]@, path, directory));
+            return true;
+        }
+        assert forall|s:&str| s@ == name@ implies s.spec_bytes() == name.spec_bytes() by {}
+        i += 1;
+    }
+    false
+}
+
+pub fn failed_replacement(selected: bool, status: Option<&str>) -> (failed: bool)
+    ensures failed == (selected && !(status matches Some(value) && value@ == "passed"@)),
+{
+    selected && match status { Some(value) => value != "passed", None => true }
+}
+
+pub fn repair_file_allowed(mode: &str, next_mode: &str, oid: &str, next_oid: &str,
+    path: &str, filemap: &str, sibling: bool) -> (ok: bool)
+    ensures ok == (mode@ == next_mode@ && (oid@ == next_oid@ || path@ == filemap@ || sibling)),
+{
+    mode == next_mode && (oid == next_oid || path == filemap || sibling)
+}
+
+
 /// A direct operation can only import a named variable distinct from its
 /// ownership descriptor and literal input map.
 pub fn inherited_key_allowed(key: &[u8], reserved: bool, literal: bool) -> (ok: bool)
@@ -2643,10 +2737,14 @@ pub open spec fn hex_byte(byte: u8) -> bool {
     48 <= byte <= 57 || 97 <= byte <= 102
 }
 
+pub open spec fn oid_format(bytes: Seq<u8>) -> bool {
+    ((bytes.len() == 40 || bytes.len() == 64)
+        && (forall|i:int| 0 <= i < bytes.len() ==> hex_byte(#[trigger] bytes[i]))
+        && (exists|i:int| 0 <= i < bytes.len() && #[trigger] bytes[i] != 48u8))
+}
+
 pub fn valid_oid_bytes(bytes: &[u8]) -> (valid: bool)
-    ensures valid == ((bytes.len() == 40 || bytes.len() == 64)
-        && (forall|i:int| 0 <= i < bytes.len() ==> hex_byte(#[trigger] bytes@[i]))
-        && (exists|i:int| 0 <= i < bytes.len() && #[trigger] bytes@[i] != 48u8)),
+    ensures valid == oid_format(bytes@),
 {
     if bytes.len() != 40 && bytes.len() != 64 { return false; }
     let mut nonzero = false;

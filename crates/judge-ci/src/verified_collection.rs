@@ -25,7 +25,7 @@ pub mod reply_validation {
 pub mod file_counts;
 #[cfg(not(verus_keep_ghost))]
 pub mod file_counts {
-    pub use crate::files::stream_byte_count;
+    pub use crate::files::{relative_bytes, stream_byte_count};
 }
 
 #[cfg(verus_keep_ghost)]
@@ -109,8 +109,8 @@ pub mod route_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod route_reply {
     pub use crate::route_query::{
-        ReplyMismatch, plan_identity, prepared_plan, receipt_header, receipt_operations,
-        required_units, selected_plans,
+        ReplyMismatch, adoption_allowed, plan_identity, prepared_plan, receipt_header,
+        receipt_operations, required_units, selected_plans,
     };
 }
 
@@ -126,14 +126,14 @@ pub mod session_frame {
 pub mod diagnostic_status;
 #[cfg(not(verus_keep_ghost))]
 pub mod diagnostic_status {
-    pub use crate::diagnostic_session::terminal_matches;
+    pub use crate::diagnostic_session::{diagnostic_exit, terminal_matches};
 }
 #[cfg(verus_keep_ghost)]
 #[path = "scheduling_git.rs"]
 pub mod git_terminal;
 #[cfg(not(verus_keep_ghost))]
 pub mod git_terminal {
-    pub use crate::scheduling_git::terminal_error;
+    pub use crate::scheduling_git::{endpoint_name, supported_entry, terminal_error, valid_origin};
 }
 #[cfg(verus_keep_ghost)]
 #[path = "runtime_session/originals.rs"]
@@ -164,7 +164,9 @@ pub mod retained_session {
 pub mod judge_request;
 #[cfg(not(verus_keep_ghost))]
 pub mod judge_request {
-    pub use crate::{inherited_key_allowed, valid_oid_bytes};
+    pub use crate::{
+        artifact_declared, failed_replacement, inherited_key_allowed, valid_oid_bytes,
+    };
 }
 #[cfg(verus_keep_ghost)]
 #[path = "wire.rs"]

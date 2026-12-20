@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::io::{BufRead, Write};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 708dbfbf06907ee299fc9ce6004715ef24238454d45bd4ac62d378b327163353 Serialize a JSON line to the live runner socket and flush it.
 pub(super) fn write_frame(output: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
     serde_json::to_writer(&mut *output, value).map_err(|e| e.to_string())?;
     output
@@ -17,6 +18,7 @@ pub(super) fn write_frame(output: &mut impl Write, value: &impl Serialize) -> Re
         .map_err(|e| e.to_string())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 52f7ceaa5df7afe7cb58df94940a89c1ba3880e40b6234b3665e8a20a6f86073 Read to LF, enforce complete_line, then deserialize a runner response.
 pub(super) fn response<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T, String> {
     let mut line = Vec::new();
     input
@@ -30,6 +32,7 @@ pub(super) fn response<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<
 
 /// A length is admitted by the runner before the payload enters the command stream.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9f5229ca12e6ba6f43175ce9e644ed119e36fe599b5a49c27a28efd58fbeed77 Serve framed original requests, sending bytes only after admitted_bytes checks the peer acknowledgement.
 pub(super) fn transfer<T: DeserializeOwned>(
     input: &mut impl BufRead,
     output: &mut impl Write,

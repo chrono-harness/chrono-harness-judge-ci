@@ -63,11 +63,13 @@ pub fn finish<E, F>(result: Result<u8, E>, diagnostic: F) -> (exit: u8)
 use std::io::{Read, Write};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cda6fe9dce4b281d949083bd8b0bf8cfb45775d84ed9228be98b147c97d21068 Format the process diagnostic on a fallible native writer.
 pub fn write_diagnostic(output: &mut impl Write, code: &str, message: &str) -> bool {
     writeln!(output, "{code}: {message}").is_ok()
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a4c32ede97270e526a523a9ef94fde7c07e12118f738126808adfc9b021fe02b Decode platform argv for the verified command classifier, retaining the original arity.
 pub fn invocation(args: &[std::ffi::OsString]) -> Command {
     command(
         args.len(),
@@ -77,6 +79,7 @@ pub fn invocation(args: &[std::ffi::OsString]) -> Command {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 980e37213d7a4c22de4e08bdae89c7abfbe1e6263456685ecd2af28380fdbb64 Return the embedded language catalog selected by command.
 pub fn help_text(mode: &Command) -> Option<&'static str> {
     match mode {
         Command::English => Some(include_str!("help.txt")),
@@ -86,6 +89,7 @@ pub fn help_text(mode: &Command) -> Option<&'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9f4a7e4ad296184e8579bd67aeb1f7f899be2fcaaf2e492acbb650b569cdfc6a Read stdin, invoke the classified request, and flush stdout before finish returns the response_exit code.
 fn run() -> u8 {
     let mode = invocation(&std::env::args_os().skip(1).collect::<Vec<_>>());
     if let Some(text) = help_text(&mode) {
@@ -162,6 +166,7 @@ fn run() -> u8 {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2f4251454238adf2b14bfcfa8a150e3d72550eecd36852c08d9746ed4e8f0fa1 Serialize the reply through Serde and flush the provided output stream.
 fn write_response(output: &mut impl Write, response: &impl serde::Serialize) -> Result<(), String> {
     serde_json::to_writer(&mut *output, response).map_err(|e| e.to_string())?;
     output
@@ -171,6 +176,7 @@ fn write_response(output: &mut impl Write, response: &impl serde::Serialize) -> 
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d552b0393522347c951716e2ed2a728d7e5f17778741c7f2970b537d40583a3c Return the native exit code from the tracing-enabled CLI launcher.
 fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(chrono_judge_ci::cli(run))
 }

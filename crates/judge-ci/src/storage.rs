@@ -21,6 +21,7 @@ use std::{
 pub(crate) struct Storage(Rc<RefCell<Session>>);
 #[cfg(not(verus_keep_ghost))]
 impl Storage {
+    // verus-boundary 84e42108a9e2a3f63f3b46010231252f960fbe088d5229742b2f517ae82e1956 Maintain the per-thread native process handle cache keyed by host root and runner.
     pub fn open(root: &Path) -> Result<Self, String> {
         let program = crate::observed::installed(root)?;
         let key = (root.to_owned(), program.to_owned());
@@ -39,6 +40,7 @@ impl Storage {
         });
         Ok(Self(session))
     }
+    // verus-boundary e8ba8111fe3c989df717c399d41a7d012b9c84c3a2ef5561571b0bab86e48ae6 Acquire a retained session and apply close_result to callback and process close results.
     pub fn with<T>(
         root: &Path,
         use_storage: impl FnOnce() -> Result<T, String>,
@@ -52,17 +54,20 @@ impl Storage {
             CloseFailure::Single(error) => error,
         })
     }
+    // verus-boundary ac1c99a59393ab66401168b5c446412eefadb9b954ae0d34e100bc979c770757 Close the native process only when this Rc holds the last reference.
     pub fn close(self) -> Result<(), String> {
         match Rc::try_unwrap(self.0) {
             Ok(session) => session.into_inner().close(),
             Err(_) => Ok(()),
         }
     }
+    // verus-boundary a2e3f8b6728983c8a8c54195589509af5bd021c920aca805009285531587c649 Borrow the local session and transfer the JSON request over its socket.
     pub fn call<T: DeserializeOwned>(&self, op: Value) -> Result<T, String> {
         self.0.borrow_mut().call(op)
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8806e9eb63d624b31ae582a4db4861436afad3430f6215d90b351f1e86b246e4 Build the native child descriptor carrier and configure its close-on-exec behavior.
 pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> {
     let mut descriptors = Vec::new();
     ACTIVE.with(|all| -> Result<(), String> {
@@ -101,6 +106,7 @@ pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> 
 
 #[cfg(not(verus_keep_ghost))]
 impl Session {
+    // verus-boundary be72335db13c76d9843c65896dfd6f40b3b8ed4f4ce5b419df6887e7e01ba734 Receive Unix SCM_RIGHTS messages using descriptor_batch, descriptor_header and descriptor_offset.
     fn append_descriptors(&mut self, result: &mut Vec<OwnedFd>) -> Result<(), String> {
         use rustix::net::{
             RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg,

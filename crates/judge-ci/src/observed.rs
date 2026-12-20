@@ -132,6 +132,7 @@ pub(crate) struct Observation {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f07316c2f64676c8297cb38c4b08438cd878da167636d027ce3b12524af5c2cc Decode native frames using observed_frame limits and validate the terminal bytes with observed_stream_matches.
 fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -179,6 +180,7 @@ fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
 
 /// Run the registered program with the source process's input, deadline and ownership descriptors.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 41b3a5fd3d1eb8b29c95b6ad33cf5a2b0c5ec81a0e8326f40f18594231529dc6 Spawn the observed command with its pipes and join the writer and diagnostic reader for finish_observation and observed_process_matches.
 pub(crate) fn run(
     root: &Path,
     runner: &Path,
@@ -244,6 +246,7 @@ pub(crate) fn run(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 53f40c8b2cfd010014d93c73658fd221503ceba1ab57cab45b8777de8acf3945 Resolve the on-disk local runner first, then consult the native executable search path.
 pub(crate) fn installed(root: &Path) -> Result<PathBuf, String> {
     let local = root.join(".chrono-harness/bin/chrono-harness");
     if local.is_file() {

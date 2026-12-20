@@ -25,6 +25,7 @@ pub fn selected_protocol<'a, T>(scope: &Option<T>, unscoped: &'a str) -> (protoc
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 54b6784c39af77d15ad40db8d5d256a84fc0a8a8545f5afb247164b5f31b4a1d Expose selected_protocol to the deserialized request adapter.
 pub(super) fn scope_protocol(req: &Request) -> &str {
     selected_protocol(&req.scope, PROTOCOL)
 }
@@ -41,6 +42,7 @@ pub(super) fn artifact_path(path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 681371f6e9c5e5913a161b781261b767b502f4a8bbc32d8d9eede1cffeadeec8 Query the runner for the registered publication mode when a policy is present.
 pub(super) fn reference_publication(root: &Path, config: &CheckConfig) -> Result<bool, String> {
     if config.policy.get("report_publication").is_none() {
         return Ok(false);
@@ -53,6 +55,7 @@ pub(super) fn reference_publication(root: &Path, config: &CheckConfig) -> Result
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 98651360957b832249a45d5dfebdd538ab743b2454dfc964465fb52072e77b80 Read the scoped artifact path from the registered evidence capability.
 pub(super) fn report_path(
     root: &Path,
     config: &CheckConfig,
@@ -122,6 +125,7 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
 
 /// A report change affects all producers. A membership edit affects the moved tests.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 58db286d77583c2056ed05e1801d2775a7eeacefe634f6f86379384b063a3cf8 Enumerate the union of registered test sets and call assignment_affected on each test.
 pub(crate) fn changed_assignments<'a>(
     before: Option<&'a Unit>,
     after: Option<&'a Unit>,
@@ -136,6 +140,7 @@ pub(crate) fn changed_assignments<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c70a8d893a0e0b7182853d56f480b2528f4c8b9b92296498365513374af93ed Send registered plans and shared operations to the route judge's assignment checker.
 pub(super) fn assignments(
     root: &Path,
     query: &Query<'_>,
@@ -163,6 +168,7 @@ pub(super) fn assignments(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d9874f0d599e9ac4ca2b61c3d7b8a5d47ed314891a9691ceec3d2a2b09b653fc Read the selected tests of a unit from the registered evidence service.
 pub(super) fn selection(
     root: &Path,
     units: &BTreeMap<String, Unit>,
@@ -177,6 +183,7 @@ pub(super) fn selection(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8a87893c4dcdf3530116f651ed0da1c91fb1c801aee4b85e6b344493f961f839 Request the required unit IDs for the actual global selection.
 pub(super) fn required(
     root: &Path,
     units: &BTreeMap<String, Unit>,

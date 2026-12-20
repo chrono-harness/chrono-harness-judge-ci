@@ -76,6 +76,7 @@ pub fn row_error(row: &CheckResult, new_id: bool) -> (error: Option<&'static str
 
 /// Decode the response recorded by a unit and bind it to the request and process exit.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 666c601b475e2f33be8b19b4a463324d8ef44c17eb5ad808ecd908fda224a216 Decode the Serde response for response_header, row_error and unit_outcome_matches, tracking IDs in the native set.
 pub fn unit_response(value: &Value, request_id: &str, exit: i32) -> Result<Response, String> {
     let response = Response::deserialize(value).map_err(|error| error.to_string())?;
     if !response_header(
@@ -100,6 +101,7 @@ pub fn unit_response(value: &Value, request_id: &str, exit: i32) -> Result<Respo
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5d2dd951383a8efebbeed32c19ba661147cea06e5c268431c19ceb2a7f6130ff Request a retained path and read a regular file under original_size_allowed and bounded_original.
 fn read(
     root: &Path,
     path: &str,
@@ -271,6 +273,7 @@ pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (ne
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary e24721cf757f13a23e1a896dee54670be09d809be7801a1b6d9b93bdd6ecc6df Decode optional JSON declarations for version_check and dispatch the requested native feature replay.
 pub fn check_unit_version(
     declaration: &Value,
     exit_code: i32,
@@ -299,6 +302,7 @@ pub fn check_unit_version(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c1cf540283f76d96b45e0bcd84971ffa37b70527a2700f4db388ff096a9ab20a Hash and decode raw process streams to supply stream_agrees and process_agrees.
 fn process(p: &ProcessResult, environment_matches: bool) -> Result<(), String> {
     if !process_agrees(
         &p.sha256,
@@ -532,6 +536,7 @@ pub fn unit_originals(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f56212a1d4d9975964d2d1a7f8b104afc3a5df9b86a55ee43b84bbf91e99100c Pass receipt_error-admitted envelopes to the runner's expand-record operation.
 fn expanded_receipt(
     session: &mut crate::runtime_session::Session,
     row: &Value,
@@ -547,6 +552,7 @@ fn expanded_receipt(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d682d1968fe5f15395b6a63c7694128c3ba60b978c5e6dc8b7fe06d03bd94285 Run the collector with a live retained storage session, propagating close failures.
 pub(super) fn collect(
     req: &Request,
     reader: &Reader,

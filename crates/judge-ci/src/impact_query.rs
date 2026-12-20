@@ -12,9 +12,6 @@ use std::{
     path::Path,
 };
 
-/// Tree projections, impact closures and source plans can cover every path in a repository.
-#[cfg(not(verus_keep_ghost))]
-const IMPACT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -61,7 +58,7 @@ pub(crate) struct Obligations {
 #[cfg(not(verus_keep_ghost))]
 impl Obligations {
     pub fn require_valid(&self, error: &str) -> Result<(), String> {
-        if self.findings.iter().any(|f| f.level == "error") {
+        if has_error(&self.findings.iter().map(|f| f.level.as_str()).collect::<Vec<_>>()) {
             return Err(format!(
                 "{error}: {}",
                 serde_json::to_string(&self.findings).map_err(|e| e.to_string())?
@@ -148,10 +145,7 @@ impl<'a> Query<'a> {
             args: vec![operation.into()],
             env: self.env.clone(),
             timeout_seconds: self.timeout,
-            output_limit_bytes: match operation {
-                "filemap-tree-view-v1" | "closure-v1" | "source-plan-v1" => IMPACT_OUTPUT_LIMIT,
-                _ => self.limit,
-            },
+            output_limit_bytes: output_limit(operation, self.limit),
         };
         let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let (exit, stdout, stderr) = invoke(command, &input)?;
@@ -199,6 +193,30 @@ pub(crate) fn run_bound(
 
 use vstd::prelude::*;
 verus! {
+/// Tree projections, impact closures and source plans can cover every path.
+pub fn output_limit(operation: &str, configured: usize) -> (limit: usize)
+    ensures limit == if operation@ == "filemap-tree-view-v1"@ || operation@ == "closure-v1"@
+        || operation@ == "source-plan-v1"@ { 67108864usize } else { configured },
+{
+    if operation == "filemap-tree-view-v1" || operation == "closure-v1" || operation == "source-plan-v1" {
+        64 * 1024 * 1024
+    } else { configured }
+}
+
+pub fn has_error(levels: &[&str]) -> (reject: bool)
+    ensures reject == (exists|i:int| 0 <= i < levels.len() && (#[trigger] levels@[i])@ == "error"@),
+{
+    let mut i = 0usize;
+    while i < levels.len()
+        invariant i <= levels.len(), forall|j:int| 0 <= j < i ==> (#[trigger] levels@[j])@ != "error"@,
+        decreases levels.len() - i,
+    {
+        if levels[i] == "error" { return true; }
+        i += 1;
+    }
+    false
+}
+
 /// Only the successful child produces the stdout which may be decoded.
 pub fn query_stream(exit: i32, stdout: Vec<u8>, stderr: Vec<u8>)
     -> (reply: Result<Vec<u8>, Vec<u8>>)
