@@ -1158,6 +1158,47 @@ fn operation_success_requires_all_fields_on_one_exact_result() {
     ];
     let cannot_combine = policy::has_result(&split, "build", &Status::Passed, Some(0));
     assert(!cannot_combine);
+    let aligned = policy::operation_accepted(&values, "build", Some("build"), 0, false);
+    let missing_record = policy::operation_accepted(&values, "build", None, 0, false);
+    let other_record = policy::operation_accepted(&values, "build", Some("other"), 0, false);
+    let bad_exit = policy::operation_accepted(&values, "build", Some("build"), 1, false);
+    let failed = policy::operation_accepted(&values, "build", Some("build"), 0, true);
+    let inconsistent = policy::operation_accepted(&split, "build", Some("build"), 0, false);
+    assert(aligned && !missing_record && !other_record && !bad_exit && !failed && !inconsistent);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn retained_descriptors_reject_truncation_and_short_batches() {
+    use policy::retained_session::{descriptor_batch, descriptor_header, descriptor_offset};
+    let end = descriptor_batch(0, 32);
+    let full = descriptor_batch(32, 32);
+    let short = descriptor_batch(31, 32);
+    let too_many = descriptor_batch(33, 32);
+    assert(end == Ok(None) && full == Ok(Some(true)) && short == Ok(Some(false)) && too_many.is_err());
+    let marker = descriptor_header(1, 1, false);
+    let wrong = descriptor_header(1, 2, false);
+    let cut = descriptor_header(1, 1, true);
+    let missing = descriptor_header(0, 1, false);
+    assert(marker && !wrong && !cut && !missing);
+    let advance = descriptor_offset(1, 33, 32, true, 32);
+    let incomplete = descriptor_offset(1, 32, 32, true, 0);
+    let overflow = descriptor_offset(1, 33, 32, true, usize::MAX);
+    assert(advance == Ok(Some(64usize)) && incomplete.is_err() && overflow.is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn execution_receipts_must_cover_the_plan_with_one_encoded_process() {
+    let valid = policy::execution_error(true, 2, 2, Some("chrono-ci-executions/v2"));
+    let absent = policy::execution_error(true, 2, 2, None);
+    let missing = policy::execution_error(true, 1, 2, Some("chrono-ci-executions/v2"));
+    let extra = policy::execution_error(true, 3, 2, None);
+    let wrong_names = policy::execution_error(false, 2, 2, Some("chrono-ci-executions/v2"));
+    assert(valid.is_none());
+    assert(absent.is_some() && missing.is_some() && extra.is_some() && wrong_names.is_some());
+    let record = policy::receipt_error(false, true);
+    let duplicate = policy::receipt_error(true, true);
+    let missing_encoding = policy::receipt_error(false, false);
+    assert(record.is_none() && duplicate.is_some() && missing_encoding.is_some());
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -1407,8 +1448,34 @@ mod cli;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn terminal_status_and_request_limit_control_the_process_result() {
+    for (status, code) in [
+        (Status::Passed, 0),
+        (Status::Failed, 1),
+        (Status::Blocked, 1),
+        (Status::NotRequired, 0),
+    ] {
+        assert_eq!(cli::response_exit(status), code);
+    }
+    assert!(cli::request_bytes(vec![0; 1048576]).is_ok());
+    assert_eq!(
+        cli::request_bytes(vec![0; 1048577]),
+        Err("request too large")
+    );
+    assert!(matches!(
+        cli::command(2, "requirements-v1", "--full-evidence"),
+        cli::Command::Requirements(true)
+    ));
+    assert!(matches!(
+        cli::command(2, "requirements-v1", "--bad"),
+        cli::Command::Judge
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn help_selects_one_language_only_for_explicit_requests() {
-    use cli::help;
+    let help = |args: &[std::ffi::OsString]| cli::help_text(&cli::invocation(args));
     let en = help(&["--help".into()]).unwrap();
     assert_eq!(Some(en), help(&["--help".into(), "en".into()]));
     let zh = help(&["--help".into(), "zh-CN".into()]).unwrap();

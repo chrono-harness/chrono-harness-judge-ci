@@ -205,6 +205,69 @@ pub fn missing_reports<'a>(required: &[&'a str], supplied: &BTreeSet<&str>)
     assert(required@.take(i as int) =~= required@);
     missing
 }
+
+pub enum VersionCheck { Failed, Accept, Replay, Mismatch }
+
+/// A reported version cannot override a failed probe or conflicting declarations.
+pub fn version_check(exit: i32, failed: bool, no_pin: bool, pin: Option<&str>,
+    nonblank: bool, requirements: Option<bool>, observed: &str) -> (action: VersionCheck)
+    ensures action == if exit != 0 || failed { VersionCheck::Failed }
+        else if no_pin && requirements.is_none() { VersionCheck::Accept }
+        else if no_pin && requirements == Some(true) { VersionCheck::Replay }
+        else if !no_pin && requirements.is_none() && nonblank
+            && (pin matches Some(value) && value@ == observed@) { VersionCheck::Accept }
+        else { VersionCheck::Mismatch },
+{
+    if exit != 0 || failed { return VersionCheck::Failed; }
+    if no_pin {
+        return match requirements {
+            None => VersionCheck::Accept,
+            Some(true) => VersionCheck::Replay,
+            Some(false) => VersionCheck::Mismatch,
+        };
+    }
+    if requirements.is_none() && nonblank {
+        if let Some(value) = pin {
+            if equal_text(value, observed) { return VersionCheck::Accept; }
+        }
+    }
+    VersionCheck::Mismatch
+}
+
+/// The caller supplies the native digest and UTF-8 decoding of each byte stream.
+pub fn stream_agrees(recorded_hash: &str, actual_hash: &str, text: &str, decoded: &str) -> (ok: bool)
+    ensures ok == (recorded_hash@ == actual_hash@ && text@ == decoded@),
+{
+    equal_text(recorded_hash, actual_hash) && equal_text(text, decoded)
+}
+
+pub fn process_agrees(executable: &str, stdout: bool, stderr: bool,
+    environment: &str, bound: bool) -> (ok: bool)
+    ensures ok == (valid_digest(executable) && stdout && stderr && valid_digest(environment) && bound),
+{
+    digest(executable) && stdout && stderr && digest(environment) && bound
+}
+
+pub fn publication_schema(retained: bool) -> (schema: &'static str)
+    ensures schema@ == if retained { "chrono-check-report/v2"@ } else { "chrono-check-report/v1"@ },
+{
+    if retained { "chrono-check-report/v2" } else { "chrono-check-report/v1" }
+}
+
+pub fn report_transport(schema: Option<&str>, retained: bool, failure: bool) -> (valid: bool)
+    ensures valid == (!failure && (schema matches Some(name) && name@ == if retained {
+        "chrono-check-report/v2"@
+    } else { "chrono-check-report/v1"@ })),
+{
+    if let Some(name) = schema { !failure && equal_text(name, publication_schema(retained)) }
+    else { false }
+}
+
+pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (needed: bool)
+    ensures needed == (directory || reference || retained),
+{
+    directory || reference || retained
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -215,40 +278,45 @@ pub fn check_unit_version(
     stdout: &str,
     check_features: impl FnOnce(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    if exit_code != 0 || failure.is_some() {
-        return Err(format!(
-            "unit tool version probe exited {exit_code}: {failure:?}"
-        ));
-    }
-    match (
-        &declaration["expected_version"],
-        declaration.get("version_requirements"),
+    let expected = &declaration["expected_version"];
+    let requirements = declaration.get("version_requirements");
+    match version_check(
+        exit_code,
+        failure.is_some(),
+        expected.is_null(),
+        expected.as_str(),
+        expected.as_str().is_some_and(|v| !v.trim().is_empty()),
+        requirements.map(|value| value.as_array().is_some_and(|v| !v.is_empty())),
+        stdout.trim_end(),
     ) {
-        (Value::Null, None) => Ok(()),
-        (Value::Null, Some(requirements))
-            if requirements.as_array().is_some_and(|v| !v.is_empty()) =>
-        {
-            check_features(requirements)
-        }
-        (Value::String(expected), None)
-            if !expected.trim().is_empty() && stdout.trim_end() == expected =>
-        {
-            Ok(())
-        }
-        _ => Err("unit tool version/binding mismatch".into()),
+        VersionCheck::Failed => Err(format!(
+            "unit tool version probe exited {exit_code}: {failure:?}"
+        )),
+        VersionCheck::Accept => Ok(()),
+        VersionCheck::Replay => check_features(&declaration["version_requirements"]),
+        VersionCheck::Mismatch => Err("unit tool version/binding mismatch".into()),
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn process(p: &ProcessResult, environment_matches: bool) -> Result<(), String> {
-    if !digest(&p.sha256)
-        || p.stdout_sha256 != sha256(&p.stdout_bytes)
-        || p.stderr_sha256 != sha256(&p.stderr_bytes)
-        || p.stdout != String::from_utf8_lossy(&p.stdout_bytes)
-        || p.stderr != String::from_utf8_lossy(&p.stderr_bytes)
-        || !digest(&p.environment_digest)
-        || !environment_matches
-    {
+    if !process_agrees(
+        &p.sha256,
+        stream_agrees(
+            &p.stdout_sha256,
+            &sha256(&p.stdout_bytes),
+            &p.stdout,
+            &String::from_utf8_lossy(&p.stdout_bytes),
+        ),
+        stream_agrees(
+            &p.stderr_sha256,
+            &sha256(&p.stderr_bytes),
+            &p.stderr,
+            &String::from_utf8_lossy(&p.stderr_bytes),
+        ),
+        &p.environment_digest,
+        environment_matches,
+    ) {
         return Err("unit original process bytes or identity mismatch".into());
     }
     Ok(())
@@ -356,11 +424,7 @@ pub fn unit_originals(
     };
     let published = json(bytes)?;
     let retained_streams = units::reference_publication(root, config)?;
-    let report_schema = if retained_streams {
-        "chrono-check-report/v2"
-    } else {
-        "chrono-check-report/v1"
-    };
+    let report_schema = publication_schema(retained_streams);
     let limits: CollectionLimits = config
         .policy
         .get("collection_limits")
@@ -396,7 +460,11 @@ pub fn unit_originals(
             limits.report_bytes.saturating_sub(bytes.len() as u64),
         )
     };
-    if report["schema"] != report_schema || report.get("transport_failure").is_some() {
+    if !report_transport(
+        report["schema"].as_str(),
+        retained_streams,
+        report.get("transport_failure").is_some(),
+    ) {
         return Err(format!("unit transport failed: {}", unit));
     }
     let original: Request =
@@ -436,12 +504,13 @@ pub fn unit_originals(
         serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string())?
     };
     let mut git_facts_path = None;
-    if original.observations.get("git_facts_directory").is_some()
-        || report["response"]["evidence"]
+    if git_facts_needed(
+        original.observations.get("git_facts_directory").is_some(),
+        report["response"]["evidence"]
             .get("git_facts_original")
-            .is_some()
-        || retained_streams
-    {
+            .is_some(),
+        retained_streams,
+    ) {
         let decoded = json(&producer.stdout_bytes)?;
         if let Some(reference) =
             originals::git_facts_reference(&original.observations, &decoded["evidence"])?
@@ -467,12 +536,12 @@ fn expanded_receipt(
     session: &mut crate::runtime_session::Session,
     row: &Value,
 ) -> Result<Receipt, String> {
-    if row.get("process").is_some() {
-        return Err("unit execution has duplicate process evidence".into());
-    }
     let original = &row["receipt"];
-    if original["process"].get("encoding").is_none() {
-        return Err("unit execution process encoding required".into());
+    if let Some(error) = verified_collection::receipt_error(
+        row.get("process").is_some(),
+        original["process"].get("encoding").is_some(),
+    ) {
+        return Err(error.into());
     }
     session.call(object!({"operation":"expand-record","record":original}))
 }
@@ -861,11 +930,13 @@ fn collect_checked(
         )?;
         let not_required_ids = verified_collection::borrow_texts(&not_required);
         let executed = e["executed"].as_array().ok_or("unit executions missing")?;
-        if e["operations"] != object!(expected_ops) || executed.len() != operations.len() {
-            return Err("unit execution coverage missing or extra".into());
-        }
-        if e["execution_evidence_schema"] != "chrono-ci-executions/v2" {
-            return Err("unsupported or missing unit execution evidence schema".into());
+        if let Some(error) = verified_collection::execution_error(
+            e["operations"] == object!(expected_ops),
+            executed.len(),
+            operations.len(),
+            e["execution_evidence_schema"].as_str(),
+        ) {
+            return Err(error.into());
         }
         let program = crate::observed::installed(&req.host_root)?;
         let mut evidence =
@@ -897,26 +968,18 @@ fn collect_checked(
                 operation.method.operation.as_str(),
                 Some(&receipt),
             )?;
-            if row["operation"] != operation.method.operation
-                || receipt.process.exit_code != 0
-                || receipt.process.failure.is_some()
-                || !verified_collection::has_result(
-                    &unit_results,
-                    &operation.method.operation,
-                    &Status::Passed,
-                    Some(0),
-                )
-            {
+            if !verified_collection::operation_accepted(
+                &unit_results,
+                &operation.method.operation,
+                row["operation"].as_str(),
+                receipt.process.exit_code,
+                receipt.process.failure.is_some(),
+            ) {
                 return Err("unit operation original evidence failed or disagrees".into());
             }
         }
         // Successful replacement markers are not emitted by the scoped producer.
-        if !verified_collection::matches_result_states(&unit_results, &not_required_ids)
-            || !verified_collection::matches_report_result_ids(
-                &unit_results,
-                &expected_ids,
-                &not_required_ids,
-            )
+        if !verified_collection::coverage_accepted(&unit_results, &expected_ids, &not_required_ids)
         {
             return Err("unit result coverage differs from plan".into());
         }

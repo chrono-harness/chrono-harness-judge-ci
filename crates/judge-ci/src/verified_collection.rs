@@ -154,7 +154,9 @@ pub mod session_result {
 pub mod retained_session;
 #[cfg(not(verus_keep_ghost))]
 pub mod retained_session {
-    pub use crate::storage::{CloseFailure, close_result};
+    pub use crate::storage::{
+        CloseFailure, close_result, descriptor_batch, descriptor_header, descriptor_offset,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -475,6 +477,47 @@ pub fn has_result(
         i += 1;
     }
     false
+}
+
+/// Match the process original and the result row to the same planned operation.
+pub fn operation_accepted(rows: &Vec<CheckResult>, planned: &str, recorded: Option<&str>,
+    exit: i32, failure: bool) -> (accepted: bool)
+    ensures accepted == (exit == 0 && !failure && (recorded matches Some(name) && name@ == planned@)
+        && matching_result(rows@, planned@, Status::Passed, Some(0i32))),
+{
+    let Some(name) = recorded else { return false; };
+    equal_text(name, planned) && exit == 0 && !failure
+        && has_result(rows, planned, &Status::Passed, Some(0))
+}
+
+pub fn execution_error(same_names: bool, executed: usize, planned: usize, schema: Option<&str>)
+    -> (error: Option<&'static str>)
+    ensures error == if !same_names || executed != planned { Some("unit execution coverage missing or extra") }
+        else if schema matches Some(v) && v@ == "chrono-ci-executions/v2"@ { None }
+        else { Some("unsupported or missing unit execution evidence schema") },
+{
+    if !same_names || executed != planned { return Some("unit execution coverage missing or extra"); }
+    if let Some(value) = schema {
+        if equal_text(value,"chrono-ci-executions/v2") { return None; }
+    }
+    Some("unsupported or missing unit execution evidence schema")
+}
+
+pub fn receipt_error(duplicate: bool, encoded: bool) -> (error: Option<&'static str>)
+    ensures error == if duplicate { Some("unit execution has duplicate process evidence") }
+        else if !encoded { Some("unit execution process encoding required") } else { None },
+{
+    if duplicate { Some("unit execution has duplicate process evidence") }
+    else if encoded { None }
+    else { Some("unit execution process encoding required") }
+}
+
+pub fn coverage_accepted(rows: &Vec<CheckResult>, operations: &Vec<&str>, unselected: &Vec<&str>)
+    -> (accepted: bool)
+    ensures accepted == (valid_result_states(rows@, unselected@)
+        && report_result_membership(rows@, expected_result_ids(operations@, unselected@))),
+{
+    matches_result_states(rows, unselected) && matches_report_result_ids(rows, operations, unselected)
 }
 
 pub open spec fn valid_result_states(values: Seq<CheckResult>, not_required: Seq<&str>) -> bool {

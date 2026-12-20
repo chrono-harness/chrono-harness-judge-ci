@@ -15,7 +15,7 @@ use std::{
     rc::{Rc, Weak},
 };
 #[cfg(not(verus_keep_ghost))]
-thread_local! { static ACTIVE:RefCell<BTreeMap<(PathBuf, PathBuf),Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new()); }
+::std::thread_local! { static ACTIVE:RefCell<BTreeMap<(PathBuf, PathBuf),Weak<RefCell<Session>>>> = RefCell::new(BTreeMap::new()); }
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone)]
 pub(crate) struct Storage(Rc<RefCell<Session>>);
@@ -110,12 +110,9 @@ impl Session {
         let mut offset = 0;
         loop {
             let n: usize = self.call(json!({"operation":"scoped-descriptors","offset":offset}))?;
-            if n == 0 {
+            let Some(full) = descriptor_batch(n, BATCH)? else {
                 return Ok(());
-            }
-            if n > BATCH {
-                return Err("invalid retained descriptor count".into());
-            }
+            };
             let mut marker = [0u8];
             let mut buffer = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(BATCH))];
             let mut controls = RecvAncillaryBuffer::new(&mut buffer);
@@ -130,7 +127,11 @@ impl Session {
                 flags,
             )
             .map_err(|e| e.to_string())?;
-            if msg.bytes != 1 || marker != [1] || msg.flags.contains(ReturnFlags::CTRUNC) {
+            if !descriptor_header(
+                msg.bytes,
+                marker[0],
+                msg.flags.contains(ReturnFlags::CTRUNC),
+            ) {
                 return Err("invalid retained descriptor transfer".into());
             }
             let before = result.len();
@@ -143,19 +144,45 @@ impl Session {
                     }
                 }
             }
-            if result.len() - before != n {
-                return Err("incomplete retained descriptor transfer".into());
-            }
-            if n < BATCH {
+            let Some(next) = descriptor_offset(before, result.len(), n, full, offset)? else {
                 return Ok(());
-            }
-            offset += n;
+            };
+            offset = next;
         }
     }
 }
 
 use vstd::prelude::*;
 verus! {
+pub fn descriptor_batch(count: usize, limit: usize) -> (batch: Result<Option<bool>, &'static str>)
+    ensures batch == if count == 0 { Ok(None) }
+        else if count > limit { Err("invalid retained descriptor count") }
+        else { Ok(Some(count == limit)) },
+{
+    if count == 0 { Ok(None) }
+    else if count > limit { Err("invalid retained descriptor count") }
+    else { Ok(Some(count == limit)) }
+}
+
+pub fn descriptor_header(bytes: usize, marker: u8, truncated: bool) -> (ok: bool)
+    ensures ok == (bytes == 1 && marker == 1 && !truncated),
+{
+    bytes == 1 && marker == 1 && !truncated
+}
+
+pub fn descriptor_offset(before: usize, after: usize, n: usize, full: bool, offset: usize)
+    -> (next: Result<Option<usize>, &'static str>)
+    ensures next == if after as int != before + n { Err("incomplete retained descriptor transfer") }
+        else if !full { Ok(None) }
+        else if offset + n > usize::MAX { Err("retained descriptor offset overflow") }
+        else { Ok(Some((offset + n) as usize)) },
+{
+    if after < before || after - before != n { return Err("incomplete retained descriptor transfer"); }
+    if !full { return Ok(None); }
+    if offset > usize::MAX - n { return Err("retained descriptor offset overflow"); }
+    Ok(Some(offset + n))
+}
+
 pub enum CloseFailure<E> { Single(E), Both(E,E) }
 
 pub fn close_result<T,E>(work: Result<T,E>, close: Result<(),E>) -> (result: Result<T,CloseFailure<E>>)

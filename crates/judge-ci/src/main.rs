@@ -1,6 +1,45 @@
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use super::result_types::Status;
+#[cfg(not(verus_keep_ghost))]
+use chrono_judge_ci::verified_collection::result_types::Status;
+
 verus! {
+pub enum Command { English, Chinese, Version, Requirements(bool), Judge }
+
+pub fn command(argc: usize, first: &str, second: &str) -> (choice: Command)
+    ensures choice == if first@ == "--help"@ && (argc == 1 || (argc == 2 && second@ == "en"@)) { Command::English }
+        else if first@ == "--help"@ && argc == 2 && second@ == "zh-CN"@ { Command::Chinese }
+        else if first@ == "--version"@ && argc == 1 { Command::Version }
+        else if first@ == "requirements-v1"@ && argc == 1 { Command::Requirements(false) }
+        else if first@ == "requirements-v1"@ && argc == 2 && second@ == "--full-evidence"@ { Command::Requirements(true) }
+        else { Command::Judge },
+{
+    if first == "--help" {
+        if argc == 1 || (argc == 2 && second == "en") { return Command::English; }
+        if argc == 2 && second == "zh-CN" { return Command::Chinese; }
+    }
+    if argc == 1 && first == "--version" { return Command::Version; }
+    if first == "requirements-v1" {
+        if argc == 1 { return Command::Requirements(false); }
+        if argc == 2 && second == "--full-evidence" { return Command::Requirements(true); }
+    }
+    Command::Judge
+}
+
+pub fn response_exit(status: Status) -> (exit: u8)
+    ensures exit == if status == Status::Failed || status == Status::Blocked { 1u8 } else { 0u8 },
+{
+    match status { Status::Failed | Status::Blocked => 1, Status::Passed | Status::NotRequired => 0 }
+}
+
+pub fn request_bytes(bytes: Vec<u8>) -> (accepted: Result<Vec<u8>, &'static str>)
+    ensures accepted == if bytes.len() > 1048576 { Err("request too large") } else { Ok(bytes) },
+{
+    if bytes.len() > 1024 * 1024 { Err("request too large") } else { Ok(bytes) }
+}
+
 
 pub fn finish<E, F>(result: Result<u8, E>, diagnostic: F) -> (exit: u8)
     where F: FnOnce(E) -> bool,
@@ -29,20 +68,27 @@ pub fn write_diagnostic(output: &mut impl Write, code: &str, message: &str) -> b
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub fn help(args: &[std::ffi::OsString]) -> Option<&'static str> {
-    match args {
-        [flag] if flag == "--help" => Some(include_str!("help.txt")),
-        [flag, locale] if flag == "--help" && locale == "en" => Some(include_str!("help.txt")),
-        [flag, locale] if flag == "--help" && locale == "zh-CN" => {
-            Some(include_str!("help.zh-CN.txt"))
-        }
+pub fn invocation(args: &[std::ffi::OsString]) -> Command {
+    command(
+        args.len(),
+        args.first().and_then(|a| a.to_str()).unwrap_or(""),
+        args.get(1).and_then(|a| a.to_str()).unwrap_or(""),
+    )
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn help_text(mode: &Command) -> Option<&'static str> {
+    match mode {
+        Command::English => Some(include_str!("help.txt")),
+        Command::Chinese => Some(include_str!("help.zh-CN.txt")),
         _ => None,
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn run() -> u8 {
-    if let Some(text) = help(&std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    let mode = invocation(&std::env::args_os().skip(1).collect::<Vec<_>>());
+    if let Some(text) = help_text(&mode) {
         return finish(
             std::io::stdout()
                 .lock()
@@ -57,7 +103,7 @@ fn run() -> u8 {
             },
         );
     }
-    if std::env::args_os().skip(1).eq(["--version"]) {
+    if matches!(mode, Command::Version) {
         return finish(
             writeln!(
                 std::io::stdout().lock(),
@@ -79,21 +125,12 @@ fn run() -> u8 {
         .take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())
-        .and_then(|_| {
-            if bytes.len() > 1024 * 1024 {
-                Err("request too large".into())
-            } else {
-                Ok(bytes)
-            }
-        });
-    let detailed = std::env::args_os()
-        .skip(1)
-        .eq(["requirements-v1", "--full-evidence"]);
-    let query = detailed || std::env::args_os().skip(1).eq(["requirements-v1"]);
+        .and_then(|_| request_bytes(bytes).map_err(str::to_owned));
+    let query = matches!(mode, Command::Requirements(_));
     let stdout = std::io::stdout();
     let mut output = std::io::BufWriter::new(stdout.lock());
     let result = input.and_then(|bytes| {
-        if query {
+        if let Command::Requirements(detailed) = mode {
             let root = std::env::current_dir().map_err(|e| e.to_string())?;
             let mut response = chrono_judge_ci::requirements::query(&root, &bytes)?;
             if !detailed {
@@ -104,11 +141,7 @@ fn run() -> u8 {
         } else {
             let request = chrono_judge_ci::codec::decode::<chrono_judge_ci::wire::Request>(&bytes)?;
             let response = chrono_judge_ci::judge(&request);
-            let failed = matches!(
-                response.status,
-                chrono_judge_ci::verified_collection::result_types::Status::Failed
-                    | chrono_judge_ci::verified_collection::result_types::Status::Blocked
-            );
+            let exit = response_exit(response.status);
             let bytes = chrono_judge_ci::originals::encode_response(
                 &request,
                 response,
@@ -118,7 +151,7 @@ fn run() -> u8 {
                 .write_all(&bytes)
                 .and_then(|()| output.flush())
                 .map_err(|e| e.to_string())?;
-            Ok(u8::from(failed))
+            Ok(exit)
         }
     });
     finish(result, |e| {
