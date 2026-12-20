@@ -1478,6 +1478,7 @@ fn full_collection_at(
             &query,
             "chrono-judge-routes",
             profile,
+            None,
             Some(route_query::SourceEndpoint::registered(
                 root,
                 &req.base.commit,
@@ -1579,6 +1580,7 @@ pub fn full_scheduling_requirements(
         &query,
         "chrono-judge-routes",
         profile,
+        None,
         Some(route_query::SourceEndpoint::registered(
             root,
             base,
@@ -2035,6 +2037,12 @@ fn inventory_profile(
             "inventory_only": true, "candidate_inventory_complete": true
         });
     }
+    let adoption = wire::source_adoption(
+        bound,
+        unregistered_base.is_some(),
+        req.base.as_deref(),
+        &req.config_path,
+    );
     if let Some(base_tree) = unregistered_base {
         // The candidate's file rows are being adopted for the first time.
         // Select the whole new inventory while reporting the actual Git delta.
@@ -2272,6 +2280,7 @@ fn inventory_profile(
             &query,
             program.to_str().ok_or("non-UTF8 routes executable")?,
             p.facts_config.as_deref().unwrap_or(&req.config_path),
+            adoption,
             req.base
                 .as_deref()
                 .zip(old.as_ref())
