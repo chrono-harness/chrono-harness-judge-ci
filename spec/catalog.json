@@ -16,7 +16,7 @@
       "id": "judge-ci/scoped-unit-collection",
       "title": "Collect scoped CI unit results",
       "details": "On success, evidence.reports lists the verified entries. Rejected collection input yields failed. Read evidence.required_units for the required scope and collection_failure for verified entries, units still unaccounted for, missing entries and specific rejections. This verdict covers the originals supplied on this attempt. Their future availability is unknown.",
-      "behavior": "Scoped checks use policy.facts_config to select the pinned candidate’s Git binding. The same reader obtains both registrations, commit parentage, index and dirty state. Recheck the actual inputs after execution.",
+      "behavior": "Scoped checks use policy.facts_config to select the pinned candidate’s Git binding. The same reader obtains both registrations, commit parentage, index and dirty state. Recheck the actual inputs after execution. In 0.1.29, tree views, impact closures and source plans each use a 64 MiB response bound. Only a bound, exact first registration adds the actual base and profile to source-plan-v1. Other queries and Git facts retain their bounds.",
       "acceptance": [
         "Missing required reports, incorrectly bound reports and unreadable originals prevent a pass. Keep the original error, identifiable rejected entries and scope already checked. Never count incomplete units as successful.",
         "Read the reports only after accounting for every required unit and confirming unique manifest entries. Duplicate or conflicting entries cannot increase coverage. Reordering the reports cannot turn a failure into a pass.",
