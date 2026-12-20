@@ -410,30 +410,20 @@ pub fn missing_reports<'a>(required: &[&'a str], supplied: &BTreeSet<&str>)
 
 pub enum VersionCheck { Failed, Accept, Replay, Mismatch }
 
-/// A reported version cannot override a failed probe or conflicting declarations.
-pub fn version_check(exit: i32, failed: bool, no_pin: bool, pin: Option<&str>,
-    nonblank: bool, requirements: Option<bool>, observed: &str) -> (action: VersionCheck)
+/// The version decision receives no program identity or raw version string.
+pub fn version_check(exit: i32, failed: bool, supported: bool, requirements: Option<bool>) -> (action: VersionCheck)
     ensures action == if exit != 0 || failed { VersionCheck::Failed }
-        else if no_pin && requirements.is_none() { VersionCheck::Accept }
-        else if no_pin && requirements == Some(true) { VersionCheck::Replay }
-        else if !no_pin && requirements.is_none() && nonblank
-            && (pin matches Some(value) && value@ == observed@) { VersionCheck::Accept }
+        else if supported && requirements.is_none() { VersionCheck::Accept }
+        else if supported && requirements == Some(true) { VersionCheck::Replay }
         else { VersionCheck::Mismatch },
 {
     if exit != 0 || failed { return VersionCheck::Failed; }
-    if no_pin {
-        return match requirements {
-            None => VersionCheck::Accept,
-            Some(true) => VersionCheck::Replay,
-            Some(false) => VersionCheck::Mismatch,
-        };
+    if !supported { return VersionCheck::Mismatch; }
+    match requirements {
+        None => VersionCheck::Accept,
+        Some(true) => VersionCheck::Replay,
+        Some(false) => VersionCheck::Mismatch,
     }
-    if requirements.is_none() && nonblank {
-        if let Some(value) = pin {
-            if equal_text(value, observed) { return VersionCheck::Accept; }
-        }
-    }
-    VersionCheck::Mismatch
 }
 
 /// The caller supplies the native digest and UTF-8 decoding of each byte stream.
@@ -473,24 +463,27 @@ pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (ne
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e24721cf757f13a23e1a896dee54670be09d809be7801a1b6d9b93bdd6ecc6df Decode optional JSON declarations for version_check and dispatch the requested native feature replay.
+// verus-boundary e10be9379f2d7a33d4b1420750bd8b7660458647fbeab106964da0c8badcc400 Decode optional JSON declarations for version_check and dispatch the requested native feature replay.
 pub fn check_unit_version(
     declaration: &Value,
     exit_code: i32,
     failure: Option<&str>,
-    stdout: &str,
     check_features: impl FnOnce(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    let expected = &declaration["expected_version"];
+    let supported = declaration.as_object().is_some_and(|fields| {
+        fields.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "id" | "program" | "resolution" | "version_argv" | "version_requirements"
+            )
+        })
+    });
     let requirements = declaration.get("version_requirements");
     match version_check(
         exit_code,
         failure.is_some(),
-        expected.is_null(),
-        expected.as_str(),
-        expected.as_str().is_some_and(|v| !v.trim().is_empty()),
+        supported,
         requirements.map(|value| value.as_array().is_some_and(|v| !v.is_empty())),
-        stdout.trim_end(),
     ) {
         VersionCheck::Failed => Err(format!(
             "unit tool version probe exited {exit_code}: {failure:?}"
@@ -1194,7 +1187,7 @@ fn check_environment(environment_policy: &Value, plan: &Execution) -> Result<(),
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 411157d1dc177f006dc9c65f8cd9e519bdbd32c25acea8d39bd1f41d0607d43f Resolve the declared tool set and supply captured processes to VersionBinding and check_unit_version, including the routes replay.
+// verus-boundary 21ce6c26d29f34d8b661a8f1135de75d8fd0c37af94988aef47c2a03f27a1ce5 Resolve the declared tool set and supply captured processes to VersionBinding and check_unit_version, including the routes replay.
 fn replay_tools(
     req: &Request,
     routes: &Path,
@@ -1243,7 +1236,6 @@ fn replay_tools(
             declaration,
             tool.version.exit_code,
             tool.version.failure.as_deref(),
-            &tool.version.stdout,
             |requirements| {
                 let consumers: Vec<_> = operations
                     .iter()
@@ -1256,7 +1248,7 @@ fn replay_tools(
                     "retained-tool-v1",
                     &object!({
                         "tool":tool, "program":tool.program, "version_argv":declaration["version_argv"],
-                        "environment":plan.environment, "root":plan.root, "expected_version":null,
+                        "environment":plan.environment, "root":plan.root,
                         "version_requirements":requirements, "consumers":consumers
                     }),
                 )?;

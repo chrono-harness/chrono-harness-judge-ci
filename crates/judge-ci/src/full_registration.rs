@@ -41,7 +41,6 @@ pub(super) struct Endpoint {
 pub(super) struct Executable {
     pub path: String,
     pub sha256: String,
-    pub version: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -146,27 +145,13 @@ pub fn migration_units(requested: usize, unique: usize) -> (valid: bool)
     requested != 0 && unique == requested
 }
 
-pub open spec fn runner_declaration_matches(
-    path_matches: bool, declared_sha256: Option<&str>, declared_version: Option<&str>,
-    requested_sha256: &str, requested_version: &str,
-) -> bool {
-    path_matches && match (declared_sha256, declared_version) {
-        (Some(sha256), Some(version)) => sha256@ == requested_sha256@ && version@ == requested_version@,
-        _ => false,
-    }
-}
-
-/// Read the executable only after its registered identity agrees with the request.
+/// A collection request observes its own image. The declaration only locates it.
 pub fn collection_runner_binding<F: FnOnce() -> Result<String, String>>(
-    path_matches: bool, declared_sha256: Option<&str>, declared_version: Option<&str>,
-    requested_sha256: &str, requested_version: &str, read_digest: F,
+    path_matches: bool, requested_sha256: &str, read_digest: F,
 ) -> (result: Result<bool, String>)
-    requires
-        runner_declaration_matches(path_matches, declared_sha256, declared_version,
-            requested_sha256, requested_version) ==> read_digest.requires(()),
+    requires path_matches ==> read_digest.requires(()),
     ensures
-        if runner_declaration_matches(path_matches, declared_sha256, declared_version,
-            requested_sha256, requested_version) {
+        if path_matches {
             exists |observed: Result<String, String>| #[trigger] read_digest.ensures((), observed)
                 && result == match observed {
                     Ok(sha256) => Ok(sha256@ == requested_sha256@),
@@ -177,12 +162,6 @@ pub fn collection_runner_binding<F: FnOnce() -> Result<String, String>>(
         },
 {
     if !path_matches { return Ok(false); }
-    let (Some(sha256), Some(version)) = (declared_sha256, declared_version) else {
-        return Ok(false);
-    };
-    if !equal_text(sha256, requested_sha256) || !equal_text(version, requested_version) {
-        return Ok(false);
-    }
     match read_digest() {
         Ok(sha256) => Ok(equal_text(sha256.as_str(), requested_sha256)),
         Err(original) => Err(original),

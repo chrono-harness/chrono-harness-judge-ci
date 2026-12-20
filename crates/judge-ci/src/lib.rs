@@ -372,7 +372,7 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 37fcb6ffc3f88f48cbbd7325fdb0917b14d75523bcf98460d41f02ce3ad1459b Read registered tool documents or native scoped tool declarations and reject duplicate map entries.
+// verus-boundary ede2c43e07b430c4cd60870f7f4149b07b985bc9dcb742c323064e61e04f2935 Read registered tool documents or native scoped tool declarations and reject duplicate map entries.
 fn endpoint_tools(
     reader: &Reader,
     root: &Path,
@@ -402,7 +402,10 @@ fn endpoint_tools(
         p.tools
             .iter()
             .map(|(id, program)| {
-                (id.clone(), object!({"id":id,"program":program,"version_argv":["--version"],"expected_version":null}))
+                (
+                    id.clone(),
+                    object!({"id":id,"program":program,"version_argv":["--version"]}),
+                )
             })
             .collect()
     };
@@ -1507,7 +1510,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eaebe7c1be534c24477a915ae8410c1d3fe6df966f14c3354ad08927c78263f9 Check collection_runner_binding against the filesystem, invoke the registered projection and route queries and serialize required units and observations.
+// verus-boundary f2ad888c3d132f0e458ec5a297017eb708251acf66daa8e35c82c2b0f455cce0 Check collection_runner_binding against the filesystem, invoke the registered projection and route queries and serialize required units and observations.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1542,10 +1545,7 @@ fn full_collection_at(
         let runner = fs::canonicalize(root.join(declared)).map_err(|e| e.to_string())?;
         if !full_registration::collection_runner_binding(
             runner == Path::new(&req.runner.path),
-            cfg["runner"]["sha256"].as_str(),
-            cfg["runner"]["version"].as_str(),
             &req.runner.sha256,
-            &req.runner.version,
             || crate::files::file_identity(&runner).map(|(sha256, _)| sha256),
         )? {
             return Err("E_EXECUTABLE_BINDING: registered collection runner differs".into());
@@ -2903,9 +2903,9 @@ pub fn missing_plans<'a,V>(selected: &[&'a String], plans: &std::collections::BT
 }
 
 pub fn registration_checks(version: Option<u64>, transition: bool) -> (checks: (bool,bool))
-    ensures checks.0 == (version == Some(4u64)), checks.1 == (transition || version == Some(4u64)),
+    ensures checks.0 == (version == Some(5u64)), checks.1 == (transition || version == Some(5u64)),
 {
-    let documents = version == Some(4u64);
+    let documents = version == Some(5u64);
     (documents, transition || documents)
 }
 
