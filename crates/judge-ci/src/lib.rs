@@ -108,6 +108,7 @@ pub struct CollectionLimits {
 
 #[cfg(not(verus_keep_ghost))]
 impl Default for CollectionLimits {
+    // verus-boundary 9557f7ea8688c4f9b0f2dccb3b0ddaa9ecac93ee1d8a48df701f6ba1baec27fd Materialize the deserialized collection defaults in native policy units of bytes.
     fn default() -> Self {
         Self {
             manifest_bytes: 64 * 1024 * 1024,
@@ -165,14 +166,14 @@ pub struct Policy {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Policy {
+    // verus-boundary 2dde6a946e0c6562f489fe7f08a6bb8020f60a1213e9012a28417f2e0ac2b0c3 Borrow the native policy's artifact slice for directory-only artifact_declared.
     pub fn in_artifact_directory(&self, path: &str) -> bool {
-        self.artifacts
-            .iter()
-            .any(|a| a.ends_with('/') && path.starts_with(a))
+        artifact_declared(&self.artifacts, path, true)
     }
 
+    // verus-boundary f727624a9a8526dc09e6b069c24c2368ad3070820dfde77a95c11e296bc111cc Borrow the native policy's artifact slice for artifact_declared including exact filenames.
     pub fn is_declared_artifact(&self, path: &str) -> bool {
-        self.in_artifact_directory(path) || self.artifacts.iter().any(|a| a == path)
+        artifact_declared(&self.artifacts, path, false)
     }
 }
 
@@ -188,15 +189,7 @@ struct Snapshot {
     test_owners: BTreeMap<String, String>,
     files: BTreeMap<String, Value>,
     projects: BTreeMap<String, Value>,
-    operations: BTreeMap<
-        String,
-        (
-            String,
-            String,
-            Vec<String>,
-            Option<route_wire::OutputContract>,
-        ),
-    >,
+    operations: Operations,
     edges: BTreeSet<Edge>,
     tree: InventoryTree,
     policy: Policy,
@@ -208,18 +201,21 @@ struct Snapshot {
 #[cfg(not(verus_keep_ghost))]
 use scheduling_git::{FilemapReservations, InventoryTree, Reader, regular_blob_mode};
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1ae5c32657b4790762227bcc976f1618294557a9ae83801d77d8b8faf67994d7 Read a required string from a Serde JSON object with a field-specific diagnostic.
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
     v.get(k)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing/string field {k}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 157b56f8beb622e57fbffeaee901f6d5e1f60a5c11f5dff6b360256b3953a6d1 Borrow an array field from a Serde JSON object.
 fn array<'a>(v: &'a Value, k: &str) -> Result<&'a Vec<Value>, String> {
     v.get(k)
         .and_then(Value::as_array)
         .ok_or_else(|| format!("missing/array field {k}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 708b091beebd4b4128d1b878526a2fd51431377d1d66e87ee35be2ee40ca63ba Convert a JSON array of strings into owned Rust strings.
 fn strings(v: &Value) -> Result<Vec<String>, String> {
     v.as_array()
         .ok_or("expected string array")?
@@ -232,17 +228,15 @@ fn strings(v: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary fe5aec9d652a8a3bb768698e70c486572d9ec7e5bc2041ac22a0ddbfb8672877 Format the invalid ID diagnostic for a rejected valid_id byte sequence.
 fn id(s: &str) -> Result<(), String> {
-    if s.is_empty()
-        || !s
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
+    if !valid_id(s.as_bytes()) {
         return Err(format!("invalid ID {s:?}"));
     }
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2040592c41f88e8171af5624424b225256e6e7a97f37e2c09b3626732ed37866 Format the caller's diagnostic for a rejected valid_oid_bytes sequence.
 pub fn full_oid(s: &str) -> Result<(), String> {
     if !valid_oid_bytes(s.as_bytes()) {
         return Err(format!("expected full nonzero lowercase OID: {s}"));
@@ -250,22 +244,26 @@ pub fn full_oid(s: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 7847133e195d70f3286cea6231353006caba4ab18ec2341364b03d0ac615eac9 Require valid_oid_bytes and query the snapshot reader for the supplied object.
 fn verify_oid(reader: &Reader, root: &Path, oid: &str) -> Result<(), String> {
     full_oid(oid)?;
     reader.verify_oid(root, oid)?;
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 24955a05a14d616a1c650a8b1b2d3aa6640e93fa55fef48419682eda0cb56a44 Validate the lexical path and ask the registered reader for the pinned blob.
 fn at(reader: &Reader, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
     relative_path(path)?;
     reader.blob(root, oid, path)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d843cf4fed37f85d7ecfe3201a9e9089e58c50831ea0bd99a66dae56355f55ee Decode the registered Git reader's tree records using the inventory adapter.
 fn tree(reader: &Reader, root: &Path, oid: &str) -> Result<InventoryTree, String> {
     scheduling_git::inventory(reader.tree(root, oid)?)
 }
 /// Validate a declared alias against this commit's flat tree inventory.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 634153d568ebb6031a3f6cd7d3a9abb6657828acc57ffa992a6ce9e332f686b6 Resolve parent components through std::path and feed Git tree mode lookups to regular_blob_mode and alias_directory.
 pub fn check_tree_alias(
     tree: &BTreeMap<String, (String, String)>,
     path: &str,
@@ -295,7 +293,10 @@ pub fn check_tree_alias(
     let mut children = tree
         .range(prefix.clone()..)
         .take_while(|(key, _)| key.starts_with(&prefix));
-    if children.clone().next().is_some() && children.all(|(_, (mode, _))| regular_blob_mode(mode)) {
+    if alias_directory(
+        children.clone().next().is_some(),
+        children.all(|(_, (mode, _))| regular_blob_mode(mode)),
+    ) {
         return Ok(());
     }
     Err(format!(
@@ -304,17 +305,10 @@ pub fn check_tree_alias(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8a8240e13e40831a56c859e49a6ac409d85653d0f0cfa32f90e32954e4615e98 Deserialize profile policy and supply native environment, path and tool fields to profile_version, inherited_key_allowed, operation_bounds and units::validate.
 fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     units::reference_publication(root, c)?;
-    if !matches!(
-        c.schema.as_str(),
-        "chrono-ci-check/v1" | "chrono-ci-check/v2" | "chrono-ci-check/v3"
-    ) {
-        return Err("unsupported CI profile".into());
-    }
-    if c.schema == "chrono-ci-check/v1" && c.policy.get("facts_config").is_some() {
-        return Err("v1 cannot declare facts_config, including null".into());
-    }
+    let needs_facts = profile_version(&c.schema, c.policy.get("facts_config").is_some())?;
     let p: Policy = serde_json::from_value(c.policy.clone()).map_err(|e| e.to_string())?;
     if p.registration_config.is_some() && !p.inherit_environment.is_empty() {
         return Err(
@@ -330,13 +324,13 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     }) {
         return Err("invalid or overlapping inherited operation environment key".into());
     }
-    if c.schema == "chrono-ci-check/v2" {
+    if needs_facts {
         let path = p
             .facts_config
             .as_deref()
             .ok_or("v2 requires facts_config")?;
         relative_path(path)?;
-        if !path.starts_with(".chrono-harness/") {
+        if !artifact_matches(b".chrono-harness/", path.as_bytes(), true) {
             return Err("facts_config must reside in .chrono-harness/".into());
         }
     }
@@ -365,10 +359,7 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     if let Some(b) = &p.adoption_base {
         full_oid(b)?
     }
-    if p.operation_timeout_seconds == 0
-        || p.operation_output_limit_bytes == 0
-        || p.operation_output_limit_bytes > 64 * 1024 * 1024
-    {
+    if !operation_bounds(p.operation_timeout_seconds, p.operation_output_limit_bytes) {
         return Err("invalid operation bounds".into());
     }
     units::validate(c, &p)?;
@@ -381,6 +372,7 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 37fcb6ffc3f88f48cbbd7325fdb0917b14d75523bcf98460d41f02ce3ad1459b Read registered tool documents or native scoped tool declarations and reject duplicate map entries.
 fn endpoint_tools(
     reader: &Reader,
     root: &Path,
@@ -428,178 +420,169 @@ struct TestBinding {
 }
 
 #[cfg(not(verus_keep_ghost))]
+type Operations = BTreeMap<
+    String,
+    (
+        String,
+        String,
+        Vec<String>,
+        Option<route_wire::OutputContract>,
+    ),
+>;
+
+#[cfg(not(verus_keep_ghost))]
 type TestBindings = BTreeMap<String, Vec<TestBinding>>;
 
 #[cfg(not(verus_keep_ghost))]
-fn snapshot(
+// verus-boundary 322c26bdadb55862d3938bf8b0c32e444d6ef25894d5c76a34817caa4fde5198 Read JSON edge records into the native ordered graph with edge_action selecting the admission result and namespace diagnostic.
+fn read_edges(
+    fm: &Value,
+    files: &BTreeMap<String, Value>,
+    p: &Policy,
+    nodes: &BTreeSet<String>,
+) -> Result<BTreeSet<Edge>, String> {
+    let mut edges = BTreeSet::new();
+    let mut add = |from: &str, e: &Value| -> Result<(), String> {
+        let kind = text(e, "kind")?;
+        let to = text(e, "to")?;
+        match edge_action(
+            kind,
+            to.starts_with("judge:"),
+            to.starts_with("test:"),
+            nodes.contains(from),
+            nodes.contains(to),
+            p.bindings.contains_key(to),
+        ) {
+            EdgeAction::Unsupported => return Err(format!("unsupported edge kind {kind}")),
+            EdgeAction::WrongJudge => {
+                return Err("judge-trigger target requires judge namespace".into());
+            }
+            EdgeAction::Trigger => return Ok(()),
+            EdgeAction::Unresolved => return Err(format!("unresolved edge {from} -> {to}")),
+            EdgeAction::Unbound => return Err(format!("test edge lacks active binding: {to}")),
+            EdgeAction::WrongTest => return Err("test target requires test-execution edge".into()),
+            EdgeAction::Insert => {}
+        }
+        if !edges.insert(Edge {
+            from: from.into(),
+            kind: kind.into(),
+            to: to.into(),
+        }) {
+            return Err(format!("duplicate edge {from} -> {to}"));
+        }
+        Ok(())
+    };
+    for (path, f) in files {
+        for e in array(f, "edges")? {
+            add(&format!("file:{path}"), e)?
+        }
+    }
+    for e in array(fm, "project_edges")? {
+        add(text(e, "from")?, e)?
+    }
+
+    Ok(edges)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary f2b718f139ec6c33e6e55a0eafc1ee55575f04d3ed0e4703e8de464e3bbda9d9 Resolve the Git modes and FILEMAP rows for known_surface, tracked_allowed, link_action and regular_blob_mode.
+fn read_file_rows(
     reader: &Reader,
     root: &Path,
-    (oid, tree): (&str, InventoryTree),
-    profile: Option<(&str, &Value)>,
-    mut p: Policy,
-    endpoint: EndpointTools,
-    query: &Query,
-    program: &str,
-    adoption: bool,
+    oid: &str,
+    tree: &InventoryTree,
+    fm: &Value,
+    owners: &BTreeSet<String>,
+    p: &Policy,
+    nodes: &mut BTreeSet<String>,
     defer_missing_inventory: bool,
-) -> Result<Snapshot, String> {
-    let EndpointTools {
-        registration,
-        tools,
-    } = endpoint;
-    let (view, reservations) = scheduling_git::scoped_filemap(
-        &p.filemap,
-        registration.as_ref(),
-        || reader.filemap_sources(root, oid, &p.filemap),
-        |documents| {
-            let mut documents = documents.clone();
-            if !documents.contains_key(&p.projects) {
-                documents.insert(
-                    p.projects.clone(),
-                    json(&at(reader, root, oid, &p.projects)?)?,
-                );
-            }
-            if let Some((path, document)) = profile {
-                documents.insert(path.to_owned(), document.clone());
-            }
-            scheduling_git::project_filemap(
-                &p.filemap,
-                &p.projects,
-                profile.map(|(path, _)| path),
-                &documents,
-                &tree,
-                |operation, input| query.read(program, operation, input),
-            )
-        },
-    )?;
-    let mut fm = view.filemap;
-    let pr = view.projects;
-    if profile.is_some() && p.units.is_some() {
-        let projected = view.config.ok_or("missing projected CI profile")?;
-        p.units = Some(
-            serde_json::from_value(projected["policy"]["units"].clone())
-                .map_err(|e| format!("projected CI units: {e}"))?,
-        );
+) -> Result<BTreeMap<String, Value>, String> {
+    let mut files = BTreeMap::new();
+    for f in array(fm, "files")? {
+        let path = text(f, "path")?;
+        relative_path(path)?;
+        if !owners.contains(text(f, "owner")?) {
+            return Err(format!("unknown file owner: {path}"));
+        }
+        if !known_surface(text(f, "surface")?) {
+            return Err(format!("unknown surface: {path}"));
+        }
+        text(f, "cost")?;
+        if files.insert(path.to_string(), f.clone()).is_some() {
+            return Err(format!("duplicate FILEMAP path {path}"));
+        }
+        nodes.insert(format!("file:{path}"));
     }
-    if fm.get("configuration_edges").is_some() {
-        let effective_config = registration.as_ref().map(|s| s.effective_path.as_str());
-        let extra: Vec<Value> = query.read(
-            program,
-            "configuration-edges-v1",
-            &object!({"filemap":fm, "effective_config":effective_config}),
-        )?;
-        fm.as_object_mut()
-            .ok_or("expected FILEMAP object")?
-            .remove("configuration_edges");
-        fm["project_edges"]
-            .as_array_mut()
-            .ok_or("expected FILEMAP project_edges array")?
-            .extend(extra);
+    for path in tree.keys() {
+        if !tracked_allowed(defer_missing_inventory, files.contains_key(path)) {
+            return Err(format!("unregistered tracked path at {oid}: {path}"));
+        }
+        if p.is_declared_artifact(path) {
+            return Err(format!("tracked path overlaps artifact exemption: {path}"));
+        }
     }
-    if ![object!(1), object!(2)].contains(&fm["schema_version"])
-        || ![object!(1), object!(2)].contains(&pr["schema_version"])
-    {
-        return Err("unsupported registry version".into());
-    }
-    let artifacts = if let Some(values) = &registration {
-        values.values[&values.effective_path]["artifacts"].clone()
-    } else {
-        object!(
-            p.artifacts
-                .iter()
-                .map(|path| object!({"path":path}))
-                .collect::<Vec<_>>()
-        )
-    };
-    let declarations: serde_json::Map<_, _> = [
-        "schema_version",
-        "execution_plans",
-        "execution_scheduling",
-        "reference_syntax",
-    ]
-    .into_iter()
-    .filter_map(|key| fm.get(key).map(|value| (key.to_owned(), value.clone())))
-    .collect();
-    let request = object!({"filemap":declarations,"projects":pr,"artifacts":artifacts});
-    let (registered_tests, startup): (TestBindings, _) =
-        if !adoption && p.causal_consumption.is_some() {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct StartupReply {
-                bindings: TestBindings,
-                startup: consumption::StartupDeclarations,
-            }
-            let reply: StartupReply = query.read(program, "scoped-startup-v1", &request)?;
-            (reply.bindings, Some(reply.startup))
-        } else {
-            (query.read(program, "scoped-execution-v1", &request)?, None)
-        };
-    if adoption {
-        let mut old_operations = BTreeSet::new();
-        for collection in ["projects", "scripts"] {
-            for entry in array(&pr, collection)? {
-                for action in entry["actions"]
-                    .as_object()
-                    .ok_or("actions missing")?
-                    .values()
+    for (path, f) in &files {
+        let (mode, _) = tree
+            .get(path)
+            .ok_or_else(|| format!("registered path absent from {oid}: {path}"))?;
+        let declaration = f.get("symlink");
+        match link_action(mode, declaration.map(Value::is_string)) {
+            LinkAction::Read => {
+                let target = declaration
+                    .and_then(Value::as_str)
+                    .ok_or("missing symlink target")?;
+                if String::from_utf8(at(reader, root, oid, path)?).map_err(|e| e.to_string())?
+                    != target
                 {
-                    old_operations.insert(text(action, "operation")?);
+                    return Err(format!("symlink target mismatch: {path}"));
                 }
+                check_tree_alias(tree, path, target)?;
             }
+            LinkAction::Missing => return Err(format!("undeclared symlink: {path}")),
+            LinkAction::WrongMode => {
+                return Err(format!(
+                    "declared symlink has incompatible mode {mode}: {path}"
+                ));
+            }
+            LinkAction::Plain => {}
         }
-        p.bindings.retain(|test, operations| {
-            registered_tests.contains_key(test)
-                && operations
-                    .iter()
-                    .all(|op| old_operations.contains(op.as_str()))
-        });
     }
-    let plans = if fm["schema_version"] == 2 {
-        if !p.bindings.is_empty() {
-            return Err("current FILEMAP v2 cannot duplicate plans in scoped bindings".into());
+    for required in p.required_inputs.iter().chain([&p.filemap, &p.projects]) {
+        if !tree
+            .get(required)
+            .is_some_and(|(mode, _)| regular_blob_mode(mode))
+        {
+            return Err(format!("required regular input absent: {required}"));
         }
-        let plans: BTreeMap<String, route_wire::Plan> =
-            serde_json::from_value(fm["execution_plans"].clone())
-                .map_err(|error| error.to_string())?;
-        p.bindings = plans
-            .iter()
-            .map(|(id, p)| (id.clone(), p.operations.clone()))
-            .collect();
-        plans
-    } else {
-        p.bindings
-            .iter()
-            .map(|(id, ops)| {
-                (
-                    id.clone(),
-                    route_wire::Plan {
-                        operations: ops.clone(),
-                        timeout_seconds: p.operation_timeout_seconds,
-                        output_limit_bytes: p.operation_output_limit_bytes,
-                        operation_bounds: BTreeMap::new(),
-                    },
-                )
-            })
-            .collect()
-    };
-    let mut execute = BTreeMap::new();
-    let mut test_owners = BTreeMap::new();
-    for (test, bindings) in registered_tests {
-        let Ok([binding]) = <[_; 1]>::try_from(bindings) else {
-            return Err(format!("E_TEST_BINDING: duplicate test identity {test}"));
-        };
-        test_owners.insert(test.clone(), binding.owner);
-        execute.insert(test, binding.operation);
     }
-    let owners: BTreeSet<_> = strings(&pr["owners"])?.into_iter().collect();
-    if owners.is_empty() {
-        return Err("empty owner registry".into());
-    }
+
+    Ok(files)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 616e6ba9ab731e6d8d06ed6103faa3e119260b582033a65d35ddc3a67eb1d40c Index the native project, script and tool maps and validate compiler contracts through the runner, action_tool_allowed, test_binding and bound_operation.
+fn read_operations(
+    root: &Path,
+    pr: &Value,
+    registration: &Option<scheduling_git::Snapshot>,
+    tools: &BTreeMap<String, Value>,
+    p: &Policy,
+    owners: &BTreeSet<String>,
+    execute: &BTreeMap<String, String>,
+) -> Result<
+    (
+        BTreeMap<String, Value>,
+        BTreeMap<String, String>,
+        Operations,
+        BTreeSet<String>,
+    ),
+    String,
+> {
     let mut projects = BTreeMap::new();
     let mut owner_nodes = BTreeMap::new();
     let mut ops = BTreeMap::new();
     let mut nodes = BTreeSet::new();
-    if let Some(snapshot) = &registration {
+    if let Some(snapshot) = registration {
         nodes.extend(scheduling_git::registered_check_nodes(snapshot)?);
         let config = snapshot
             .values
@@ -632,7 +615,7 @@ fn snapshot(
     }
 
     for collection in ["projects", "scripts"] {
-        for entry in array(&pr, collection)? {
+        for entry in array(pr, collection)? {
             let name = text(entry, "id")?;
             id(name)?;
             if !owners.contains(name) {
@@ -697,121 +680,320 @@ fn snapshot(
     }
     nodes.extend(execute.keys().cloned());
     for (test, binding) in &p.bindings {
-        if !test.starts_with("test:") || !nodes.contains(test) || binding.is_empty() {
+        if !test_binding(
+            test.starts_with("test:"),
+            nodes.contains(test),
+            binding.len(),
+        ) {
             return Err(format!("invalid check binding {test}"));
         }
         let mut seen = BTreeSet::new();
         for op in binding {
-            if !ops.contains_key(op) || !seen.insert(op) {
+            if !bound_operation(ops.contains_key(op), seen.insert(op)) {
                 return Err(format!("invalid bound operation {op}"));
             }
         }
     }
-    let mut files = BTreeMap::new();
-    for f in array(&fm, "files")? {
-        let path = text(f, "path")?;
-        relative_path(path)?;
-        if !owners.contains(text(f, "owner")?) {
-            return Err(format!("unknown file owner: {path}"));
-        }
-        if !matches!(
-            text(f, "surface")?,
-            "product"
-                | "test"
-                | "documentation"
-                | "membership"
-                | "instruction-policy"
-                | "judge-policy"
-                | "judge-implementation"
-        ) {
-            return Err(format!("unknown surface: {path}"));
-        }
-        text(f, "cost")?;
-        if files.insert(path.to_string(), f.clone()).is_some() {
-            return Err(format!("duplicate FILEMAP path {path}"));
-        }
-        nodes.insert(format!("file:{path}"));
+
+    Ok((projects, owner_nodes, ops, nodes))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 035f48747cdb03ee4e1b577a64f6905b6d02d9c2f5fdc6a41b89662fdd96a442 Enumerate changed project and operation keys and the symmetric difference of native edge sets for endpoint_change and seed_target.
+fn seed_changes(
+    old: &Snapshot,
+    new: &Snapshot,
+    seeds: &mut BTreeSet<String>,
+    extras: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    // Adopting a new document contract affects every declared owner, even
+    // when legacy rows already contain the newly meaningful metadata.
+    if old.registry["schema_version"] != new.registry["schema_version"] {
+        seeds.extend(
+            old.owner_nodes
+                .values()
+                .chain(new.owner_nodes.values())
+                .cloned(),
+        );
     }
-    for path in tree.keys() {
-        if !defer_missing_inventory && !files.contains_key(path) {
-            return Err(format!("unregistered tracked path at {oid}: {path}"));
-        }
-        if p.is_declared_artifact(path) {
-            return Err(format!("tracked path overlaps artifact exemption: {path}"));
+    for p in changed(&old.projects, &new.projects) {
+        for snapshot in [old, new] {
+            if let Some(node) = snapshot.owner_nodes.get(&p) {
+                seeds.insert(node.clone());
+            }
         }
     }
-    for (path, f) in &files {
-        let (mode, _) = tree
-            .get(path)
-            .ok_or_else(|| format!("registered path absent from {oid}: {path}"))?;
-        match (mode.as_str(), f.get("symlink")) {
-            ("120000", Some(Value::String(target))) => {
-                if String::from_utf8(at(reader, root, oid, path)?).map_err(|e| e.to_string())?
-                    != *target
-                {
-                    return Err(format!("symlink target mismatch: {path}"));
+    for test in changed(&old.execute, &new.execute) {
+        extras
+            .entry(test)
+            .or_default()
+            .insert("changed test action binding".into());
+    }
+    for op in changed(&old.operations, &new.operations) {
+        for s in [old, new] {
+            if let Some((owner, _, _, _)) = s.operations.get(&op) {
+                seeds.insert(s.owner_nodes[owner].clone());
+            }
+            for (test, ops) in &s.policy.bindings {
+                if ops.contains(&op) {
+                    extras
+                        .entry(test.clone())
+                        .or_default()
+                        .insert(format!("changed operation: {op}"));
                 }
-                check_tree_alias(&tree, path, target)?;
             }
-            ("120000", _) => return Err(format!("undeclared symlink: {path}")),
-            (_, Some(_)) => {
-                return Err(format!(
-                    "declared symlink has incompatible mode {mode}: {path}"
-                ));
-            }
-            _ => {}
         }
     }
-    for required in p.required_inputs.iter().chain([&p.filemap, &p.projects]) {
-        if !tree
-            .get(required)
-            .is_some_and(|(mode, _)| regular_blob_mode(mode))
-        {
-            return Err(format!("required regular input absent: {required}"));
+    for e in old.edges.symmetric_difference(&new.edges) {
+        seeds.insert(e.from.clone());
+        if seed_target(&e.kind) {
+            seeds.insert(e.to.clone());
         }
     }
-    let mut edges = BTreeSet::new();
-    let mut add = |from: &str, e: &Value| -> Result<(), String> {
-        let kind = text(e, "kind")?;
-        let to = text(e, "to")?;
-        if !matches!(
-            kind,
-            "compile" | "build-input" | "runtime-input" | "test-execution" | "judge-trigger"
-        ) {
-            return Err(format!("unsupported edge kind {kind}"));
-        }
-        if kind == "judge-trigger" {
-            if !to.starts_with("judge:") {
-                return Err("judge-trigger target requires judge namespace".into());
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 7bfbd081ced9ba5cfae71ab93ebcf039a7c95d4d055a953447215335cd3caf02 Translate plan_change and changed_assignments results into evidence strings and resolve scheduling-tests-v1 responses through registered_test.
+fn plan_changes(
+    query: &Query<'_>,
+    registration: &str,
+    old: &Snapshot,
+    new: &Snapshot,
+    extras: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), String> {
+    // Effective plans retain explicit v2 bounds and the projected legacy v1 bounds.
+    for test in changed(&old.plans, &new.plans) {
+        let before = old.plans.get(&test);
+        let after = new.plans.get(&test);
+        let reasons = extras.entry(test).or_default();
+        let change = plan_change(
+            before.map(|p| &p.operations) == after.map(|p| &p.operations),
+            before.zip(after).map(|(a, b)| {
+                (
+                    a.timeout_seconds,
+                    b.timeout_seconds,
+                    a.output_limit_bytes,
+                    b.output_limit_bytes,
+                    a.operation_bounds == b.operation_bounds,
+                )
+            }),
+        );
+        reasons.extend(change.into_iter().flatten().map(str::to_owned));
+    }
+    if old.scheduling != new.scheduling {
+        let endpoints = [old, new].map(|snapshot| {
+            let operations: BTreeMap<_, _> = snapshot
+                .plans
+                .iter()
+                .map(|(test, plan)| (test, &plan.operations))
+                .collect();
+            object!({"scheduling":snapshot.scheduling, "operations":operations})
+        });
+        let tests: BTreeSet<String> =
+            query.read(registration, "scheduling-tests-v1", &object!(endpoints))?;
+        for test in tests {
+            if !registered_test(old.plans.contains_key(&test), new.plans.contains_key(&test)) {
+                return Err("E_PLAN_BINDING: scheduling returned an unregistered test".into());
             }
-            return Ok(());
+            extras
+                .entry(test)
+                .or_default()
+                .insert("changed execution scheduling declaration".into());
         }
-        if !nodes.contains(from) || !nodes.contains(to) {
-            return Err(format!("unresolved edge {from} -> {to}"));
+    }
+    let empty_units = BTreeMap::new();
+    let old_units = old.policy.units.as_ref().unwrap_or(&empty_units);
+    let new_units = new.policy.units.as_ref().unwrap_or(&empty_units);
+    for id in changed(old_units, new_units) {
+        let old_unit = old_units.get(&id);
+        let new_unit = new_units.get(&id);
+        for test in units::changed_assignments(old_unit, new_unit) {
+            extras
+                .entry(test.clone())
+                .or_default()
+                .insert(format!("changed unit assignment: {id}"));
         }
-        if kind == "test-execution" && (!to.starts_with("test:") || !p.bindings.contains_key(to)) {
-            return Err(format!("test edge lacks active binding: {to}"));
-        }
-        if kind != "test-execution" && to.starts_with("test:") {
-            return Err("test target requires test-execution edge".into());
-        }
-        if !edges.insert(Edge {
-            from: from.into(),
-            kind: kind.into(),
-            to: to.into(),
-        }) {
-            return Err(format!("duplicate edge {from} -> {to}"));
-        }
-        Ok(())
+    }
+
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 97632f8f24a76ffa0f71c6e3ee04c3dda654bbdaf176be92e35e583648bfb034 Assemble the native Git, FILEMAP and registration snapshots using project_units, registry_versions, use_startup, adoption_binding and filemap_plans before populating the checked node maps.
+fn snapshot(
+    reader: &Reader,
+    root: &Path,
+    (oid, tree): (&str, InventoryTree),
+    profile: Option<(&str, &Value)>,
+    mut p: Policy,
+    endpoint: EndpointTools,
+    query: &Query,
+    program: &str,
+    adoption: bool,
+    defer_missing_inventory: bool,
+) -> Result<Snapshot, String> {
+    let EndpointTools {
+        registration,
+        tools,
+    } = endpoint;
+    let (view, reservations) = scheduling_git::scoped_filemap(
+        &p.filemap,
+        registration.as_ref(),
+        || reader.filemap_sources(root, oid, &p.filemap),
+        |documents| {
+            let mut documents = documents.clone();
+            if !documents.contains_key(&p.projects) {
+                documents.insert(
+                    p.projects.clone(),
+                    json(&at(reader, root, oid, &p.projects)?)?,
+                );
+            }
+            if let Some((path, document)) = profile {
+                documents.insert(path.to_owned(), document.clone());
+            }
+            scheduling_git::project_filemap(
+                &p.filemap,
+                &p.projects,
+                profile.map(|(path, _)| path),
+                &documents,
+                &tree,
+                |operation, input| query.read(program, operation, input),
+            )
+        },
+    )?;
+    let mut fm = view.filemap;
+    let pr = view.projects;
+    if project_units(profile.is_some(), p.units.is_some()) {
+        let projected = view.config.ok_or("missing projected CI profile")?;
+        p.units = Some(
+            serde_json::from_value(projected["policy"]["units"].clone())
+                .map_err(|e| format!("projected CI units: {e}"))?,
+        );
+    }
+    if fm.get("configuration_edges").is_some() {
+        let effective_config = registration.as_ref().map(|s| s.effective_path.as_str());
+        let extra: Vec<Value> = query.read(
+            program,
+            "configuration-edges-v1",
+            &object!({"filemap":fm, "effective_config":effective_config}),
+        )?;
+        fm.as_object_mut()
+            .ok_or("expected FILEMAP object")?
+            .remove("configuration_edges");
+        fm["project_edges"]
+            .as_array_mut()
+            .ok_or("expected FILEMAP project_edges array")?
+            .extend(extra);
+    }
+    if !registry_versions(fm["schema_version"].as_u64(), pr["schema_version"].as_u64()) {
+        return Err("unsupported registry version".into());
+    }
+    let artifacts = if let Some(values) = &registration {
+        values.values[&values.effective_path]["artifacts"].clone()
+    } else {
+        object!(
+            p.artifacts
+                .iter()
+                .map(|path| object!({"path":path}))
+                .collect::<Vec<_>>()
+        )
     };
-    for (path, f) in &files {
-        for e in array(f, "edges")? {
-            add(&format!("file:{path}"), e)?
+    let declarations: serde_json::Map<_, _> = [
+        "schema_version",
+        "execution_plans",
+        "execution_scheduling",
+        "reference_syntax",
+    ]
+    .into_iter()
+    .filter_map(|key| fm.get(key).map(|value| (key.to_owned(), value.clone())))
+    .collect();
+    let request = object!({"filemap":declarations,"projects":pr,"artifacts":artifacts});
+    let (registered_tests, startup): (TestBindings, _) =
+        if use_startup(adoption, p.causal_consumption.is_some()) {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct StartupReply {
+                bindings: TestBindings,
+                startup: consumption::StartupDeclarations,
+            }
+            let reply: StartupReply = query.read(program, "scoped-startup-v1", &request)?;
+            (reply.bindings, Some(reply.startup))
+        } else {
+            (query.read(program, "scoped-execution-v1", &request)?, None)
+        };
+    if adoption {
+        let mut old_operations = BTreeSet::new();
+        for collection in ["projects", "scripts"] {
+            for entry in array(&pr, collection)? {
+                for action in entry["actions"]
+                    .as_object()
+                    .ok_or("actions missing")?
+                    .values()
+                {
+                    old_operations.insert(text(action, "operation")?);
+                }
+            }
         }
+        p.bindings.retain(|test, operations| {
+            adoption_binding(registered_tests.contains_key(test), || {
+                operations
+                    .iter()
+                    .all(|op| old_operations.contains(op.as_str()))
+            })
+        });
     }
-    for e in array(&fm, "project_edges")? {
-        add(text(e, "from")?, e)?
+    let plans = if filemap_plans(fm["schema_version"].as_u64(), p.bindings.len())? {
+        let plans: BTreeMap<String, route_wire::Plan> =
+            serde_json::from_value(fm["execution_plans"].clone())
+                .map_err(|error| error.to_string())?;
+        p.bindings = plans
+            .iter()
+            .map(|(id, p)| (id.clone(), p.operations.clone()))
+            .collect();
+        plans
+    } else {
+        p.bindings
+            .iter()
+            .map(|(id, ops)| {
+                (
+                    id.clone(),
+                    route_wire::Plan {
+                        operations: ops.clone(),
+                        timeout_seconds: p.operation_timeout_seconds,
+                        output_limit_bytes: p.operation_output_limit_bytes,
+                        operation_bounds: BTreeMap::new(),
+                    },
+                )
+            })
+            .collect()
+    };
+    let mut execute = BTreeMap::new();
+    let mut test_owners = BTreeMap::new();
+    for (test, bindings) in registered_tests {
+        let Ok([binding]) = <[_; 1]>::try_from(bindings) else {
+            return Err(format!("E_TEST_BINDING: duplicate test identity {test}"));
+        };
+        test_owners.insert(test.clone(), binding.owner);
+        execute.insert(test, binding.operation);
     }
+    let owners: BTreeSet<_> = strings(&pr["owners"])?.into_iter().collect();
+    if owners.is_empty() {
+        return Err("empty owner registry".into());
+    }
+    let (projects, owner_nodes, ops, mut nodes) =
+        read_operations(root, &pr, &registration, &tools, &p, &owners, &execute)?;
+    let files = read_file_rows(
+        reader,
+        root,
+        oid,
+        &tree,
+        &fm,
+        &owners,
+        &p,
+        &mut nodes,
+        defer_missing_inventory,
+    )?;
+    let edges = read_edges(&fm, &files, &p, &nodes)?;
     let scheduling = serde_json::from_value(fm["execution_scheduling"].clone())
         .map_err(|error| error.to_string())?;
     let mut registration = registration;
@@ -853,6 +1035,7 @@ fn snapshot(
     Ok(snapshot)
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a98fb1af5bd3f4e8f023a089a457c952e8ba2975f084dc62990238111d05963e Read the native checkout and index flags and supply checkout_error with the untracked artifact lookup.
 fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -868,7 +1051,7 @@ fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<()
         reason: String,
     }
     let checkout: Checkout = reader.checkout(root, &p.artifacts)?;
-    if checkout.head != candidate {
+    if !verified_collection::verified_text::equal_text(&checkout.head, candidate) {
         return Err("checkout HEAD does not equal candidate".into());
     }
     let issue: Option<IndexIssue> = crate::runtime_session::Session::query(
@@ -876,27 +1059,27 @@ fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<()
         "judge-evidence-v1",
         object!({"operation":"checkout-index-issue","flags":checkout.index_flags}),
     )?;
-    if let Some(issue) = issue {
-        return Err(format!(
+    match checkout_error(issue, checkout.tracked.len(), || {
+        checkout
+            .untracked
+            .into_iter()
+            .find(|path| !p.is_declared_artifact(path))
+    }) {
+        Some(CheckoutError::Index(issue)) => Err(format!(
             "unsupported index flags ({}): {}",
             issue.reason, issue.path
-        ));
+        )),
+        Some(CheckoutError::Tracked) => Err("dirty tracked candidate inputs/index".into()),
+        Some(CheckoutError::Unknown(path)) => Err(format!("untracked nonartifact input: {path}")),
+        None => Ok(()),
     }
-    if !checkout.tracked.is_empty() {
-        return Err("dirty tracked candidate inputs/index".into());
-    }
-    for path in checkout.untracked {
-        if !p.is_declared_artifact(&path) {
-            return Err(format!("untracked nonartifact input: {path}"));
-        }
-    }
-    Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ecfabdf0386431dfac7e2bd816849128e1f614b7830d78793b2df55b24c00b47 Enumerate both native BTreeMap key ranges and pass the two lookups and value comparator to endpoint_change.
 fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BTreeSet<String> {
     a.keys()
         .chain(b.keys())
-        .filter(|k| a.get(*k) != b.get(*k))
+        .filter(|k| endpoint_change(a.get(*k), b.get(*k), |left, right| left == right))
         .cloned()
         .collect()
 }
@@ -904,6 +1087,7 @@ fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BT
 /// Existing declarations and file contents remain historical data; missing rows
 /// are not invented for the base. Their new candidate edges enter ordinary DELTA.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4457c30657196e66ba28d5ea7108a95a34f0a0967882a6c4a6fc132930668c1f Project native FILEMAP row sets and filesystem siblings for repair_file_allowed, repair_rows and repair_complete.
 pub fn forward_file_registration(
     base: &str,
     filemap_path: &str,
@@ -949,28 +1133,30 @@ pub fn forward_file_registration(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("filemap.") && name.ends_with(".json"));
-        if mode != new_mode || (oid != new_oid && path != filemap_path && !sibling) {
+        if !repair_file_allowed(mode, new_mode, oid, new_oid, path, filemap_path, sibling) {
             return Err(reject("non-FILEMAP bytes or file mode changed"));
         }
     }
-    if missing
-        .iter()
-        .any(|path| !regular_blob_mode(&before_tree[path].0))
-    {
-        return Err(reject("missing historical file is not a regular blob"));
-    }
-    if before_rows
-        .iter()
-        .any(|(path, row)| candidate_rows.get(path) != Some(row))
-    {
-        return Err(reject("existing file row changed or was removed"));
-    }
+    repair_rows(
+        missing
+            .iter()
+            .all(|path| regular_blob_mode(&before_tree[path].0)),
+        || {
+            before_rows
+                .iter()
+                .all(|(path, row)| candidate_rows.get(path) == Some(row))
+        },
+    )
+    .map_err(reject)?;
     let added: BTreeSet<_> = candidate_rows
         .keys()
         .filter(|path| !before_rows.contains_key(*path))
         .cloned()
         .collect();
-    if added != missing || candidate_rows.keys().ne(candidate_tree.keys()) {
+    if !repair_complete(
+        added == missing,
+        candidate_rows.keys().eq(candidate_tree.keys()),
+    ) {
         return Err(reject(
             "candidate does not cover exactly the missing file rows",
         ));
@@ -989,6 +1175,7 @@ pub fn forward_file_registration(
 }
 /// Check the actual document before projections consume reservations or expand configuration edges.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0a114c4040a684fd8bc8410f1660a8f0a18ff27e141ee7e26a583b48831902cc Extract the two JSON file arrays into ordered maps and supply their lookups to registration_conflict.
 pub fn registration_document_additions(
     mut before: Value,
     mut candidate: Value,
@@ -1013,22 +1200,34 @@ pub fn registration_document_additions(
         Ok(by_path)
     };
     let old_rows = files(&mut before)?;
-    let mut new_rows = files(&mut candidate)?;
-    if before != candidate {
-        return Err("non-file FILEMAP declaration changed".into());
-    }
-    for (path, old_row) in old_rows {
-        if new_rows.remove(&path).as_ref() != Some(&old_row) {
-            return Err(format!("existing file row changed or moved: {path}"));
+    let new_rows = files(&mut candidate)?;
+    let conflict = registration_conflict(
+        before == candidate,
+        || {
+            old_rows
+                .iter()
+                .find(|(path, row)| new_rows.get(*path) != Some(*row))
+                .map(|(path, _)| path.clone())
+        },
+        || {
+            new_rows
+                .keys()
+                .find(|path| !old_rows.contains_key(*path) && !missing.contains(*path))
+                .cloned()
+        },
+    );
+    match conflict {
+        Some(RowConflict::Metadata) => Err("non-file FILEMAP declaration changed".into()),
+        Some(RowConflict::Existing(path)) => {
+            Err(format!("existing file row changed or moved: {path}"))
         }
+        Some(RowConflict::Extra(path)) => Err(format!("added row was already registered: {path}")),
+        None => Ok(()),
     }
-    if let Some(path) = new_rows.keys().find(|path| !missing.contains(*path)) {
-        return Err(format!("added row was already registered: {path}"));
-    }
-    Ok(())
 }
 /// Include changed row identities even when only a FILEMAP shard changed in Git.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b6c60d029d5f773b5c7764d6b9e80b3d9c18705f00ca00a33a59253d2fd084f8 Union the changed row keys with Git paths in a BTreeSet using the verified file_seed name.
 pub fn file_row_seeds(
     paths: &BTreeSet<String>,
     before_rows: &BTreeMap<String, Value>,
@@ -1038,11 +1237,12 @@ pub fn file_row_seeds(
         .iter()
         .cloned()
         .chain(changed(before_rows, candidate_rows))
-        .map(|path| format!("file:{path}"))
+        .map(|path| file_seed(&path))
         .collect()
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a1e5e7a499d84c2ca44c80c24d80ef49802d78225e8e5477f35a09b0d92799da Build ordered native seed and reason sets with seed_changes, plan_changes and extra_selection and decode the FILEMAP closure response.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1063,117 +1263,21 @@ fn ci_impact(
     );
     let mut extras: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     if let Some(old) = old {
-        // Adopting a new document contract affects every declared owner, even
-        // when legacy rows already contain the newly meaningful metadata.
-        if old.registry["schema_version"] != new.registry["schema_version"] {
-            seeds.extend(
-                old.owner_nodes
-                    .values()
-                    .chain(new.owner_nodes.values())
-                    .cloned(),
-            );
-        }
-        for p in changed(&old.projects, &new.projects) {
-            for snapshot in [old, new] {
-                if let Some(node) = snapshot.owner_nodes.get(&p) {
-                    seeds.insert(node.clone());
-                }
-            }
-        }
-        for test in changed(&old.execute, &new.execute) {
-            extras
-                .entry(test)
-                .or_default()
-                .insert("changed test action binding".into());
-        }
-        for op in changed(&old.operations, &new.operations) {
-            for s in [old, new] {
-                if let Some((owner, _, _, _)) = s.operations.get(&op) {
-                    seeds.insert(s.owner_nodes[owner].clone());
-                }
-                for (test, ops) in &s.policy.bindings {
-                    if ops.contains(&op) {
-                        extras
-                            .entry(test.clone())
-                            .or_default()
-                            .insert(format!("changed operation: {op}"));
-                    }
-                }
-            }
-        }
-        for e in old.edges.symmetric_difference(&new.edges) {
-            seeds.insert(e.from.clone());
-            if e.kind != "test-execution" {
-                seeds.insert(e.to.clone());
-            }
-        }
-        // Effective plans retain explicit v2 bounds and the projected legacy v1 bounds.
-        for test in changed(&old.plans, &new.plans) {
-            let before = old.plans.get(&test);
-            let after = new.plans.get(&test);
-            let reasons = extras.entry(test).or_default();
-            if before.map(|p| &p.operations) != after.map(|p| &p.operations) {
-                reasons.insert("changed binding".into());
-            }
-            if let (Some(before), Some(after)) = (before, after) {
-                if before.timeout_seconds != after.timeout_seconds {
-                    reasons.insert("changed operation timeout".into());
-                }
-                if before.output_limit_bytes != after.output_limit_bytes {
-                    reasons.insert("changed operation output limit".into());
-                }
-                if before.operation_bounds != after.operation_bounds {
-                    reasons.insert("changed operation bounds".into());
-                }
-            }
-        }
-        if old.scheduling != new.scheduling {
-            let endpoints = [old, new].map(|snapshot| {
-                let operations: BTreeMap<_, _> = snapshot
-                    .plans
-                    .iter()
-                    .map(|(test, plan)| (test, &plan.operations))
-                    .collect();
-                object!({"scheduling":snapshot.scheduling, "operations":operations})
-            });
-            let tests: BTreeSet<String> =
-                query.read(registration, "scheduling-tests-v1", &object!(endpoints))?;
-            for test in tests {
-                if !old.plans.contains_key(&test) && !new.plans.contains_key(&test) {
-                    return Err("E_PLAN_BINDING: scheduling returned an unregistered test".into());
-                }
-                extras
-                    .entry(test)
-                    .or_default()
-                    .insert("changed execution scheduling declaration".into());
-            }
-        }
-        let empty_units = BTreeMap::new();
-        let old_units = old.policy.units.as_ref().unwrap_or(&empty_units);
-        let new_units = new.policy.units.as_ref().unwrap_or(&empty_units);
-        for id in changed(old_units, new_units) {
-            let old_unit = old_units.get(&id);
-            let new_unit = new_units.get(&id);
-            for test in units::changed_assignments(old_unit, new_unit) {
-                extras
-                    .entry(test.clone())
-                    .or_default()
-                    .insert(format!("changed unit assignment: {id}"));
-            }
-        }
+        seed_changes(old, new, &mut seeds, &mut extras);
+        plan_changes(query, registration, old, new, &mut extras)?;
         let changed_tools = changed(&old.tools, &new.tools);
         let changed_environment = old.policy.environment != new.policy.environment
             || old.policy.inherit_environment != new.policy.inherit_environment;
         if !changed_tools.is_empty() || changed_environment {
             for s in [old, new] {
                 for (test, ops) in &s.policy.bindings {
-                    if changed_environment
-                        || ops.iter().any(|op| {
+                    if extra_selection(changed_environment, || {
+                        ops.iter().any(|op| {
                             s.operations
                                 .get(op)
                                 .is_some_and(|(_, tool, _, _)| changed_tools.contains(tool))
                         })
-                    {
+                    }) {
                         let reasons = extras.entry(test.clone()).or_default();
                         if changed_environment {
                             reasons.insert("changed environment".into());
@@ -1238,6 +1342,7 @@ fn ci_impact(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 06cd9eacf566bc899805cb97fdff6aff07e701d8db255819445682fd51fb2fed Supply the platform stderr sink for judge_with_diagnostic_sink.
 pub fn judge(req: &Request) -> Response {
     #[cfg(unix)]
     let sink = diagnostic_session::Stderr;
@@ -1249,6 +1354,7 @@ pub fn judge(req: &Request) -> Response {
 /// Explicit sink adoption; the sealed host profile still selects diagnostics.
 /// Child streams and verdicts do not pass through this diagnostic sink.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 943faa4d440817f11062eb2e72f648346376b9c68a7c6e60041ae097955b439e Bind the native diagnostic subscriber and Git session to evaluate, then publish inventory_failure and diagnostic_status results with the original JSON observations.
 pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
     req: &Request,
     sink: W,
@@ -1340,8 +1446,10 @@ pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
             .into_iter()
             .map(|message| diagnostic_session::failure("E_PROJECT_TRACE", message)),
     );
-    if !diagnostic_errors.is_empty() {
-        response.status = verified_collection::diagnostic_failure(&mut response.results);
+    if let Some(status) =
+        verified_collection::diagnostic_status(&mut response.results, diagnostic_errors.len())
+    {
+        response.status = status;
         response.evidence["diagnostic_errors"] = object!(diagnostic_errors);
     }
     response
@@ -1376,6 +1484,7 @@ struct Inventory {
 /// Registration names the decoder test units; the collector reads DELTA-required
 /// reports separately after the shared selection owner returns its requirements.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5382ffa429936e166a79c92c6d3d5973366573f2d04fb514278915f87be42228 Pass the caller's native context path and original-report reader to full_collection_at.
 pub fn full_collection_requirements_with_inputs(
     root: &Path,
     profile: &str,
@@ -1398,6 +1507,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eaebe7c1be534c24477a915ae8410c1d3fe6df966f14c3354ad08927c78263f9 Check collection_runner_binding against the filesystem, invoke the registered projection and route queries and serialize required units and observations.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1513,6 +1623,7 @@ fn full_collection_at(
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
 /// External effective-input changes remain the final full collection owner's obligation.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ecacbe1adfcae99b34ca5e6759edfe91e80f4b84cbe75a0992ff3cb6499b74b8 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
 pub fn full_scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1610,6 +1721,7 @@ pub fn full_scheduling_requirements(
 /// Scheduling uses the same scoped inventory without requiring a materialized host checkout.
 /// Registry bytes are still bound to the fixed candidate; this grants no check admission.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 873d66ebd8a8b45760b39ea355d737b633e4ad73cb069b98a045968835b25571 Read the profile, supply a schedule-only inventory request and encode the units admitted by can_validate_selected_plan.
 pub fn scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1649,6 +1761,7 @@ pub fn scheduling_requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9ddd9209f70eb6629b91ec78635e3367ff4cbc27dfd44bed4a41144c8b531e18 Read the profile, supply a collection inventory request and check the checkout before encoding required units.
 pub fn collection_requirements(
     root: &Path,
     profile: &str,
@@ -1705,6 +1818,7 @@ struct Profile {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Profile {
+    // verus-boundary 27317c841b9128dcd6f5f7e61a175bb9be0ded4fe417d609e4a3722b9e72dccc Read the checked profile bytes, apply request_header and profile_matches and deserialize the policy.
     fn load(req: &Request) -> Result<Self, String> {
         if !crate::wire::request_header(&req.scope, &req.protocol, &req.request_id) {
             return Err("invalid request protocol/identity".into());
@@ -1733,6 +1847,7 @@ impl Profile {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a5fe1fc3d9cf73d371e90f0a21b524a412cf712b396cd29887ca8288f5370f74 Load the native profile before passing it to inventory_profile.
 fn inventory(
     req: &Request,
     reader: &mut Reader,
@@ -1752,6 +1867,7 @@ fn inventory(
     )
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8ce9092865a424f886d00a2b2d43d74a0e488383c353bacc4b04e2e62b73dd3d Request a registered document check and compare the service's effective path with equal_text.
 fn check_registration_documents(
     query: &Query<'_>,
     program: &str,
@@ -1782,6 +1898,7 @@ struct TransitionReply<T> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<T> TransitionReply<T> {
+    // verus-boundary 5ba2094247f700019946483dc4303bfff1dc79cb1af14343b3057d705f6a55ed Deserialize a transition reply, check endpoints_match and record the native Git facts before returning the service result.
     fn checked(
         self,
         evidence: &mut source_observations::GitEvidence,
@@ -1838,6 +1955,391 @@ struct TestRetirement {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 06a7bd2063dd221628f64075a18aeaea300cd6d21bdc4107a00e3d0ac8504ed0 Read inherited OS variables and overlay the registered and local JSON environment maps in declaration order.
+fn registered_environment(
+    cfg: &Value,
+    p: &Policy,
+) -> Result<(BTreeMap<String, String>, Value), String> {
+    let mut environment = BTreeMap::new();
+    let mut policy = cfg["environment"].clone();
+    for key in policy["inherit"]
+        .as_array()
+        .ok_or("environment inherit missing")?
+    {
+        let key = key.as_str().ok_or("environment key")?;
+        if let Ok(value) = std::env::var(key) {
+            environment.insert(key.to_owned(), value);
+        }
+    }
+    for (key, value) in policy["values"]
+        .as_object()
+        .ok_or("environment values missing")?
+    {
+        environment.insert(
+            key.clone(),
+            value.as_str().ok_or("environment value")?.into(),
+        );
+    }
+    for (key, value) in &p.environment {
+        environment.insert(key.clone(), value.clone());
+        policy["values"][key] = object!(value);
+    }
+    Ok((environment, policy))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ec37e7c566b48128817ecd25c58c7d6107267c340f1fa4ac5b96cef0caae149e Load fixed Git objects for scoped_base, same_registries, adopted_base_matches, first_registration and initial_parent_allowed.
+fn previous_snapshot(
+    req: &Request,
+    reader: &Reader,
+    p: &Policy,
+    query: &Query<'_>,
+    program: &str,
+    base: Option<&str>,
+) -> Result<(String, Option<Snapshot>, Option<InventoryTree>), String> {
+    let root = &req.host_root;
+    let previous;
+    let mut unregistered_base = None;
+
+    let old = if let Some(base) = base {
+        verify_oid(reader, root, base)?;
+        let base_tree = tree(reader, root, base)?;
+        let has_profile = base_tree.contains_key(&req.config_path);
+        let original_profile = if has_profile {
+            Some(json(&at(reader, root, base, &req.config_path)?)?)
+        } else {
+            None
+        };
+        let op = if let Some(original) = &original_profile {
+            let c: CheckConfig =
+                serde_json::from_value(original.clone()).map_err(|e| e.to_string())?;
+            let op = policy(root, &c)?;
+            previous = c.schema;
+            if !same_registries(&op.filemap, &p.filemap, &op.projects, &p.projects) {
+                return Err("registry path migration unsupported".into());
+            }
+            op
+        } else {
+            if !crate::wire::adopted_base_matches(p.adoption_base.as_deref(), base) {
+                return Err("base profile absent; explicit exact adoption_base required".into());
+            }
+            previous = "none".to_owned();
+            let mut adopted = (*p).clone();
+            adopted
+                .required_inputs
+                .retain(|path| base_tree.contains_key(path));
+            adopted
+        };
+        // Historical registrations retain all their structural checks and edges.
+        // Only missing file rows are deferred to the inventory-only repair gate;
+        // a genuinely unregistered endpoint has no old declarations to read.
+        let has_registration = p
+            .registration_config
+            .iter()
+            .chain(p.facts_config.iter())
+            .chain([&p.filemap, &p.projects])
+            .any(|path| base_tree.contains_key(path));
+        if crate::wire::first_registration(
+            has_profile,
+            has_registration,
+            p.adoption_base.as_deref(),
+            base,
+        ) {
+            unregistered_base = Some(base_tree);
+            None
+        } else {
+            let base_tools = endpoint_tools(reader, root, base, &op)?;
+            Some(snapshot(
+                reader,
+                root,
+                (base, base_tree),
+                original_profile
+                    .as_ref()
+                    .map(|doc| (req.config_path.as_str(), doc)),
+                op,
+                base_tools,
+                query,
+                program,
+                !has_profile,
+                true,
+            )?)
+        }
+    } else {
+        if !crate::wire::initial_parent_allowed(&reader.parents(root, &req.candidate)?) {
+            return Err("initial requires parentless commit".into());
+        }
+        previous = "none".to_owned();
+        None
+    };
+
+    Ok((previous, old, unregistered_base))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2c4016805c65420255d6db85d7ca68cd9e1917b9bdabe3975642f5d6972c5797 Read changed FILEMAP documents from both commits for forward_file_registration, registration_document_additions and repair_declarations.
+fn repaired_inventory(
+    req: &Request,
+    reader: &Reader,
+    p: &Policy,
+    base: Option<&str>,
+    old: Option<&Snapshot>,
+    new: &Snapshot,
+) -> Result<BTreeSet<String>, String> {
+    let root = &req.host_root;
+    let repaired_files = if let Some(old) = old.filter(|old| old.files.len() != old.tree.len()) {
+        let repaired = forward_file_registration(
+            base.ok_or("missing previous commit")?,
+            &p.filemap,
+            &old.tree,
+            &old.filemap,
+            &new.tree,
+            &new.filemap,
+        )?;
+        if !repaired.is_empty() {
+            let previous = base.ok_or("missing previous commit")?;
+            for path in changed(&old.tree, &new.tree) {
+                let before = json(&at(reader, root, previous, &path)?)?;
+                let candidate = json(&at(reader, root, &req.candidate, &path)?)?;
+                registration_document_additions(before, candidate, &repaired).map_err(
+                    |reason| {
+                        format!("forward registration denied at {previous} in {path}: {reason}")
+                    },
+                )?;
+            }
+        }
+        if !repair_declarations(
+            repaired.len(),
+            || old.registry == new.registry,
+            || old.policy.units == new.policy.units,
+        ) {
+            return Err(format!(
+                "unregistered tracked path at {}: {}; forward registration denied: projects or CI unit declarations changed",
+                base.ok_or("missing previous commit")?,
+                repaired.first().ok_or("missing repaired path")?
+            ));
+        }
+        repaired
+    } else {
+        BTreeSet::new()
+    };
+
+    Ok(repaired_files)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e6bf9d49b7c1aadc0f13d335c144b7de905d04462e302e063403dc25274e1a71 Bind native compiler outputs, pass observed operations to operation_result_with_sources and coverage_result and store receipts according to compact_receipts and publication.
+fn replay_outputs(
+    req: &Request,
+    reader: &Reader,
+    plan: &route_wire::Execution,
+    new: &Snapshot,
+    p: &Policy,
+    outcome: &project_execution::Results,
+    retained_results: bool,
+    results: &mut Vec<CheckResult>,
+    executed: &mut Vec<Value>,
+) -> Result<(), String> {
+    let binding =
+        source_binding::Binding::prepare(reader, &req.host_root, &plan.operations, &new.filemap)?;
+    let compact = if compact_receipts(retained_results, || {
+        outcome
+            .executed
+            .iter()
+            .chain(&outcome.blocked)
+            .any(|row| row.receipt.is_some())
+    }) {
+        Some(crate::storage::Storage::open(&req.host_root)?)
+    } else {
+        None
+    };
+    let report_limit = p.collection_limits.clone().unwrap_or_default().report_bytes;
+    for result in outcome.executed.iter().chain(&outcome.blocked) {
+        let row = verified_collection::operation_result_with_sources(
+            result.operation.as_str(),
+            result.status.as_str(),
+            &result.error,
+            result.receipt.as_ref().map(|r| r.process.exit_code),
+            binding.check(
+                result.status.as_str(),
+                result.operation.as_str(),
+                result.receipt.as_ref(),
+            ),
+        );
+        results.push(verified_collection::coverage_result(
+            row,
+            binding.requires_compiler_output(&result.operation),
+        ));
+        match publication(result.receipt.as_ref(), retained_results) {
+            Publication::Absent => (),
+            Publication::Original(receipt) => {
+                let original = project_execution::retained_result(
+                    &req.host_root,
+                    result,
+                    receipt,
+                    report_limit,
+                )?;
+                executed.push(object!({"operation":result.operation,"result_original":original}));
+            }
+            Publication::Compact(receipt) => {
+                let mut original = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+                original["process"] = compact
+                    .as_ref()
+                    .ok_or("missing original process session")?
+                    .call(object!({"operation":"compact-process","process":original["process"]}))?;
+                executed.push(object!({"operation":result.operation,"receipt":original}));
+            }
+        }
+    }
+    if let Some(storage) = compact {
+        storage.close()?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct RegistrationInputs {
+    declarations: Value,
+    reused: BTreeMap<String, route_wire::Tool>,
+    conversion: Value,
+    removed: BTreeMap<String, Option<String>>,
+    retirement_context: Value,
+    environment: BTreeMap<String, String>,
+    environment_policy: Value,
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary fd899c51687c032c03755e484c93c9ca66b550e1d0e900a1e51e403267ba23a3 Exchange check-invocation-v1 and ci-transition-v1 with registration_checks, missing_plans and retirement_binding. Pass the registered replacements to apply_retirement.
+fn registration_inputs(
+    req: &Request,
+    reader: &Reader,
+    evidence: &mut source_observations::GitEvidence,
+    admit_entry: bool,
+    verify_checkout: bool,
+    p: &Policy,
+    query: &Query<'_>,
+    program: &str,
+    registered_base: Option<&str>,
+    old: Option<&Snapshot>,
+    new: &Snapshot,
+    selected: &mut BTreeSet<String>,
+) -> Result<RegistrationInputs, String> {
+    let root = &req.host_root;
+    let mut removed = BTreeMap::new();
+    let mut retirement_context = object!({});
+    let mut conversion = Value::Null;
+    let mut reused = BTreeMap::new();
+    let mut environment = p.environment.clone();
+    for key in &p.inherit_environment {
+        if let Ok(value) = std::env::var(key) {
+            environment.insert(key.clone(), value);
+        }
+    }
+    let mut environment_policy = object!({"values":p.environment,"inherit":p.inherit_environment});
+    let mut declarations = object!(new.tools.values().cloned().collect::<Vec<_>>());
+    if registered_base.is_none() {
+        if let Some(config_path) = &p.registration_config {
+            let identity = new
+                .registration
+                .as_ref()
+                .ok_or("missing candidate registration")?;
+            let values = &identity.values;
+            let cfg = &values[&identity.effective_path];
+            if registration_checks(cfg["schema_version"].as_u64(), false).1 {
+                check_registration_documents(
+                    query,
+                    program,
+                    config_path,
+                    &values,
+                    &identity.effective_path,
+                )?;
+                crate::runtime_session::Session::one::<()>(
+                    root,
+                    "check-invocation-v1",
+                    &object!({"mode":"scoped-request","request":req,"config":cfg,"admit_entry":admit_entry}),
+                )?;
+                declarations = cfg["tools"].clone();
+                (environment, environment_policy) = registered_environment(cfg, p)?;
+            }
+        }
+    }
+    if let (Some(config_path), Some((base, old))) =
+        (&p.registration_config, registered_base.zip(old))
+    {
+        let a_identity = old
+            .registration
+            .as_ref()
+            .ok_or("missing base registration")?;
+        let b_identity = new
+            .registration
+            .as_ref()
+            .ok_or("missing candidate registration")?;
+        let a = &a_identity.values;
+        let b = &b_identity.values;
+        let b_config = b
+            .get(&b_identity.effective_path)
+            .ok_or("missing effective candidate registration config")?;
+        if registration_checks(b_config["schema_version"].as_u64(), true).0 {
+            check_registration_documents(
+                query,
+                program,
+                config_path,
+                &b,
+                &b_identity.effective_path,
+            )?;
+        }
+        crate::runtime_session::Session::one::<()>(
+            root,
+            "check-invocation-v1",
+            &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
+        )?;
+        (environment, environment_policy) = registered_environment(b_config, p)?;
+        let retired: BTreeSet<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
+            .into_iter()
+            .cloned()
+            .collect();
+        // The caller already owns this binding and its process history.
+        reader.verify_config(root, &req.candidate)?;
+        let facts = reader.observation()?;
+        let (binding, offset) = source_observations::binding(&facts)?;
+        let git = offset.map(|_| object!({"config":p.facts_config,"git_facts":binding}));
+        let mode = if verify_checkout {
+            object!({"execute":{"environment":environment}})
+        } else {
+            object!("schedule")
+        };
+        let transition: TransitionReply<TransitionData> = query.read(
+            program,
+            "ci-transition-v1",
+            &object!({"config":config_path,"base":base,"candidate":req.candidate,
+                "documents":[a,b],"mode":mode,"git":git,"retired":retired}),
+        )?;
+        let data = transition.checked(evidence, base, &req.candidate, &binding, offset)?;
+        retirement_binding(data.retirements.keys().eq(retired.iter()))?;
+        declarations = data.tools;
+        reused = data.reused;
+        conversion = data.conversion;
+        for (test, retirement) in data.retirements {
+            let replacement = retirement.replacement;
+            retirement_context[&test] = retirement.context;
+            removed.insert(test.clone(), replacement.clone());
+            apply_retirement(selected, &test, replacement);
+        }
+    }
+
+    Ok(RegistrationInputs {
+        declarations,
+        reused,
+        conversion,
+        removed,
+        retirement_context,
+        environment,
+        environment_policy,
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 426e9e54ee45c4ac08fe4ca2d7f9558eeda24b2b51c2b1517fc60151bfaab744 Connect native Git and registration readers to require_facts, scoped_base, previous_snapshot, repaired_inventory and adoption_issue and route the remaining missing_plans diagnostics through can_validate_selected_plan.
 fn inventory_profile(
     req: &Request,
     reader: &mut Reader,
@@ -1874,10 +2376,7 @@ fn inventory_profile(
     let bound = header["bound"]
         .as_bool()
         .ok_or("missing Git reader binding")?;
-    if p.facts_config.is_some() {
-        if !bound {
-            return Err("scoped v2 requires a bound full-v3 facts_config".into());
-        }
+    if require_facts(p.facts_config.is_some(), bound)? {
         reader.verify_config(root, &req.candidate)?;
     }
     verify_oid(reader, root, &req.candidate)?;
@@ -1892,79 +2391,9 @@ fn inventory_profile(
         route_query::installed(root, &candidate_tools.tools, "chrono-judge-registration")?;
     let program = program.to_str().ok_or("non-UTF8 registration executable")?;
     let query = Query::scoped(root, &p)?;
-    let previous;
-    let mut unregistered_base = None;
     let base = crate::wire::scoped_base(req.initial, req.base.as_deref())?;
-    let old = if let Some(base) = base {
-        verify_oid(reader, root, base)?;
-        let base_tree = tree(reader, root, base)?;
-        let has_profile = base_tree.contains_key(&req.config_path);
-        let original_profile = if has_profile {
-            Some(json(&at(reader, root, base, &req.config_path)?)?)
-        } else {
-            None
-        };
-        let op = if let Some(original) = &original_profile {
-            let c: CheckConfig =
-                serde_json::from_value(original.clone()).map_err(|e| e.to_string())?;
-            let op = policy(root, &c)?;
-            previous = c.schema;
-            if op.filemap != p.filemap || op.projects != p.projects {
-                return Err("registry path migration unsupported".into());
-            }
-            op
-        } else {
-            if !crate::wire::adopted_base_matches(p.adoption_base.as_deref(), base) {
-                return Err("base profile absent; explicit exact adoption_base required".into());
-            }
-            previous = "none".to_owned();
-            let mut adopted = p.clone();
-            adopted
-                .required_inputs
-                .retain(|path| base_tree.contains_key(path));
-            adopted
-        };
-        // Historical registrations retain all their structural checks and edges.
-        // Only missing file rows are deferred to the inventory-only repair gate;
-        // a genuinely unregistered endpoint has no old declarations to read.
-        let has_registration = p
-            .registration_config
-            .iter()
-            .chain(p.facts_config.iter())
-            .chain([&p.filemap, &p.projects])
-            .any(|path| base_tree.contains_key(path));
-        if crate::wire::first_registration(
-            has_profile,
-            has_registration,
-            p.adoption_base.as_deref(),
-            base,
-        ) {
-            unregistered_base = Some(base_tree);
-            None
-        } else {
-            let base_tools = endpoint_tools(reader, root, base, &op)?;
-            Some(snapshot(
-                reader,
-                root,
-                (base, base_tree),
-                original_profile
-                    .as_ref()
-                    .map(|doc| (req.config_path.as_str(), doc)),
-                op,
-                base_tools,
-                &query,
-                program,
-                !has_profile,
-                true,
-            )?)
-        }
-    } else {
-        if !crate::wire::initial_parent_allowed(&reader.parents(root, &req.candidate)?) {
-            return Err("initial requires parentless commit".into());
-        }
-        previous = "none".to_owned();
-        None
-    };
+    let (previous, old, unregistered_base) =
+        previous_snapshot(req, reader, &p, &query, program, base)?;
     let new = snapshot(
         reader,
         root,
@@ -1977,42 +2406,7 @@ fn inventory_profile(
         false,
         false,
     )?;
-    let repaired_files = if let Some(old) =
-        old.as_ref().filter(|old| old.files.len() != old.tree.len())
-    {
-        let repaired = forward_file_registration(
-            base.ok_or("missing previous commit")?,
-            &p.filemap,
-            &old.tree,
-            &old.filemap,
-            &new.tree,
-            &new.filemap,
-        )?;
-        if !repaired.is_empty() {
-            let previous = base.ok_or("missing previous commit")?;
-            for path in changed(&old.tree, &new.tree) {
-                let before = json(&at(reader, root, previous, &path)?)?;
-                let candidate = json(&at(reader, root, &req.candidate, &path)?)?;
-                registration_document_additions(before, candidate, &repaired).map_err(
-                    |reason| {
-                        format!("forward registration denied at {previous} in {path}: {reason}")
-                    },
-                )?;
-            }
-        }
-        if !repaired.is_empty()
-            && (old.registry != new.registry || old.policy.units != new.policy.units)
-        {
-            return Err(format!(
-                "unregistered tracked path at {}: {}; forward registration denied: projects or CI unit declarations changed",
-                base.ok_or("missing previous commit")?,
-                repaired.first().ok_or("missing repaired path")?
-            ));
-        }
-        repaired
-    } else {
-        BTreeSet::new()
-    };
+    let repaired_files = repaired_inventory(req, reader, &p, base, old.as_ref(), &new)?;
     if let Some(base_tree) = old
         .as_ref()
         .map(|snapshot| &snapshot.tree)
@@ -2046,13 +2440,19 @@ fn inventory_profile(
     if let Some(base_tree) = unregistered_base {
         // The candidate's file rows are being adopted for the first time.
         // Select the whole new inventory while reporting the actual Git delta.
-        if let Some(path) = base_tree.keys().find(|path| !new.tree.contains_key(*path)) {
-            return Err(format!(
-                "adoption has no previous registration for removed path: {path}"
-            ));
-        }
-        if let Some(path) = new.tree.keys().find(|path| !new.files.contains_key(*path)) {
-            return Err(format!("adoption candidate omits tracked file: {path}"));
+        match adoption_issue(
+            base_tree.keys().find(|path| !new.tree.contains_key(*path)),
+            || new.tree.keys().find(|path| !new.files.contains_key(*path)),
+        ) {
+            Some(AdoptionIssue::Removed(path)) => {
+                return Err(format!(
+                    "adoption has no previous registration for removed path: {path}"
+                ));
+            }
+            Some(AdoptionIssue::Missing(path)) => {
+                return Err(format!("adoption candidate omits tracked file: {path}"));
+            }
+            None => {}
         }
         paths = changed(&base_tree, &new.tree);
         selection_explanation["registration_adoption"] = object!({
@@ -2091,162 +2491,32 @@ fn inventory_profile(
             |command, input| impact_query::run_bound(root, command.clone(), input),
         )?;
     }
-    let mut blocked = vec![];
-    let mut removed = BTreeMap::new();
-    let mut retirement_context = object!({});
-    let mut conversion = Value::Null;
-    let mut reused = BTreeMap::new();
-    let mut environment = p.environment.clone();
-    for key in &p.inherit_environment {
-        if let Ok(value) = std::env::var(key) {
-            environment.insert(key.clone(), value);
-        }
-    }
-    let mut environment_policy = object!({"values":p.environment,"inherit":p.inherit_environment});
-    let mut declarations = object!(new.tools.values().cloned().collect::<Vec<_>>());
-    if registered_base.is_none() {
-        if let Some(config_path) = &p.registration_config {
-            let identity = new
-                .registration
-                .as_ref()
-                .ok_or("missing candidate registration")?;
-            let values = &identity.values;
-            let cfg = &values[&identity.effective_path];
-            if cfg["schema_version"] == 4 {
-                check_registration_documents(
-                    &query,
-                    program,
-                    config_path,
-                    &values,
-                    &identity.effective_path,
-                )?;
-                crate::runtime_session::Session::one::<()>(
-                    root,
-                    "check-invocation-v1",
-                    &object!({"mode":"scoped-request","request":req,"config":cfg,"admit_entry":admit_entry}),
-                )?;
-                declarations = cfg["tools"].clone();
-                environment.clear();
-                for key in cfg["environment"]["inherit"]
-                    .as_array()
-                    .ok_or("environment inherit missing")?
-                {
-                    let key = key.as_str().ok_or("environment key")?;
-                    if let Ok(v) = std::env::var(key) {
-                        environment.insert(key.into(), v);
-                    }
-                }
-                for (key, v) in cfg["environment"]["values"]
-                    .as_object()
-                    .ok_or("environment values missing")?
-                {
-                    environment.insert(key.clone(), v.as_str().ok_or("environment value")?.into());
-                }
-                environment.extend(p.environment.clone());
-                environment_policy = cfg["environment"].clone();
-                for (key, v) in &p.environment {
-                    environment_policy["values"][key] = object!(v);
-                }
-            }
-        }
-    }
-    if let (Some(config_path), Some((base, old))) =
-        (&p.registration_config, registered_base.zip(old.as_ref()))
-    {
-        let a_identity = old
-            .registration
-            .as_ref()
-            .ok_or("missing base registration")?;
-        let b_identity = new
-            .registration
-            .as_ref()
-            .ok_or("missing candidate registration")?;
-        let a = &a_identity.values;
-        let b = &b_identity.values;
-        let b_config = b
-            .get(&b_identity.effective_path)
-            .ok_or("missing effective candidate registration config")?;
-        if b_config["schema_version"] == 4 {
-            check_registration_documents(
-                &query,
-                program,
-                config_path,
-                &b,
-                &b_identity.effective_path,
-            )?;
-        }
-        crate::runtime_session::Session::one::<()>(
-            root,
-            "check-invocation-v1",
-            &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
-        )?;
-        environment.clear();
-        for key in b_config["environment"]["inherit"]
-            .as_array()
-            .ok_or("environment inherit missing")?
-        {
-            let key = key.as_str().ok_or("environment key")?;
-            if let Ok(value) = std::env::var(key) {
-                environment.insert(key.into(), value);
-            }
-        }
-        for (key, value) in b_config["environment"]["values"]
-            .as_object()
-            .ok_or("environment values missing")?
-        {
-            environment.insert(
-                key.clone(),
-                value.as_str().ok_or("environment value")?.into(),
-            );
-        }
-        environment.extend(p.environment.clone());
-        environment_policy = b_config["environment"].clone();
-        for (key, value) in &p.environment {
-            environment_policy["values"][key] = object!(value);
-        }
-        let retired: BTreeSet<_> = selected
-            .iter()
-            .filter(|test| !new.plans.contains_key(*test))
-            .cloned()
-            .collect();
-        // The caller already owns this binding and its process history.
-        reader.verify_config(root, &req.candidate)?;
-        let facts = reader.observation()?;
-        let (binding, offset) = source_observations::binding(&facts)?;
-        let git = offset.map(|_| object!({"config":p.facts_config,"git_facts":binding}));
-        let mode = if verify_checkout {
-            object!({"execute":{"environment":environment}})
-        } else {
-            object!("schedule")
-        };
-        let transition: TransitionReply<TransitionData> = query.read(
-            program,
-            "ci-transition-v1",
-            &object!({"config":config_path,"base":base,"candidate":req.candidate,
-                "documents":[a,b],"mode":mode,"git":git,"retired":retired}),
-        )?;
-        let data = transition.checked(evidence, base, &req.candidate, &binding, offset)?;
-        if !data.retirements.keys().eq(retired.iter()) {
-            return Err("E_PLAN_BINDING: registration returned different retired tests".into());
-        }
-        declarations = data.tools;
-        reused = data.reused;
-        conversion = data.conversion;
-        for (test, retirement) in data.retirements {
-            let replacement = retirement.replacement;
-            retirement_context[&test] = retirement.context;
-            removed.insert(test.clone(), replacement.clone());
-            selected.remove(&test);
-            if let Some(replacement) = replacement {
-                selected.insert(replacement);
-            }
-        }
-    }
-    for test in &selected {
-        if !new.plans.contains_key(test) {
-            blocked.push(format!("affected binding removed: {test}"));
-        }
-    }
+    let RegistrationInputs {
+        declarations,
+        reused,
+        conversion,
+        removed,
+        retirement_context,
+        environment,
+        environment_policy,
+    } = registration_inputs(
+        req,
+        reader,
+        evidence,
+        admit_entry,
+        verify_checkout,
+        &p,
+        &query,
+        program,
+        registered_base,
+        old.as_ref(),
+        &new,
+        &mut selected,
+    )?;
+    let blocked: Vec<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
+        .into_iter()
+        .map(|test| format!("affected binding removed: {test}"))
+        .collect();
     let methods: BTreeMap<_, _> = new
         .operations
         .iter()
@@ -2316,6 +2586,7 @@ fn inventory_profile(
     })
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 10c179b4b4a86c10e2f927779a01681d055d6d5cbb0c59d553b07a4ad35a1d52 Obtain the scoped report path from the registered runner or the global report path from the profile.
 fn report_path(root: &Path, req: &Request, config: &CheckConfig) -> Result<String, String> {
     Ok(req
         .scope
@@ -2326,12 +2597,14 @@ fn report_path(root: &Path, req: &Request, config: &CheckConfig) -> Result<Strin
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4dae0efd052496e1f1e2d727ff812bc313d5cf91060815f5a49ab89ed0b62bab Serialize the native scoped request coordinates for the route planner.
 fn scoped_binding(req: &Request) -> Value {
     object!({"base":req.base,"candidate":req.candidate,"config":req.config_sha256,
         "run":req.request_id,"entry":req.observations["entry"]})
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 671b620b5bd8b9f5eba7dc1ae02d376e7c32905cd5a27bbd50313ee65ef766cd Project native methods and declarations into Graph::prepare and supply the checked report path.
 fn prepare_plan(
     req: &Request,
     config: &CheckConfig,
@@ -2366,6 +2639,7 @@ fn prepare_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 5e3ef1480fdd11c552f22692d0544bb7f386229e9e08f7197fab47d2e76259e4 Send the prepared plan and native operation limits to the projects process.
 fn execute_plan(
     req: &Request,
     plan: &route_wire::Execution,
@@ -2396,6 +2670,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary eaecb2d90d865e5b501894de90bd101641fb9c8b6efec99dd98bfe259625b220 Dispatch native unit, collection and projects calls using evaluation and admitted_plan, then serialize replay_outputs, failed_replacement, post_snapshot and response_status results.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2430,29 +2705,30 @@ fn evaluate(
         inventory_profile(req, reader, evidence, scope, true, true, profile)
     })?;
     let root = &req.host_root;
-    if let Some(Scope::Collect { manifest }) = &req.scope {
-        if !verified_collection::can_validate_selected_plan(&blocked) {
-            return Err(format!("blocked global obligations: {blocked:?}"));
+    let (unit, prepare) = match wire::evaluation(&req.scope, blocked.len()) {
+        wire::Evaluation::Reject => return Err(format!("blocked global obligations: {blocked:?}")),
+        wire::Evaluation::Execute { unit, prepare } => (unit, prepare),
+        wire::Evaluation::Collect(manifest) => {
+            let mut response = collect::collect(
+                req,
+                reader,
+                manifest,
+                &config,
+                &new,
+                &global_selected,
+                &methods,
+                &declarations,
+                &environment_policy,
+            )?;
+            clean(reader, root, &req.candidate, &p)?;
+            response.evidence["changed_paths"] = object!(paths);
+            response.evidence["selection_explanation"] = selection_explanation;
+            response.evidence["removed"] = object!(removed);
+            response.evidence["retirement_context"] = retirement_context;
+            return Ok(response);
         }
-        let mut response = collect::collect(
-            req,
-            reader,
-            manifest,
-            &config,
-            &new,
-            &global_selected,
-            &methods,
-            &declarations,
-            &environment_policy,
-        )?;
-        clean(reader, root, &req.candidate, &p)?;
-        response.evidence["changed_paths"] = object!(paths);
-        response.evidence["selection_explanation"] = selection_explanation;
-        response.evidence["removed"] = object!(removed);
-        response.evidence["retirement_context"] = retirement_context;
-        return Ok(response);
-    }
-    if let Some(Scope::Unit { unit }) = &req.scope {
+    };
+    if let Some(unit) = unit {
         selected = units::selection(
             root,
             p.units.as_ref().ok_or("unit profile missing assignments")?,
@@ -2460,8 +2736,8 @@ fn evaluate(
             unit,
         )?;
     }
-    let plan = if blocked.is_empty() {
-        Some(prepare_plan(
+    let plan = admitted_plan(prepare, || {
+        prepare_plan(
             req,
             &config,
             &selected,
@@ -2470,10 +2746,9 @@ fn evaluate(
             &declarations,
             environment,
             &reused,
-        )?)
-    } else {
-        None
-    };
+        )
+    })
+    .transpose()?;
     let operations: Vec<_> = plan
         .as_ref()
         .into_iter()
@@ -2502,70 +2777,25 @@ fn evaluate(
     if let Some(plan) = &plan {
         let outcome = execute_plan(req, plan, &new.tools, &p, project_errors)?;
         operation_state = outcome.operation_state.clone();
-        let binding = source_binding::Binding::prepare(
+        replay_outputs(
+            req,
             reader,
-            &req.host_root,
-            &plan.operations,
-            &new.filemap,
+            plan,
+            &new,
+            &p,
+            &outcome,
+            retained_results,
+            &mut results,
+            &mut executed,
         )?;
-        let compact = if !retained_results
-            && outcome
-                .executed
-                .iter()
-                .chain(&outcome.blocked)
-                .any(|row| row.receipt.is_some())
-        {
-            Some(crate::storage::Storage::open(&req.host_root)?)
-        } else {
-            None
-        };
-        let report_limit = p.collection_limits.clone().unwrap_or_default().report_bytes;
-        for result in outcome.executed.iter().chain(&outcome.blocked) {
-            let row = verified_collection::operation_result_with_sources(
-                result.operation.as_str(),
-                result.status.as_str(),
-                &result.error,
-                result.receipt.as_ref().map(|r| r.process.exit_code),
-                binding.check(
-                    result.status.as_str(),
-                    result.operation.as_str(),
-                    result.receipt.as_ref(),
-                ),
-            );
-            results.push(verified_collection::coverage_result(
-                row,
-                binding.requires_compiler_output(&result.operation),
-            ));
-            if let Some(receipt) = &result.receipt {
-                if retained_results {
-                    let original = project_execution::retained_result(
-                        &req.host_root,
-                        result,
-                        receipt,
-                        report_limit,
-                    )?;
-                    executed
-                        .push(object!({"operation":result.operation,"result_original":original}));
-                    continue;
-                }
-                let mut original = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
-                original["process"] = compact
-                    .as_ref()
-                    .ok_or("missing original process session")?
-                    .call(object!({"operation":"compact-process","process":original["process"]}))?;
-                executed.push(object!({"operation":result.operation,"receipt":original}));
-            }
-        }
-        if let Some(storage) = compact {
-            storage.close()?;
-        }
         for (old, replacement) in removed
             .iter()
             .filter_map(|(old, to)| to.as_ref().map(|to| (old, to)))
         {
-            if selected.contains(replacement)
-                && outcome.tests.get(replacement).map(String::as_str) != Some("passed")
-            {
+            if failed_replacement(
+                selected.contains(replacement),
+                outcome.tests.get(replacement).map(String::as_str),
+            ) {
                 results.push(CheckResult {
                     id: format!("replacement:{old}"),
                     status: Status::Failed,
@@ -2590,20 +2820,14 @@ fn evaluate(
             exit_code: None,
         });
     }
-    if let Err(e) = tracing::info_span!("ci.phase", phase = "post_snapshot").in_scope(|| {
+    let checked = tracing::info_span!("ci.phase", phase = "post_snapshot").in_scope(|| {
         tracing::info!(
             event_id = "ci.phase_started",
             "validating post-execution snapshot"
         );
         clean(reader, root, &req.candidate, &p)
-    }) {
-        results.push(CheckResult {
-            id: "ci.post-snapshot".into(),
-            status: Status::Failed,
-            cause: e,
-            exit_code: None,
-        })
-    }
+    });
+    verified_collection::post_snapshot(&mut results, checked);
     let mut response = Response {
         protocol: units::scope_protocol(req).into(),
         request_id: req.request_id.clone(),
@@ -2621,7 +2845,468 @@ fn evaluate(
 }
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn apply_retirement(selected: &mut std::collections::BTreeSet<String>, test: &String,
+    replacement: Option<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(selected)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(selected)),
+        final(selected).deep_view() == match replacement {
+            None => old(selected).deep_view().remove(test@),
+            Some(next) => old(selected).deep_view().remove(test@).insert(next@),
+        },
+{
+    selected.remove(test);
+    if let Some(next) = replacement { selected.insert(next); }
+}
+
+pub open spec fn plan_exists<V>(plans: &std::collections::BTreeMap<String,V>, test: &String) -> bool {
+    exists|key:String| #[trigger] plans@.contains_key(key) && key@ == test@
+}
+
+/// Before retirement these are the transition obligations. Afterwards any
+/// remaining missing plan must block execution and collection.
+pub fn missing_plans<'a,V>(selected: &[&'a String], plans: &std::collections::BTreeMap<String,V>)
+    -> (missing: Vec<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(plans),
+    ensures missing@ == selected@.filter(|test: &String| !plan_exists(plans, test)),
+{
+    let mut missing = Vec::new();
+    let mut i = 0usize;
+    let ghost absent = |test: &String| !plan_exists(plans, test);
+    while i < selected.len()
+        invariant i <= selected.len(), absent == (|test: &String| !plan_exists(plans, test)),
+            missing@ == selected@.take(i as int).filter(absent),
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(plans),
+        decreases selected.len() - i,
+    {
+        let test = selected[i];
+        let present = plans.contains_key(test);
+        proof {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+            assert(!present == absent(test));
+        }
+        if !present { missing.push(test); }
+        proof {
+            assert(selected@.take(i+1) =~= selected@.take(i as int).push(test));
+            selected@.take(i as int).lemma_filter_push(test, absent);
+        }
+        i += 1;
+    }
+    assert(selected@.take(i as int) =~= selected@);
+    missing
+}
+
+pub fn registration_checks(version: Option<u64>, transition: bool) -> (checks: (bool,bool))
+    ensures checks.0 == (version == Some(4u64)), checks.1 == (transition || version == Some(4u64)),
+{
+    let documents = version == Some(4u64);
+    (documents, transition || documents)
+}
+
+pub enum Publication<T> { Absent, Original(T), Compact(T) }
+
+pub fn publication<T>(receipt: Option<T>, retained: bool) -> (result: Publication<T>)
+    ensures result == match receipt { None => Publication::Absent,
+        Some(r) => if retained { Publication::Original(r) } else { Publication::Compact(r) } },
+{
+    match receipt {
+        None => Publication::Absent,
+        Some(r) if retained => Publication::Original(r),
+        Some(r) => Publication::Compact(r),
+    }
+}
+
+pub fn project_units(profile: bool, units: bool) -> (required: bool)
+    ensures required == (profile && units),
+{
+    profile && units
+}
+
+pub fn use_startup(adoption: bool, causal: bool) -> (read: bool)
+    ensures read == (!adoption && causal),
+{
+    !adoption && causal
+}
+
+pub fn adoption_binding<F: FnOnce() -> bool>(registered: bool, available: F) -> (keep: bool)
+    requires registered ==> available.requires(()),
+    ensures if registered { available.ensures((), keep) } else { !keep },
+{
+    registered && available()
+}
+
+pub fn filemap_plans(version: Option<u64>, scoped: usize) -> (source: Result<bool,&'static str>)
+    ensures source == if version != Some(2u64) { Ok(false) }
+        else if scoped == 0 { Ok(true) }
+        else { Err("current FILEMAP v2 cannot duplicate plans in scoped bindings") },
+{
+    if version != Some(2u64) { return Ok(false); }
+    if scoped > 0 { return Err("current FILEMAP v2 cannot duplicate plans in scoped bindings"); }
+    Ok(true)
+}
+
+pub fn retirement_binding(same_keys: bool) -> (admitted: Result<(), &'static str>)
+    ensures admitted == if same_keys { Ok(()) }
+        else { Err("E_PLAN_BINDING: registration returned different retired tests") },
+{
+    if same_keys { Ok(()) } else { Err("E_PLAN_BINDING: registration returned different retired tests") }
+}
+
+pub fn registry_versions(filemap: Option<u64>, projects: Option<u64>) -> (ok: bool)
+    ensures ok == ((filemap == Some(1u64) || filemap == Some(2u64))
+        && (projects == Some(1u64) || projects == Some(2u64))),
+{
+    matches!(filemap, Some(1) | Some(2)) && matches!(projects, Some(1) | Some(2))
+}
+
+pub fn tracked_allowed(defer: bool, present: bool) -> (ok: bool)
+    ensures ok == (defer || present),
+{
+    defer || present
+}
+
+pub fn registered_test(before: bool, after: bool) -> (valid: bool)
+    ensures valid == (before || after),
+{
+    before || after
+}
+
+pub fn plan_change(same_ops: bool, bounds: Option<(u64,u64,usize,usize,bool)>)
+    -> (reasons: [Option<&'static str>; 4])
+    ensures reasons@[0] == if same_ops { None } else { Some("changed binding") },
+        match bounds {
+            None => reasons@[1].is_none() && reasons@[2].is_none() && reasons@[3].is_none(),
+            Some((a,b,c,d,same)) =>
+                reasons@[1] == (if a == b { None } else { Some("changed operation timeout") })
+                && reasons@[2] == (if c == d { None } else { Some("changed operation output limit") })
+                && reasons@[3] == (if same { None } else { Some("changed operation bounds") }),
+        },
+{
+    let binding = if same_ops { None } else { Some("changed binding") };
+    let Some((a,b,c,d,same)) = bounds else { return [binding, None, None, None]; };
+    [binding, if a == b { None } else { Some("changed operation timeout") },
+        if c == d { None } else { Some("changed operation output limit") },
+        if same { None } else { Some("changed operation bounds") }]
+}
+
+pub fn seed_target(kind: &str) -> (seed: bool)
+    ensures seed == (kind@ != "test-execution"@),
+{
+    kind != "test-execution"
+}
+
+pub fn require_facts(configured: bool, bound: bool) -> (verify: Result<bool,&'static str>)
+    ensures verify == if configured && !bound { Err("scoped v2 requires a bound full-v3 facts_config") }
+        else { Ok(configured) },
+{
+    if configured && !bound { Err("scoped v2 requires a bound full-v3 facts_config") }
+    else { Ok(configured) }
+}
+
+pub enum AdoptionIssue<T> { Removed(T), Missing(T) }
+
+pub fn adoption_issue<T,F: FnOnce() -> Option<T>>(removed: Option<T>, missing: F)
+    -> (issue: Option<AdoptionIssue<T>>)
+    requires removed.is_none() ==> missing.requires(()),
+    ensures match issue {
+        Some(AdoptionIssue::Removed(path)) => removed == Some(path),
+        Some(AdoptionIssue::Missing(path)) => removed.is_none() && missing.ensures((), Some(path)),
+        None => removed.is_none() && missing.ensures((), None),
+    },
+{
+    if let Some(path) = removed { return Some(AdoptionIssue::Removed(path)); }
+    match missing() { Some(path) => Some(AdoptionIssue::Missing(path)), None => None }
+}
+
+pub fn endpoint_change<'a,T, F: FnOnce(&'a T, &'a T) -> bool>(before: Option<&'a T>, after: Option<&'a T>, same: F)
+    -> (changed: bool)
+    requires match (before,after) { (Some(a),Some(b)) => same.requires((a,b)), _ => true },
+    ensures match (before,after) {
+        (None,None) => !changed, (Some(a),Some(b)) => same.ensures((a,b), !changed), _ => changed,
+    },
+{
+    match (before,after) { (None,None) => false, (Some(a),Some(b)) => !same(a,b), _ => true }
+}
+
+pub fn file_seed(path: &str) -> (seed: String)
+    ensures seed@ == "file:"@ + path@,
+{
+    let mut seed = "file:".to_string();
+    seed.push_str(path);
+    seed
+}
+
+pub enum RowConflict { Metadata, Existing(String), Extra(String) }
+
+pub fn registration_conflict<A: FnOnce() -> Option<String>, B: FnOnce() -> Option<String>>(
+    same_metadata: bool, changed: A, extra: B) -> (error: Option<RowConflict>)
+    requires same_metadata ==> changed.requires(()),
+        same_metadata && changed.ensures((), None) ==> extra.requires(()),
+    ensures match error {
+        Some(RowConflict::Metadata) => !same_metadata,
+        Some(RowConflict::Existing(path)) => same_metadata && changed.ensures((), Some(path)),
+        Some(RowConflict::Extra(path)) => same_metadata && changed.ensures((), None) && extra.ensures((), Some(path)),
+        None => same_metadata && changed.ensures((), None) && extra.ensures((), None),
+    },
+{
+    if !same_metadata { return Some(RowConflict::Metadata); }
+    if let Some(path) = changed() { return Some(RowConflict::Existing(path)); }
+    if let Some(path) = extra() { return Some(RowConflict::Extra(path)); }
+    None
+}
+
+pub enum CheckoutError<T> { Index(T), Tracked, Unknown(String) }
+
+pub fn checkout_error<T,F: FnOnce() -> Option<String>>(issue: Option<T>, tracked_count: usize, unknown: F)
+    -> (error: Option<CheckoutError<T>>)
+    requires issue.is_none() && tracked_count == 0 ==> unknown.requires(()),
+    ensures match issue {
+        Some(value) => error == Some(CheckoutError::Index(value)),
+        None => if tracked_count > 0 { error == Some(CheckoutError::Tracked) }
+            else { match error {
+                Some(CheckoutError::Unknown(path)) => unknown.ensures((), Some(path)),
+                None => unknown.ensures((), None),
+                _ => false,
+            } },
+    },
+{
+    if let Some(value) = issue { return Some(CheckoutError::Index(value)); }
+    if tracked_count != 0 { return Some(CheckoutError::Tracked); }
+    match unknown() { Some(path) => Some(CheckoutError::Unknown(path)), None => None }
+}
+
+pub fn repair_rows<F: FnOnce() -> bool>(regular: bool, preserved: F) -> (result: Result<(), &'static str>)
+    requires regular ==> preserved.requires(()),
+    ensures if !regular { result == Err("missing historical file is not a regular blob") }
+        else { (preserved.ensures((),true) && result == Ok(()))
+            || (preserved.ensures((),false) && result == Err("existing file row changed or was removed")) },
+{
+    if !regular { return Err("missing historical file is not a regular blob"); }
+    if !preserved() { return Err("existing file row changed or was removed"); }
+    Ok(())
+}
+
+pub fn repair_declarations<A: FnOnce() -> bool, B: FnOnce() -> bool>(count: usize, registry: A, units: B)
+    -> (ok: bool)
+    requires count > 0 ==> registry.requires(()),
+        count > 0 && registry.ensures((), true) ==> units.requires(()),
+    ensures if count == 0 { ok }
+        else { (registry.ensures((), false) && !ok) || (registry.ensures((), true) && units.ensures((), ok)) },
+{
+    count == 0 || (registry() && units())
+}
+
+pub fn same_registries(before: &str, after: &str, projects: &str, current: &str) -> (ok: bool)
+    ensures ok == (before@ == after@ && projects@ == current@),
+{
+    before == after && projects == current
+}
+
+pub fn admitted_plan<T,E,F: FnOnce() -> Result<T,E>>(prepare: bool, make: F)
+    -> (result: Option<Result<T,E>>)
+    requires prepare ==> make.requires(()),
+    ensures match result { Some(plan) => prepare && make.ensures((), plan), None => !prepare },
+{
+    if prepare { Some(make()) } else { None }
+}
+
+pub fn extra_selection<F: FnOnce() -> bool>(environment: bool, changed_tool: F) -> (selected: bool)
+    requires !environment ==> changed_tool.requires(()),
+    ensures if environment { selected } else { changed_tool.ensures((), selected) },
+{
+    environment || changed_tool()
+}
+
+pub fn compact_receipts<F: FnOnce() -> bool>(retained: bool, has_receipts: F) -> (compact: bool)
+    requires !retained ==> has_receipts.requires(()),
+    ensures if retained { !compact } else { has_receipts.ensures((), compact) },
+{
+    !retained && has_receipts()
+}
+
+pub fn profile_version(schema: &str, facts: bool) -> (needs_facts: Result<bool, &'static str>)
+    ensures needs_facts == if schema@ == "chrono-ci-check/v1"@ {
+        if facts { Err("v1 cannot declare facts_config, including null") } else { Ok(false) }
+    } else if schema@ == "chrono-ci-check/v2"@ { Ok(true) }
+    else if schema@ == "chrono-ci-check/v3"@ { Ok(false) }
+    else { Err("unsupported CI profile") },
+{
+    if schema == "chrono-ci-check/v1" {
+        if facts { return Err("v1 cannot declare facts_config, including null"); }
+        Ok(false)
+    } else if schema == "chrono-ci-check/v2" { Ok(true) }
+    else if schema == "chrono-ci-check/v3" { Ok(false) }
+    else { Err("unsupported CI profile") }
+}
+
+pub fn operation_bounds(timeout: u64, output: usize) -> (ok: bool)
+    ensures ok == (timeout > 0 && 0 < output <= 67108864),
+{
+    timeout != 0 && output != 0 && output <= 64 * 1024 * 1024
+}
+
+pub fn alias_directory(children: bool, regular: bool) -> (valid: bool)
+    ensures valid == (children && regular),
+{
+    children && regular
+}
+
+pub fn repair_complete(added_missing: bool, covers_tree: bool) -> (ok: bool)
+    ensures ok == (added_missing && covers_tree),
+{
+    added_missing && covers_tree
+}
+
+pub fn test_binding(namespace: bool, registered: bool, operations: usize) -> (ok: bool)
+    ensures ok == (namespace && registered && operations > 0),
+{
+    namespace && registered && operations > 0
+}
+
+pub fn bound_operation(known: bool, first: bool) -> (ok: bool)
+    ensures ok == (known && first),
+{
+    known && first
+}
+
+pub fn known_surface(name: &str) -> (ok: bool)
+    ensures ok == (name@ == "product"@ || name@ == "test"@ || name@ == "documentation"@
+        || name@ == "membership"@ || name@ == "instruction-policy"@ || name@ == "judge-policy"@
+        || name@ == "judge-implementation"@),
+{
+    name == "product" || name == "test" || name == "documentation" || name == "membership"
+        || name == "instruction-policy" || name == "judge-policy" || name == "judge-implementation"
+}
+
+pub enum LinkAction { Read, Missing, WrongMode, Plain }
+
+pub fn link_action(mode: &str, declaration: Option<bool>) -> (action: LinkAction)
+    ensures action == if mode@ == "120000"@ {
+        if declaration == Some(true) { LinkAction::Read } else { LinkAction::Missing }
+    } else if declaration.is_some() { LinkAction::WrongMode } else { LinkAction::Plain },
+{
+    if mode == "120000" {
+        if declaration == Some(true) { LinkAction::Read } else { LinkAction::Missing }
+    } else if declaration.is_some() { LinkAction::WrongMode } else { LinkAction::Plain }
+}
+
+pub enum EdgeAction { Unsupported, WrongJudge, Trigger, Unresolved, Unbound, WrongTest, Insert }
+
+pub fn edge_action(kind: &str, judge: bool, test: bool, source: bool, target: bool, bound: bool)
+    -> (action: EdgeAction)
+    ensures action == if kind@ == "judge-trigger"@ {
+        if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }
+    } else if kind@ != "compile"@ && kind@ != "build-input"@ && kind@ != "runtime-input"@ && kind@ != "test-execution"@ {
+        EdgeAction::Unsupported
+    } else if !source || !target { EdgeAction::Unresolved }
+    else if kind@ == "test-execution"@ && (!test || !bound) { EdgeAction::Unbound }
+    else if kind@ != "test-execution"@ && test { EdgeAction::WrongTest }
+    else { EdgeAction::Insert },
+{
+    if kind == "judge-trigger" { return if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }; }
+    let execution = kind == "test-execution";
+    if !execution && kind != "compile" && kind != "build-input" && kind != "runtime-input" {
+        return EdgeAction::Unsupported;
+    }
+    if !source || !target { return EdgeAction::Unresolved; }
+    if execution && (!test || !bound) { return EdgeAction::Unbound; }
+    if !execution && test { return EdgeAction::WrongTest; }
+    EdgeAction::Insert
+}
+
+pub open spec fn id_char(c: u8) -> bool {
+    48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122 || c == 46 || c == 95 || c == 45
+}
+
+pub fn valid_id(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() > 0 && forall|j:int| 0 <= j < bytes.len() ==> id_char(#[trigger] bytes@[j])),
+{
+    let mut i = 0usize;
+    while i < bytes.len()
+        invariant i <= bytes.len(), forall|j:int| 0 <= j < i ==> id_char(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    {
+        let c = bytes[i];
+        if !(b'0' <= c && c <= b'9' || b'A' <= c && c <= b'Z' || b'a' <= c && c <= b'z'
+            || c == b'.' || c == b'_' || c == b'-') { return false; }
+        i += 1;
+    }
+    i != 0
+}
+
+pub open spec fn artifact_match(name: Seq<u8>, path: Seq<u8>, directory: bool) -> bool {
+    (!directory && name == path) || (0 < name.len() <= path.len() && name.last() == 47
+        && name == path.take(name.len() as int))
+}
+
+pub fn artifact_matches(name: &[u8], path: &[u8], directory: bool) -> (ok: bool)
+    ensures ok == artifact_match(name@, path@, directory),
+{
+    if name.len() > path.len() { return false; }
+    let exact = !directory && name.len() == path.len();
+    if !exact && (name.len() == 0 || name[name.len()-1] != b'/') { return false; }
+    let mut i = 0usize;
+    while i < name.len()
+        invariant i <= name.len() <= path.len(),
+            forall|j:int| 0 <= j < i ==> name@[j] == path@[j],
+        decreases name.len() - i,
+    {
+        if name[i] != path[i] {
+            assert(path@.take(name.len() as int)[i as int] == path@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(name@ =~= path@.take(name.len() as int));
+    if exact { assert(name@ =~= path@); }
+    true
+}
+
+pub open spec fn artifact_string(name: Seq<char>, path: &str, directory: bool) -> bool {
+    exists|s:&str| s@ == name && artifact_match(s.spec_bytes(), path.spec_bytes(), directory)
+}
+
+pub fn artifact_declared(entries: &[String], path: &str, directory: bool) -> (ok: bool)
+    ensures ok == (exists|j:int| 0 <= j < entries.len()
+        && artifact_string((#[trigger] entries@[j])@, path, directory)),
+{
+    let mut i = 0usize;
+    while i < entries.len()
+        invariant i <= entries.len(), forall|j:int| 0 <= j < i ==>
+            !artifact_string((#[trigger] entries@[j])@, path, directory),
+        decreases entries.len() - i,
+    {
+        let name = entries[i].as_str();
+        if artifact_matches(name.as_bytes(), path.as_bytes(), directory) {
+            assert(artifact_string(entries@[i as int]@, path, directory));
+            return true;
+        }
+        assert forall|s:&str| s@ == name@ implies s.spec_bytes() == name.spec_bytes() by {}
+        i += 1;
+    }
+    false
+}
+
+pub fn failed_replacement(selected: bool, status: Option<&str>) -> (failed: bool)
+    ensures failed == (selected && !(status matches Some(value) && value@ == "passed"@)),
+{
+    selected && match status { Some(value) => value != "passed", None => true }
+}
+
+pub fn repair_file_allowed(mode: &str, next_mode: &str, oid: &str, next_oid: &str,
+    path: &str, filemap: &str, sibling: bool) -> (ok: bool)
+    ensures ok == (mode@ == next_mode@ && (oid@ == next_oid@ || path@ == filemap@ || sibling)),
+{
+    mode == next_mode && (oid == next_oid || path == filemap || sibling)
+}
+
+
 /// A direct operation can only import a named variable distinct from its
 /// ownership descriptor and literal input map.
 pub fn inherited_key_allowed(key: &[u8], reserved: bool, literal: bool) -> (ok: bool)
@@ -2643,10 +3328,14 @@ pub open spec fn hex_byte(byte: u8) -> bool {
     48 <= byte <= 57 || 97 <= byte <= 102
 }
 
+pub open spec fn oid_format(bytes: Seq<u8>) -> bool {
+    ((bytes.len() == 40 || bytes.len() == 64)
+        && (forall|i:int| 0 <= i < bytes.len() ==> hex_byte(#[trigger] bytes[i]))
+        && (exists|i:int| 0 <= i < bytes.len() && #[trigger] bytes[i] != 48u8))
+}
+
 pub fn valid_oid_bytes(bytes: &[u8]) -> (valid: bool)
-    ensures valid == ((bytes.len() == 40 || bytes.len() == 64)
-        && (forall|i:int| 0 <= i < bytes.len() ==> hex_byte(#[trigger] bytes@[i]))
-        && (exists|i:int| 0 <= i < bytes.len() && #[trigger] bytes@[i] != 48u8)),
+    ensures valid == oid_format(bytes@),
 {
     if bytes.len() != 40 && bytes.len() != 64 { return false; }
     let mut nonzero = false;

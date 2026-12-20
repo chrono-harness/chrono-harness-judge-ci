@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9e36d6a2ba118b19544a94f9a1a1c1ef1096bc0d3e1c5535ff05b32827024a08 Encode native owner sets for check-pairs-v1 and translate pair_response and process stderr into the caller's error type.
 pub fn check(
     registry: &Value,
     owners: &BTreeSet<String>,

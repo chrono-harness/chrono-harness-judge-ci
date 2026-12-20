@@ -61,13 +61,14 @@ pub struct Evidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary a9a64d2551b87e97b7561230650d783ff804a02c9ca5d21cc6090f3a08d34d8b Deserialize the host contract and index validated paths and chain IDs using contract_header, data_binding and evidence_id.
 pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
     };
     let c: Contract =
         serde_json::from_value(value.clone()).map_err(|e| format!("E_CONSUMPTION_SCHEMA: {e}"))?;
-    if c.schema != "chrono-internal-causal-consumption/v1" || c.shared_startup.is_empty() {
+    if !contract_header(&c.schema, c.shared_startup.len()) {
         return Err("E_CONSUMPTION_SCHEMA: unsupported or empty contract".into());
     }
     let mut rows = BTreeMap::new();
@@ -102,17 +103,18 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
         }
         for (path, output) in &chain.data_outputs {
             relative_path(path)?;
-            if output.producer.is_empty()
-                || output.consumer.is_empty()
-                || chain.preparation.is_none()
-            {
+            if !data_binding(
+                &output.producer,
+                &output.consumer,
+                chain.preparation.is_some(),
+            ) {
                 return Err(
                     "E_CONSUMPTION_SCHEMA: data output requires producer and preparation consumer"
                         .into(),
                 );
             }
         }
-        if !chain.evidence.test.starts_with("test:") || chain.evidence.test.len() == 5 {
+        if !evidence_id(chain.evidence.test.as_bytes()) {
             return Err("E_CONSUMPTION_SCHEMA: evidence test identity".into());
         }
         if rows.insert(chain.id.clone(), chain).is_some() {
@@ -154,12 +156,14 @@ pub struct Endpoint {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Endpoint {
+    // verus-boundary f3bdfdee21416afa137459fb9c995485ec0f41fd4673bf37701540509c59db39 Borrow decoded startup declarations or return the missing-document diagnostic.
     fn declarations(&self) -> Result<&StartupDeclarations, String> {
         self.startup
             .as_ref()
             .ok_or_else(|| "missing startup execution declarations".to_owned())
     }
 
+    // verus-boundary 1f88d12945a1ec140657ccf2346470fa667ca51b072e49e4abe22e73c5988b0d Resolve a FILEMAP path in the native JSON document cache and preserve read failures.
     fn document(&self, path: &str) -> Result<&Value, String> {
         if !self.filemap["files"]
             .as_array()
@@ -179,6 +183,7 @@ impl Endpoint {
             )
         })
     }
+    // verus-boundary 9c61a23f079f1bc4c6228d78a92b705610f16b8755434d280033e3bc7a669f23 Enumerate configuration, startup, preparation and profile document references from native JSON.
     fn paths(&self, c: &Chain) -> BTreeSet<String> {
         let mut paths = self.config_paths.clone();
         paths.extend([c.units.clone(), c.startup.clone()]);
@@ -204,6 +209,7 @@ impl Endpoint {
         }
         paths
     }
+    // verus-boundary f48bb157137252a6728c84f83d0ccea4372506231608c8e6eade5d2f96fdc2eb Collect operation identifiers from the decoded chain, its output records and profile documents.
     fn operations(&self, c: &Chain) -> BTreeSet<String> {
         let mut operations = BTreeSet::from([
             c.producer.clone(),
@@ -230,6 +236,7 @@ impl Endpoint {
         }
         operations
     }
+    // verus-boundary 0977a87d909ebfe4eaec54fd72e06359dfb674f794b9c26b641954109f8d9d98 Resolve registered path and method owners in native maps for affected_chain.
     fn affected(
         &self,
         c: &Chain,
@@ -241,16 +248,19 @@ impl Endpoint {
             .methods
             .as_ref()
             .map_err(Clone::clone)?;
-        Ok(self
-            .paths(c)
-            .iter()
-            .any(|p| paths.contains(p) || nodes.contains(&format!("file:{p}")))
-            || self.operations(c).iter().any(|op| {
-                methods
-                    .get(op)
-                    .is_some_and(|m| m.iter().any(|m| nodes.contains(&m.owner)))
-            })
-            || nodes.contains(&c.evidence.test))
+        Ok(affected_chain(
+            self.paths(c)
+                .iter()
+                .any(|p| paths.contains(p) || nodes.contains(&format!("file:{p}"))),
+            || {
+                self.operations(c).iter().any(|op| {
+                    methods
+                        .get(op)
+                        .is_some_and(|m| m.iter().any(|m| nodes.contains(&m.owner)))
+                })
+            },
+            nodes.contains(&c.evidence.test),
+        ))
     }
 }
 
@@ -263,6 +273,7 @@ pub struct Checked {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 96ee7cf92a5f7946369f805f89b90c4d0895076c7bd6e02f5496b1237bb311ef Enumerate both ordered chain maps for chain_selected and selected_chain and store the checked, historical and required test sets.
 pub fn validate_delta(
     old: Option<&Endpoint>,
     new: &Endpoint,
@@ -278,24 +289,30 @@ pub fn validate_delta(
     for id in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
         let a = before.get(id);
         let b = after.get(id);
-        let selected = old.is_none()
-            || a != b
-            || a.zip(old)
-                .map(|(c, s)| s.affected(c, changed, affected))
-                .transpose()?
-                .unwrap_or(false)
-            || b.map(|c| new.affected(c, changed, affected))
-                .transpose()?
-                .unwrap_or(false);
-        if !selected {
-            result.historical.insert(id.clone());
-            continue;
-        }
-        let c = b.ok_or_else(|| {
+        let selected = chain_selected(
+            old.is_some(),
+            a == b,
+            || {
+                a.zip(old)
+                    .map(|(c, s)| s.affected(c, changed, affected))
+                    .transpose()
+                    .map(|v| v.unwrap_or(false))
+            },
+            || {
+                b.map(|c| new.affected(c, changed, affected))
+                    .transpose()
+                    .map(|v| v.unwrap_or(false))
+            },
+        )?;
+        let Some(c) = selected_chain(selected, b).map_err(|()| {
             format!(
                 "E_CONSUMPTION_RETIRED: {id}: adopted chain removed; retirement is not certified"
             )
-        })?;
+        })?
+        else {
+            result.historical.insert(id.clone());
+            continue;
+        };
         validate_chain(new, c).map_err(|e| format!("E_CONSUMPTION: {id}: {e}"))?;
         result.checked.insert(id.clone());
         result.required_tests.insert(c.evidence.test.clone());
@@ -304,23 +321,27 @@ pub fn validate_delta(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0a4be587917a1749ed27a016ff357a7147531cf1157c66d9abe7c6090481efde Decode a nonempty JSON string field.
 fn nonempty(v: &Value) -> Result<&str, String> {
     v.as_str()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "expected nonempty string".into())
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary b61dad1b4e152cd76492c66124f4e56e95346a00dc5b13d7c2180ba71c990b28 Decode the native JSON argument array and propagate element errors.
 fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 19e4b632ec7602455dc1431db9a5528bf0f5bad70f23f192b3c07a32249da337 Project registered JSON profiles, native paths and ordered tool maps into startup_schema, startup_commands, matches_preparation, verification_command, unique_output and evidence_binding.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
-    if units["schema"] != "chrono-github-units/v1"
-        || units["job_gating"]["startup"]["schema"] != "chrono-shared-startup/v1"
-        || startup["schema"] != "chrono-host-startup/v1"
-    {
+    if !startup_schema(
+        units["schema"].as_str(),
+        units["job_gating"]["startup"]["schema"].as_str(),
+        startup["schema"].as_str(),
+    ) {
         return Err("unsupported startup/units schema".into());
     }
     let consumer = &units["job_gating"]["startup"]["consumers"][&c.consumer];
@@ -366,15 +387,7 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     {
         return Err("producer/caller invocation mismatch".into());
     }
-    if produce.len() != 5
-        || produce[2] != "."
-        || produce[3] != c.startup
-        || produce[4] != "produce"
-        || install.len() != 6
-        || install[..4] != produce[..4]
-        || install[4] != "install"
-        || install[5] != c.consumer
-    {
+    if !startup_commands(&produce, &install, &c.startup, &c.consumer) {
         return Err("producer/caller not bound to startup/consumer".into());
     }
     let profiles = startup["consumers"][&c.consumer]
@@ -431,9 +444,7 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         }
         verify = verification;
     }
-    if verify.len() != 6
-        || verify[..4] != produce[..4]
-        || verify[4] != "verify"
+    if !verification_command(&produce, &verify)
         || !profiles.iter().any(|p| p == &verify[5])
         || startup["profiles"][&verify[5]]["build"] != true
     {
@@ -465,7 +476,10 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
             let destination = nonempty(&output["destination"])?;
             relative_path(source)?;
             relative_path(destination)?;
-            if !installed.insert(destination.to_owned()) || !sources.insert(source.to_owned()) {
+            if !unique_output(
+                installed.insert(destination.to_owned()),
+                sources.insert(source.to_owned()),
+            ) {
                 return Err("ambiguous installed output".into());
             }
             if let Some(data) = c.data_outputs.get(destination) {
@@ -563,19 +577,23 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     }
     let evidence = method(&c.evidence.operation)?;
     let bindings = declarations.owners.as_ref().map_err(Clone::clone)?;
-    if !bindings
-        .get(&c.evidence.test)
-        .is_some_and(|v| v.len() == 1 && v[0] == evidence.owner)
-        || !declarations
-            .plans
-            .as_ref()
-            .map_err(Clone::clone)?
+    if !evidence_binding(
+        bindings
             .get(&c.evidence.test)
-            .is_some_and(|p| p.contains(&c.evidence.operation))
-        || s.filemap["execution_scheduling"]["claims"][&c.evidence.operation]["outputs"]
-            .as_array()
-            .is_none()
-    {
+            .is_some_and(|v| v.len() == 1 && v[0] == evidence.owner),
+        || {
+            declarations
+                .plans
+                .as_ref()
+                .map_err(Clone::clone)
+                .map(|plans| {
+                    plans
+                        .get(&c.evidence.test)
+                        .is_some_and(|p| p.contains(&c.evidence.operation))
+                })
+        },
+        s.filemap["execution_scheduling"]["claims"][&c.evidence.operation]["outputs"].is_array(),
+    )? {
         return Err(
             "missing/misbound required consumption evidence operation/plan/output declaration"
                 .into(),
@@ -594,14 +612,17 @@ pub trait ScopedDocuments {
 
 #[cfg(not(verus_keep_ghost))]
 impl ScopedDocuments for (&Reader, &Path) {
+    // verus-boundary c50c2f6f0fe103bee3cf04d6b8d8c0d83555df7300c7ff8e4696ec02c0a32f7b Read and decode a document from the fixed Git commit.
     fn read_json(&self, commit: &str, path: &str) -> Result<Value, String> {
         json(&self.0.blob(self.1, commit, path)?)
     }
 
+    // verus-boundary acb1b821171140ac707d26c1002e12393ad5af34a5c93c7ac9f34fe9092ea00e Query path membership from the Git reader's native tree map.
     fn contains(&self, commit: &str, path: &str) -> Result<bool, String> {
         Ok(self.0.tree(self.1, commit)?.contains_key(path))
     }
 
+    // verus-boundary ad27522d07b911022ae6526b25b95c81fa14ec655f3cc2d3b82153141f27555d Read the effective registration document and its path at a fixed Git endpoint.
     fn configuration(&self, commit: &str, path: &str) -> Result<(String, Value), String> {
         let mut snapshot = self.0.registry_snapshot(self.1, commit, path)?;
         let config = snapshot
@@ -615,6 +636,7 @@ impl ScopedDocuments for (&Reader, &Path) {
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 16cf3d6943d0a193527ecfdbbe945a29d3384d6f347c270a2c0773e7de8e8700 Read the endpoint documents from Git under missing_base_profile and scoped_profile and pass the decoded maps to validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -635,16 +657,17 @@ pub fn check_scoped<'a>(
             Err(error) => {
                 // Scoped inventory has already admitted an exact adoption_base
                 // when the historical check profile did not yet exist.
-                if Some(oid) == base && !source.contains(oid, profile)? {
+                if missing_base_profile(oid, base, || source.contains(oid, profile))? {
                     Value::Null
                 } else {
                     return Err(error);
                 }
             }
         };
-        if check["policy"].get("causal_consumption").is_some()
-            && check["schema"] != "chrono-ci-check/v3"
-        {
+        if !scoped_profile(
+            check["policy"].get("causal_consumption").is_some(),
+            check["schema"].as_str(),
+        ) {
             return Err("E_CONSUMPTION_SCHEMA: scoped v3 profile required".into());
         }
         let (filemap, startup) =
@@ -701,6 +724,136 @@ use super::verified_text::equal_text;
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 verus! {
+pub fn affected_chain<F: FnOnce() -> bool>(path: bool, owner: F, evidence: bool) -> (selected: bool)
+    requires !path ==> owner.requires(()),
+    ensures if path || evidence { selected } else { owner.ensures((), selected) },
+{
+    path || owner() || evidence
+}
+
+pub fn selected_chain<T>(selected: bool, current: Option<T>) -> (chain: Result<Option<T>, ()>)
+    ensures chain == if !selected { Ok(None) } else if current.is_none() { Err(()) } else { Ok(current) },
+{
+    if !selected { Ok(None) } else if current.is_some() { Ok(current) } else { Err(()) }
+}
+
+pub fn evidence_binding<E,F: FnOnce() -> Result<bool,E>>(owner: bool, plan: F, outputs: bool)
+    -> (ok: Result<bool,E>)
+    requires owner ==> plan.requires(()),
+    ensures if !owner { ok == Ok(false) } else {
+        match ok {
+            Err(e) => plan.ensures((), Err(e)),
+            Ok(accepted) => (plan.ensures((), Ok(true)) && accepted == outputs)
+                || (plan.ensures((), Ok(false)) && !accepted),
+        }
+    },
+{
+    if !owner { return Ok(false); }
+    match plan() { Err(e) => Err(e), Ok(present) => Ok(present && outputs) }
+}
+
+pub fn missing_base_profile<E,F: FnOnce() -> Result<bool,E>>(oid: &str, base: Option<&str>, present: F)
+    -> (allowed: Result<bool,E>)
+    requires (base matches Some(b) && oid@ == b@) ==> present.requires(()),
+    ensures if base matches Some(b) && oid@ == b@ {
+        match allowed { Ok(value) => present.ensures((), Ok(!value)), Err(e) => present.ensures((), Err(e)) }
+    } else { allowed == Ok(false) },
+{
+    if !matches!(base, Some(b) if oid == b) { return Ok(false); }
+    match present() { Ok(value) => Ok(!value), Err(e) => Err(e) }
+}
+
+pub fn contract_header(schema: &str, chains: usize) -> (ok: bool)
+    ensures ok == (schema@ == "chrono-internal-causal-consumption/v1"@ && chains > 0),
+{
+    schema == "chrono-internal-causal-consumption/v1" && chains > 0
+}
+
+pub fn scoped_profile(adopted: bool, schema: Option<&str>) -> (ok: bool)
+    ensures ok == (!adopted || (schema matches Some(s) && s@ == "chrono-ci-check/v3"@)),
+{
+    !adopted || matches!(schema, Some(s) if s == "chrono-ci-check/v3")
+}
+
+pub fn data_binding(producer: &str, consumer: &str, prepared: bool) -> (ok: bool)
+    ensures ok == (prepared && producer@ != ""@ && consumer@ != ""@),
+{
+    prepared && producer != "" && consumer != ""
+}
+
+pub fn evidence_id(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() > 5 && bytes@[0] == 116 && bytes@[1] == 101
+        && bytes@[2] == 115 && bytes@[3] == 116 && bytes@[4] == 58),
+{
+    bytes.len() > 5 && bytes[0] == b't' && bytes[1] == b'e' && bytes[2] == b's'
+        && bytes[3] == b't' && bytes[4] == b':'
+}
+
+pub fn unique_output(destination: bool, source: bool) -> (ok: bool)
+    ensures ok == (destination && source),
+{
+    destination && source
+}
+
+/// A change selects immediately. Otherwise propagate the first lookup failure and
+/// consult the second endpoint only when the first did not select the chain.
+pub fn chain_selected<E, A: FnOnce() -> Result<bool,E>, B: FnOnce() -> Result<bool,E>>(
+    baseline: bool, unchanged: bool, previous: A, current: B) -> (selected: Result<bool,E>)
+    requires baseline && unchanged ==> previous.requires(()),
+        baseline && unchanged && previous.ensures((), Ok(false)) ==> current.requires(()),
+    ensures if !baseline || !unchanged { selected == Ok(true) } else {
+        (previous.ensures((), selected) && selected != Ok(false))
+        || (previous.ensures((), Ok(false)) && current.ensures((), selected))
+    },
+{
+    if !baseline || !unchanged { return Ok(true); }
+    match previous() { Ok(false) => current(), other => other }
+}
+
+pub fn startup_schema(units: Option<&str>, shared: Option<&str>, startup: Option<&str>) -> (ok: bool)
+    ensures ok == ((units matches Some(s) && s@ == "chrono-github-units/v1"@)
+        && (shared matches Some(s) && s@ == "chrono-shared-startup/v1"@)
+        && (startup matches Some(s) && s@ == "chrono-host-startup/v1"@)),
+{
+    matches!(units, Some(s) if s == "chrono-github-units/v1")
+        && matches!(shared, Some(s) if s == "chrono-shared-startup/v1")
+        && matches!(startup, Some(s) if s == "chrono-host-startup/v1")
+}
+
+pub open spec fn same_command(left: Seq<String>, right: Seq<String>) -> bool {
+    left.len() == 5 && right.len() == 6 && forall|i:int| 0 <= i < 4 ==> left[i]@ == right[i]@
+}
+
+fn common_command(left: &[String], right: &[String]) -> (ok: bool)
+    ensures ok == same_command(left@, right@),
+{
+    if left.len() != 5 || right.len() != 6 { return false; }
+    let mut i = 0usize;
+    while i < 4
+        invariant left.len() == 5, right.len() == 6, i <= 4,
+            forall|j:int| 0 <= j < i ==> left@[j]@ == right@[j]@,
+        decreases 4 - i,
+    {
+        if left[i].as_str() != right[i].as_str() { return false; }
+        i += 1;
+    }
+    true
+}
+
+pub fn startup_commands(produce: &[String], install: &[String], startup: &str, consumer: &str) -> (ok: bool)
+    ensures ok == (same_command(produce@, install@) && produce@[2]@ == "."@ && produce@[3]@ == startup@
+        && produce@[4]@ == "produce"@ && install@[4]@ == "install"@ && install@[5]@ == consumer@),
+{
+    common_command(produce, install) && produce[2].as_str() == "." && produce[3].as_str() == startup
+        && produce[4].as_str() == "produce" && install[4].as_str() == "install" && install[5].as_str() == consumer
+}
+
+pub fn verification_command(produce: &[String], verify: &[String]) -> (ok: bool)
+    ensures ok == (same_command(produce@, verify@) && verify@[4]@ == "verify"@),
+{
+    common_command(produce, verify) && verify[4].as_str() == "verify"
+}
+
 
 /// Return the already admitted declarations for this exact commit.
 pub fn scoped_declarations<'a, T>(

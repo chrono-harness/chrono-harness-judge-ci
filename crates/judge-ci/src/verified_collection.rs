@@ -17,7 +17,9 @@ use result_types::{CheckResult, Status};
 pub mod reply_validation;
 #[cfg(not(verus_keep_ghost))]
 pub mod reply_validation {
-    pub use crate::project_execution::{ReplyGap, needs_receipt, reply_gap, retained_global};
+    pub use crate::project_execution::{
+        ReplyGap, needs_receipt, plan_selected, receipt_bound, reply_gap, retained_global,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -25,7 +27,7 @@ pub mod reply_validation {
 pub mod file_counts;
 #[cfg(not(verus_keep_ghost))]
 pub mod file_counts {
-    pub use crate::files::stream_byte_count;
+    pub use crate::files::{relative_bytes, stream_byte_count};
 }
 
 #[cfg(verus_keep_ghost)]
@@ -52,7 +54,7 @@ pub mod unit_admission;
 pub mod unit_protocol;
 #[cfg(not(verus_keep_ghost))]
 pub mod unit_protocol {
-    pub use crate::units::assignment_affected;
+    pub use crate::units::{assignment_affected, unit_assignment, unit_schema, valid_limit};
 }
 
 #[cfg(verus_keep_ghost)]
@@ -82,7 +84,8 @@ pub mod original_sizes;
 #[cfg(not(verus_keep_ghost))]
 pub mod original_sizes {
     pub use crate::originals::{
-        bounded_original, needs_original, original_read_cap, original_size_allowed,
+        bounded_original, compact_candidate, needs_original, original_read_cap,
+        original_size_allowed, retain_observation, saved_identity,
     };
 }
 pub use original_sizes::{bounded_original, original_read_cap, original_size_allowed};
@@ -91,7 +94,9 @@ pub use original_sizes::{bounded_original, original_read_cap, original_size_allo
 pub mod original_identity;
 #[cfg(not(verus_keep_ghost))]
 pub mod original_identity {
-    pub use crate::requirements::{admitted_report, profile_matches, report_path_matches};
+    pub use crate::requirements::{
+        admitted_report, profile_matches, read_reports, report_path_matches,
+    };
 }
 pub use original_identity::{admitted_report, profile_matches, report_path_matches};
 #[cfg(verus_keep_ghost)]
@@ -100,7 +105,8 @@ pub mod registration_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod registration_reply {
     pub use crate::full_registration::{
-        collection_runner_binding, collection_scope, endpoints_match, projection_matches,
+        Outcome, collection_runner_binding, collection_scope, endpoints_match, final_projection,
+        projection_matches,
     };
 }
 #[cfg(verus_keep_ghost)]
@@ -109,8 +115,8 @@ pub mod route_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod route_reply {
     pub use crate::route_query::{
-        ReplyMismatch, plan_identity, prepared_plan, receipt_header, receipt_operations,
-        required_units, selected_plans,
+        ReplyMismatch, adoption_allowed, plan_identity, prepared_plan, receipt_header,
+        receipt_operations, required_units, selected_plans,
     };
 }
 
@@ -126,14 +132,14 @@ pub mod session_frame {
 pub mod diagnostic_status;
 #[cfg(not(verus_keep_ghost))]
 pub mod diagnostic_status {
-    pub use crate::diagnostic_session::terminal_matches;
+    pub use crate::diagnostic_session::{Reply, Setup, diagnostic_exit, setup, terminal_matches};
 }
 #[cfg(verus_keep_ghost)]
 #[path = "scheduling_git.rs"]
 pub mod git_terminal;
 #[cfg(not(verus_keep_ghost))]
 pub mod git_terminal {
-    pub use crate::scheduling_git::terminal_error;
+    pub use crate::scheduling_git::{endpoint_name, supported_entry, terminal_error, valid_origin};
 }
 #[cfg(verus_keep_ghost)]
 #[path = "runtime_session/originals.rs"]
@@ -154,7 +160,10 @@ pub mod session_result {
 pub mod retained_session;
 #[cfg(not(verus_keep_ghost))]
 pub mod retained_session {
-    pub use crate::storage::{CloseFailure, close_result};
+    pub use crate::storage::{
+        CloseFailure, close_last, close_result, descriptor_batch, descriptor_header,
+        descriptor_offset, reuse_or_open,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -162,7 +171,11 @@ pub mod retained_session {
 pub mod judge_request;
 #[cfg(not(verus_keep_ghost))]
 pub mod judge_request {
-    pub use crate::{inherited_key_allowed, valid_oid_bytes};
+    pub use crate::{
+        EdgeAction, LinkAction, Publication, artifact_declared, compact_receipts, edge_action,
+        failed_replacement, inherited_key_allowed, link_action, operation_bounds, plan_change,
+        publication, valid_oid_bytes,
+    };
 }
 #[cfg(verus_keep_ghost)]
 #[path = "wire.rs"]
@@ -170,8 +183,8 @@ pub mod request_wire;
 #[cfg(not(verus_keep_ghost))]
 pub mod request_wire {
     pub use crate::wire::{
-        Scope, adopted_base_matches, first_registration, initial_parent_allowed, request_header,
-        scope_matches, scoped_base,
+        Evaluation, Scope, adopted_base_matches, evaluation, first_registration,
+        initial_parent_allowed, request_header, scope_matches, scoped_base,
     };
 }
 #[cfg(verus_keep_ghost)]
@@ -427,6 +440,47 @@ pub fn inventory_failure(cause: String) -> (failure: (Status, Vec<CheckResult>))
     (Status::Failed, rows)
 }
 
+/// Replace the provisional inventory row without losing any completed units.
+pub fn rejected_collection(mut rows: Vec<CheckResult>, cause: String)
+    -> (response: (Status, Vec<CheckResult>))
+    ensures response.0 == Status::Failed, report_status(response.1@) == Status::Failed,
+        response.1.len() > 0, response.1@[0].id@ == "ci.inventory"@,
+        response.1@[0].cause == cause, response.1@[0].status == Status::Failed,
+        response.1.len() == if rows.len() == 0 { 1int } else { rows.len() as int },
+        forall|i:int| 1 <= i < rows.len() ==> response.1@[i] == rows@[i],
+{
+    let row = CheckResult { id: "ci.inventory".to_string(), status: Status::Failed, cause, exit_code: None };
+    if rows.len() == 0 { rows.push(row); }
+    else { rows.set(0, row); }
+    assert(rows@[0].status == Status::Failed);
+    assert(report_failure(rows@));
+    (Status::Failed, rows)
+}
+
+pub fn post_snapshot(rows: &mut Vec<CheckResult>, checked: Result<(),String>)
+    ensures match checked {
+        Ok(()) => final(rows)@ == old(rows)@,
+        Err(error) => final(rows).len() == old(rows).len() + 1 &&
+            final(rows)@.drop_last() == old(rows)@ && final(rows)@.last().status == Status::Failed &&
+            final(rows)@.last().id@ == "ci.post-snapshot"@ && final(rows)@.last().cause == error &&
+            report_status(final(rows)@) == Status::Failed,
+    },
+{
+    if let Err(error) = checked {
+        rows.push(CheckResult { id: "ci.post-snapshot".to_string(), status: Status::Failed, cause: error, exit_code: None });
+        assert(report_failure(rows@));
+    }
+}
+
+pub fn diagnostic_status(rows: &mut Vec<CheckResult>, errors: usize) -> (status: Option<Status>)
+    ensures if errors == 0 { status.is_none() && final(rows)@ == old(rows)@ }
+        else { status == Some(Status::Failed) && final(rows).len() == old(rows).len() + 1 &&
+            final(rows)@.drop_last() == old(rows)@ && report_status(final(rows)@) == Status::Failed },
+{
+    if errors == 0 { return None; }
+    Some(diagnostic_failure(rows))
+}
+
 /// 诊断失败追加原有列表，保全先前顺序、重复及全部字段，并产生失败终态。
 pub fn diagnostic_failure(rows: &mut Vec<CheckResult>) -> (status: Status)
     ensures final(rows).len() == old(rows).len() + 1,
@@ -475,6 +529,47 @@ pub fn has_result(
         i += 1;
     }
     false
+}
+
+/// Match the process original and the result row to the same planned operation.
+pub fn operation_accepted(rows: &Vec<CheckResult>, planned: &str, recorded: Option<&str>,
+    exit: i32, failure: bool) -> (accepted: bool)
+    ensures accepted == (exit == 0 && !failure && (recorded matches Some(name) && name@ == planned@)
+        && matching_result(rows@, planned@, Status::Passed, Some(0i32))),
+{
+    let Some(name) = recorded else { return false; };
+    equal_text(name, planned) && exit == 0 && !failure
+        && has_result(rows, planned, &Status::Passed, Some(0))
+}
+
+pub fn execution_error(same_names: bool, executed: usize, planned: usize, schema: Option<&str>)
+    -> (error: Option<&'static str>)
+    ensures error == if !same_names || executed != planned { Some("unit execution coverage missing or extra") }
+        else if schema matches Some(v) && v@ == "chrono-ci-executions/v2"@ { None }
+        else { Some("unsupported or missing unit execution evidence schema") },
+{
+    if !same_names || executed != planned { return Some("unit execution coverage missing or extra"); }
+    if let Some(value) = schema {
+        if equal_text(value,"chrono-ci-executions/v2") { return None; }
+    }
+    Some("unsupported or missing unit execution evidence schema")
+}
+
+pub fn receipt_error(duplicate: bool, encoded: bool) -> (error: Option<&'static str>)
+    ensures error == if duplicate { Some("unit execution has duplicate process evidence") }
+        else if !encoded { Some("unit execution process encoding required") } else { None },
+{
+    if duplicate { Some("unit execution has duplicate process evidence") }
+    else if encoded { None }
+    else { Some("unit execution process encoding required") }
+}
+
+pub fn coverage_accepted(rows: &Vec<CheckResult>, operations: &Vec<&str>, unselected: &Vec<&str>)
+    -> (accepted: bool)
+    ensures accepted == (valid_result_states(rows@, unselected@)
+        && report_result_membership(rows@, expected_result_ids(operations@, unselected@))),
+{
+    matches_result_states(rows, unselected) && matches_report_result_ids(rows, operations, unselected)
 }
 
 pub open spec fn valid_result_states(values: Seq<CheckResult>, not_required: Seq<&str>) -> bool {

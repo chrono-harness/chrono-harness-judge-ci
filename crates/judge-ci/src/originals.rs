@@ -18,6 +18,7 @@ pub struct Original {
 
 /// Negotiate addressed evidence only with the short runner that owns the report.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f1fb391e46d3e293dc9b51de9eb33420ff3dfa1bfcd908a55a8b42cdc87489c4 Resolve preparation directory from native JSON and apply directory_suffix, artifact_path and same_path.
 fn git_facts_directory(observations: &Value) -> Result<&str, String> {
     let directory = observations["git_facts_directory"]
         .as_str()
@@ -31,25 +32,27 @@ fn git_facts_directory(observations: &Value) -> Result<&str, String> {
             let root = native["directory"]
                 .as_str()
                 .ok_or("invalid native artifact directory")?;
-            if !root.ends_with('/') {
+            if !directory_suffix(root.as_bytes()) {
                 return Err("invalid native artifact directory".into());
             }
             format!("{root}preparation/")
         }
     };
     crate::units::artifact_path(directory)?;
-    if directory != expected {
+    if !same_path(directory, &expected) {
         return Err("Git facts directory differs from preparation".into());
     }
     Ok(directory)
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary d52975096a8e9a379cb63d81517bb05107cf181dbd172d55549ed3bf1a56a146 Format the storage protocol's digest-addressed Git filename.
 fn git_facts_path(directory: &str, digest: &str) -> String {
     format!("{directory}git-facts-{digest}.json")
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 13e11150907b771f17c779bb20ef8941bc0fbf1f4b91da4c5cff0e000dccbad1 Publish the original text through the storage session and join its close via finish_reply.
 pub fn retain_git_facts(root: &Path, directory: &str, text: String) -> Result<Original, String> {
     let storage = Storage::open(root)?;
     let saved = storage.call(json!({"operation":"retain-original-text",
@@ -59,13 +62,14 @@ pub fn retain_git_facts(root: &Path, directory: &str, text: String) -> Result<Or
 
 /// Encode only ancillary evidence. Keep native CI decisions directly comparable.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f02686b0515adecf1b805e955ca705168ec5b82b2b1728fa18c727d539e58bae Encode JSON using zstd and base64 for the sizes admitted by compact_candidate.
 fn compact_field(evidence: &mut Value, key: &str) -> Result<(), String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let Some(value) = evidence.get_mut(key) else {
         return Ok(());
     };
     let raw = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    if raw.len() < 1024 {
+    if !compact_candidate(raw.len(), None) {
         return Ok(());
     }
     let compressed = zstd::bulk::compress(&raw, 9).map_err(|e| e.to_string())?;
@@ -75,13 +79,14 @@ fn compact_field(evidence: &mut Value, key: &str) -> Result<(), String> {
         "sha256": crate::files::sha256(&raw),
         "base64": STANDARD.encode(compressed)
     });
-    if encoded.to_string().len() < raw.len() {
+    if compact_candidate(raw.len(), Some(encoded.to_string().len())) {
         *value = encoded;
     }
     Ok(())
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8b2c2e83b132ed029dd78151c977668ae0f1daf21e5d6a3ee7d77cecf62185b3 Measure the serialized response and replace its named ancillary JSON fields with digests on needs_original overflow.
 pub fn compact_requirements(reply: &mut Value) -> Result<(), String> {
     let size = serde_json::to_vec(reply).map_err(|e| e.to_string())?.len();
     if needs_original(size as u64, 8 * 1024 * 1024) {
@@ -100,6 +105,7 @@ pub fn compact_requirements(reply: &mut Value) -> Result<(), String> {
 
 /// Retain the exact Git observation only when the complete inline response would exceed stdout.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 0e0797cf5a1b33f899c64db08ab4c75958aca2ef6c927cfa9380a6cbdcd8911f Measure serialized JSON for retain_observation, check saved_identity after storage and remeasure before compacting ancillary evidence.
 pub fn encode_response(
     req: &crate::wire::Request,
     mut response: crate::Response,
@@ -108,8 +114,11 @@ pub fn encode_response(
     let mut bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
     if let Some(limit) = req.observations.get("git_facts_output_limit_bytes") {
         let limit = limit.as_u64().ok_or("invalid judge stdout limit")?;
-        if needs_original(bytes.len() as u64, limit) && response.evidence.get("git_facts").is_some()
-        {
+        if retain_observation(
+            bytes.len() as u64,
+            limit,
+            response.evidence.get("git_facts").is_some(),
+        ) {
             let directory = git_facts_directory(&req.observations)?;
             drop(bytes);
             let facts = response
@@ -120,11 +129,16 @@ pub fn encode_response(
                 .unwrap();
             let text = serde_json::to_string(&facts).map_err(|e| e.to_string())?;
             let digest = crate::files::sha256(text.as_bytes());
-            if text.len() > 64 * 1024 * 1024 {
+            if !original_size_allowed(text.len() as u64, 64 * 1024 * 1024) {
                 return Err("Git facts exceed the retained original reader's 64 MiB bound".into());
             }
             let saved = retain(&req.host_root, directory, text)?;
-            if saved.sha256 != digest || saved.path != git_facts_path(directory, &digest) {
+            if !saved_identity(
+                &saved.sha256,
+                &digest,
+                &saved.path,
+                &git_facts_path(directory, &digest),
+            ) {
                 return Err("retained Git facts identity mismatch".into());
             }
             response.evidence["git_facts_original"] = json!(saved);
@@ -140,6 +154,7 @@ pub fn encode_response(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary c66d1f862e12331620496796cc7988e04c4bbabe8a5f152373e4b2e553e22f4a Deserialize the storage reference and use reference_allowed and same_path on the supplied JSON.
 pub(super) fn git_facts_reference(
     observations: &Value,
     evidence: &Value,
@@ -148,10 +163,13 @@ pub(super) fn git_facts_reference(
         return Ok(None);
     };
     let original: Original = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-    if evidence.get("git_facts").is_some()
-        || !crate::collect::digest(&original.sha256)
-        || original.path != git_facts_path(git_facts_directory(observations)?, &original.sha256)
-    {
+    if !reference_allowed(
+        evidence.get("git_facts").is_some(),
+        crate::collect::digest(&original.sha256),
+    ) || !same_path(
+        &original.path,
+        &git_facts_path(git_facts_directory(observations)?, &original.sha256),
+    ) {
         return Err("conflicting or invalid retained Git facts".into());
     }
     Ok(Some(original))
@@ -244,6 +262,7 @@ pub struct Context {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary ea6e5aef5cf83624768f773b0c73c847ad04cca71379ff7f10cac4b07258c281 Ask the storage service to resolve a transported artifact.
 pub(super) fn original_path(
     root: &Path,
     original: &Original,
@@ -254,6 +273,7 @@ pub(super) fn original_path(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 82cfd2b027d57b1ce101ac20037ad39fbdaed188a8f93934433463846c8a47f7 Open and stat the checked file, apply original_size_allowed, read with original_read_cap and return bounded_original.
 pub(super) fn read_bounded(root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, String> {
     crate::units::artifact_path(path)?;
     let storage = Storage::open(root)?;
@@ -274,6 +294,7 @@ pub(super) fn read_bounded(root: &Path, path: &str, limit: u64) -> Result<Vec<u8
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 92849b742f308475a9ff01f9abd6efd605514caa289d8753b57986f459f9ea3f Open and close the runner artifact session around the supplied native reader.
 pub(super) fn with_originals<T: DeserializeOwned>(
     root: &Path,
     operation: Value,
@@ -288,6 +309,42 @@ pub(super) fn with_originals<T: DeserializeOwned>(
 use vstd::prelude::*;
 
 verus! {
+pub fn same_path(actual: &str, expected: &str) -> (ok: bool)
+    ensures ok == (actual@ == expected@),
+{
+    actual == expected
+}
+
+pub fn directory_suffix(bytes: &[u8]) -> (ok: bool)
+    ensures ok == (bytes.len() > 0 && bytes@.last() == 47),
+{
+    bytes.len() > 0 && bytes[bytes.len()-1] == b'/'
+}
+
+pub fn compact_candidate(raw: usize, encoded: Option<usize>) -> (ok: bool)
+    ensures ok == (raw >= 1024 && match encoded { Some(n) => n < raw, None => true }),
+{
+    raw >= 1024 && match encoded { Some(n) => n < raw, None => true }
+}
+
+pub fn retain_observation(bytes: u64, limit: u64, present: bool) -> (retain: bool)
+    ensures retain == (present && bytes >= limit),
+{
+    present && needs_original(bytes, limit)
+}
+
+pub fn saved_identity(observed: &str, digest: &str, path: &str, expected: &str) -> (ok: bool)
+    ensures ok == (observed@ == digest@ && path@ == expected@),
+{
+    observed == digest && same_path(path, expected)
+}
+
+pub fn reference_allowed(inline: bool, valid_digest: bool) -> (ok: bool)
+    ensures ok == (!inline && valid_digest),
+{
+    !inline && valid_digest
+}
+
 /// JSON is followed by one newline on the judge's stdout.
 pub fn needs_original(json_bytes: u64, limit: u64) -> (needed: bool)
     ensures needed == (json_bytes as int + 1 > limit as int),

@@ -28,13 +28,14 @@ pub struct Request {
 
 /// Only an admitted first registration has a Git base without a previous registry.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 33aa08582e2ebbc3296cec80d13778130abbb4df3f4ab62bf614bed0a8e2a39c Serialize the base selected by adoption_source and the profile into a route request.
 pub fn source_adoption(
     bound: bool,
     first: bool,
     base: Option<&str>,
     profile: &str,
 ) -> Option<Value> {
-    base.filter(|_| bound && first)
+    adoption_source(bound, first, base)
         .map(|base| serde_json::json!({"base":base, "profile":profile}))
 }
 
@@ -72,6 +73,30 @@ pub enum Scope {
     Collect { manifest: String },
 }
 
+pub enum Evaluation<'a> {
+    Collect(&'a str),
+    Reject,
+    Execute { unit: Option<&'a str>, prepare: bool },
+}
+
+pub fn evaluation(scope: &Option<Scope>, blocked: usize) -> (route: Evaluation<'_>)
+    ensures match (scope, route) {
+        (Some(Scope::Collect { manifest }), Evaluation::Collect(path)) => blocked == 0 && path@ == manifest@,
+        (Some(Scope::Collect { .. }), Evaluation::Reject) => blocked > 0,
+        (Some(Scope::Unit { unit }), Evaluation::Execute { unit: Some(name), prepare }) =>
+            unit@ == name@ && prepare == (blocked == 0),
+        (None, Evaluation::Execute { unit: None, prepare }) => prepare == (blocked == 0),
+        _ => false,
+    },
+{
+    match scope {
+        Some(Scope::Collect { manifest }) => if blocked == 0 { Evaluation::Collect(manifest.as_str()) }
+            else { Evaluation::Reject },
+        Some(Scope::Unit { unit }) => Evaluation::Execute { unit: Some(unit.as_str()), prepare: blocked == 0 },
+        None => Evaluation::Execute { unit: None, prepare: blocked == 0 },
+    }
+}
+
 pub open spec fn scopes_equal(left: &Option<Scope>, right: &Option<Scope>) -> bool {
     match (left, right) {
         (None, None) => true,
@@ -91,6 +116,12 @@ pub fn scope_matches(left: &Option<Scope>, right: &Option<Scope>) -> (matches: b
             equal_text(a.as_str(), b.as_str()),
         _ => false,
     }
+}
+
+pub fn adoption_source(bound: bool, first: bool, base: Option<&str>) -> (selected: Option<&str>)
+    ensures selected == if bound && first { base } else { None },
+{
+    if bound && first { base } else { None }
 }
 
 /// Resolve which baseline can be read before any endpoint-specific work.

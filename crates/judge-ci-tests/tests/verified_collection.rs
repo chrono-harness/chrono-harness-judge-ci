@@ -49,6 +49,108 @@ fn feature_replay_propagates_the_original_route_diagnostic() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn relative_paths_and_declared_artifacts_preserve_component_boundaries() {
+    use policy::{file_counts::relative_bytes, judge_request::artifact_declared};
+    for path in ["a/./b", "a//b", "a/...", "..b", "a/..b", ".hidden", "a/"] {
+        assert!(relative_bytes(path.as_bytes()), "{path:?}");
+    }
+    for path in [
+        "", ".", "./a", "/a", "a/..", "../b", "a/../b", "a//../b", "a\\b", "a\0b", "a\rb", "a\nb",
+    ] {
+        assert!(!relative_bytes(path.as_bytes()), "{path:?}");
+    }
+    let names = ["out/".to_owned(), "exact".to_owned()];
+    assert!(artifact_declared(&names, "out/file", true));
+    assert!(artifact_declared(&names, "out/", false));
+    assert!(!artifact_declared(&names, "outside/file", false));
+    assert!(artifact_declared(&names, "exact", false));
+    assert!(!artifact_declared(&names, "exact", true));
+    assert!(!artifact_declared(&names, "exact/file", false));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn inventory_distinguishes_gitlinks_symlinks_and_reservations() {
+    use policy::git_terminal::{supported_entry, valid_origin};
+    assert!(supported_entry("160000", "commit", &"1".repeat(40)));
+    assert!(!supported_entry("160000", "commit", &"0".repeat(40)));
+    assert!(!supported_entry("160000", "blob", &"1".repeat(40)));
+    assert!(supported_entry("120000", "blob", "oid"));
+    assert!(!valid_origin("f", "f", true, Some("120000")));
+    assert!(valid_origin("f", "f", true, Some("100755")));
+    assert!(!valid_origin("f", "g", true, Some("100755")));
+    assert!(!valid_origin("f", "f", false, Some("100644")));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn duplicate_member_is_rejected_before_reading_its_value() {
+    use chrono_judge_ci::codec::json;
+    let error = json(br#"{"input":{"unit":1,"unit":}}"#).unwrap_err();
+    assert!(error.contains("duplicate JSON member unit"), "{error}");
+    assert!(json(br#"{"input":{"unit":1},"output":{"unit":2}}"#).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn replacement_stays_blocked_until_its_own_plan_exists() {
+    use chrono_judge_ci::{apply_retirement, missing_plans};
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut plans = BTreeMap::from([("other".to_owned(), ())]);
+    let mut selected = BTreeSet::from(["old".to_owned(), "other".to_owned()]);
+    let blocked = |selected: &BTreeSet<String>, plans: &BTreeMap<String, ()>| {
+        missing_plans(&selected.iter().collect::<Vec<_>>(), plans)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(blocked(&selected, &plans), ["old"]);
+    apply_retirement(&mut selected, &"old".to_owned(), Some("next".to_owned()));
+    assert_eq!(blocked(&selected, &plans), ["next"]);
+    plans.insert("next".to_owned(), ());
+    assert!(blocked(&selected, &plans).is_empty());
+    apply_retirement(&mut selected, &"next".to_owned(), None);
+    assert_eq!(selected, BTreeSet::from(["other".to_owned()]));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn retained_session_reuses_live_handles_and_closes_only_the_last_owner() {
+    use policy::retained_session::{close_last, reuse_or_open};
+    let live = std::rc::Rc::new(7u8);
+    let reused = reuse_or_open::<_, (), _>(Some(live.clone()), || panic!("reopened")).unwrap();
+    assert!(std::rc::Rc::ptr_eq(&live, &reused));
+    let shared = std::rc::Rc::try_unwrap(reused);
+    close_last::<_, _, (), _>(shared, |_| panic!("closed shared handle")).unwrap();
+    let exclusive = std::rc::Rc::try_unwrap(live);
+    assert_eq!(close_last(exclusive, |value| Err(value)), Err(7));
+    assert_eq!(reuse_or_open::<u8, _, _>(None, || Err("open")), Err("open"));
+    assert_eq!(reuse_or_open::<_, (), _>(None, || Ok(9)), Ok(9));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn migration_stops_at_the_first_unreadable_original() {
+    use policy::original_identity::read_reports;
+    let seen = std::cell::RefCell::new(Vec::new());
+    let result = read_reports(&[3, 1, 2], |unit| {
+        seen.borrow_mut().push(*unit);
+        if *unit == 1 {
+            Err("missing")
+        } else {
+            Ok(*unit)
+        }
+    });
+    assert_eq!(result, Err("missing"));
+    assert_eq!(*seen.borrow(), [3, 1]);
+    assert_eq!(
+        read_reports(&[3, 1, 2], |unit| Ok::<_, ()>(*unit)),
+        Ok(vec![3, 1, 2])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod report_inventory {
     fn collection_entry(unit: &str) -> serde_json::Value {
         serde_json::json!({
@@ -116,6 +218,53 @@ mod report_inventory {
     }
 
     #[test]
+    fn malformed_inventories_stop_before_consumption_and_preserve_error_priority() {
+        let mut entries = Vec::new();
+        for field in ["sha256", "runner_sha256", "judge_sha256"] {
+            for bad in [
+                "0".repeat(63),
+                "a".repeat(65),
+                "A".repeat(64),
+                "f".repeat(63) + "g",
+            ] {
+                let mut row = collection_entry("test");
+                row[field] = serde_json::json!(bad);
+                entries.push((row, "invalid identity", "test"));
+            }
+        }
+        for (unit, reason) in [
+            ("unknown", "unknown unit"),
+            ("build", "duplicate unit"),
+            ("test", "colliding path"),
+        ] {
+            let mut row = collection_entry(unit);
+            row["path"] = serde_json::json!("build/check.json");
+            row["sha256"] = serde_json::json!("");
+            entries.push((row, reason, unit));
+        }
+        for (row, reason, unit) in entries {
+            let mut visited = vec![];
+            let (error, evidence) = collect_reports(
+                Some(vec![collection_entry("build"), row]),
+                None,
+                &mut visited,
+            )
+            .unwrap_err();
+            assert_eq!(error, format!("{reason} in CI unit report: {unit}"));
+            assert!(visited.is_empty());
+            assert_eq!(evidence["reports"], serde_json::json!([]));
+            assert_eq!(evidence["rejected_report"]["unit"], unit);
+        }
+        let mut visited = vec![];
+        let (_, evidence) = collect_reports(Some(vec![]), None, &mut visited).unwrap_err();
+        assert_eq!(
+            evidence["missing_units"],
+            serde_json::json!(["build", "test"])
+        );
+        assert!(visited.is_empty());
+    }
+
+    #[test]
     fn incomplete_manifest_reports_missing_units_before_any_report_is_used() {
         let mut visited = vec![];
         let (_, evidence) =
@@ -173,7 +322,17 @@ mod report_inventory {
                 collect_reports(Some(rows.clone()), Some("test"), &mut visited).unwrap_err();
             assert_eq!(failure, "candidate differs");
             assert_eq!(evidence["rejected_report"]["unit"], "test");
-            assert_eq!(visited.last().unwrap(), "test");
+            if first == "test" {
+                assert_eq!(visited, ["test"]);
+                assert_eq!(evidence["reports"], serde_json::json!([]));
+                assert_eq!(
+                    evidence["unverified_units"],
+                    serde_json::json!(["build", "test"])
+                );
+            } else {
+                assert_eq!(visited, ["build", "test"]);
+                assert_eq!(evidence["unverified_units"], serde_json::json!(["test"]));
+            }
 
             let good = collect_reports(Some(rows), None, &mut vec![]).unwrap();
             let mut accepted: Vec<_> = good.iter().map(|x| x["unit"].as_str().unwrap()).collect();
@@ -408,6 +567,121 @@ fn full_collection_runner_binding_preserves_the_first_failure_and_recovery() {
         { Ok("digest".to_string()) };
     expect(matches!(collection_runner_binding(true, Some("digest"), Some("version"),
         "digest", "version", restored), Ok(true)));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn collection_limits_include_the_wire_newline_and_reject_collisions() {
+    use policy::original_sizes::{compact_candidate, retain_observation, saved_identity};
+    use policy::unit_protocol::{unit_assignment, unit_schema, valid_limit};
+    expect(!retain_observation(63, 64, true));
+    expect(retain_observation(64, 64, true));
+    expect(!retain_observation(65, 64, false));
+    expect(!compact_candidate(1023, None));
+    expect(!compact_candidate(1024, Some(1024)));
+    expect(compact_candidate(1024, Some(1023)));
+    expect(!saved_identity("a", "a", "dir/x", "dir/y"));
+    expect(!saved_identity("a", "b", "dir/x", "dir/x"));
+    expect(valid_limit(1, 2) && !valid_limit(0, 2) && !valid_limit(2, 2));
+    expect(unit_schema("chrono-ci-check/v2", true, false, false, false).is_err());
+    expect(unit_schema("chrono-ci-check/v3", true, true, true, false).is_err());
+    expect(unit_assignment(true, true, 1));
+    expect(!unit_assignment(true, false, 1));
+    expect(!unit_assignment(true, true, 0));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn project_replies_require_the_planned_test_and_operation_identities() {
+    use policy::reply_validation::{plan_selected, receipt_bound};
+    expect(!plan_selected("p", "p", true, false));
+    expect(!plan_selected("p", "q", true, true));
+    expect(plan_selected("p", "p", true, true));
+    expect(receipt_bound(Some(true), "op", "p", Some(("op", "p"))));
+    expect(!receipt_bound(None, "op", "p", Some(("op", "p"))));
+    expect(!receipt_bound(Some(false), "op", "p", Some(("other", "p"))));
+    expect(!receipt_bound(Some(true), "op", "p", Some(("op", "q"))));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn edge_and_link_admission_keep_error_precedence() {
+    use policy::judge_request::{EdgeAction, LinkAction, edge_action, link_action, operation_bounds};
+    expect(matches!(edge_action("judge-trigger", true, false, false, false, false), EdgeAction::Trigger));
+    expect(matches!(edge_action("judge-trigger", false, true, true, true, true), EdgeAction::WrongJudge));
+    expect(matches!(edge_action("test-execution", false, true, true, false, false), EdgeAction::Unresolved));
+    expect(matches!(edge_action("test-execution", false, true, true, true, false), EdgeAction::Unbound));
+    expect(matches!(edge_action("test-execution", false, true, true, true, true), EdgeAction::Insert));
+    expect(matches!(edge_action("compile", false, true, true, true, true), EdgeAction::WrongTest));
+    expect(matches!(link_action("120000", Some(true)), LinkAction::Read));
+    expect(matches!(link_action("120000", Some(false)), LinkAction::Missing));
+    expect(matches!(link_action("100644", Some(true)), LinkAction::WrongMode));
+    expect(!operation_bounds(0, 1));
+    expect(operation_bounds(1, 67108864));
+    expect(!operation_bounds(1, 67108865));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn only_ready_runs_the_session_and_migration_cannot_repeat() {
+    use policy::diagnostic_status::{Reply, Setup, setup};
+    use policy::registration_reply::{Outcome, final_projection};
+    expect(matches!(setup::<u8,u8>(Ok(Reply::Ready)), Setup::Ready));
+    expect(matches!(setup::<u8,u8>(Ok(Reply::Accepted)), Setup::Protocol(None)));
+    expect(matches!(setup::<u8,u8>(Ok(Reply::Finished(Vec::new()))), Setup::Protocol(None)));
+    expect(matches!(setup::<u8,u8>(Err(7)), Setup::Protocol(Some(7))));
+    expect(matches!(final_projection::<u8>(Outcome::Ready(5)), Ok(5)));
+    expect(final_projection::<u8>(Outcome::Needed(Vec::new())).is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn blocked_collection_does_not_start_and_unit_selection_is_preserved() {
+    use policy::request_wire::{Evaluation, Scope, evaluation};
+    let collect = Some(Scope::Collect { manifest: "manifest".to_string() });
+    expect(matches!(evaluation(&collect, 1), Evaluation::Reject));
+    expect(matches!(evaluation(&collect, 0), Evaluation::Collect(path) if path == "manifest"));
+    let unit = Some(Scope::Unit { unit: "chosen".to_string() });
+    expect(matches!(evaluation(&unit, 1), Evaluation::Execute { unit: Some(id), prepare: false } if id == "chosen"));
+    expect(matches!(evaluation(&None, 0), Evaluation::Execute { unit: None, prepare: true }));
+    expect(matches!(evaluation(&None, 2), Evaluation::Execute { unit: None, prepare: false }));
+    let mut rows = Vec::new();
+    expect(policy::diagnostic_status(&mut rows, 0).is_none());
+    expect(matches!(policy::diagnostic_status(&mut rows, 1), Some(Status::Failed)));
+    expect(rows.len() == 1);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn execution_publication_and_bound_changes() {
+    use policy::judge_request::{Publication, publication, plan_change};
+    expect(matches!(publication::<u8>(None, true), Publication::Absent));
+    expect(matches!(publication(Some(3u8), true), Publication::Original(3)));
+    expect(matches!(publication(Some(3u8), false), Publication::Compact(3)));
+    let timeout = plan_change(true, Some((1,2,3,3,true)));
+    expect(timeout[0].is_none() && timeout[1].is_some() && timeout[2].is_none() && timeout[3].is_none());
+    let output = plan_change(true, Some((1,1,3,4,true)));
+    expect(output[0].is_none() && output[1].is_none() && output[2].is_some() && output[3].is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn absent_receipts_do_not_require_compact_storage() {
+    use policy::judge_request::compact_receipts;
+    assert!(!compact_receipts(false, || false));
+    assert!(compact_receipts(false, || true));
+    assert!(!compact_receipts(true, || panic!("retained results do not need compact storage")));
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn endpoint_and_failure_precedence() {
+    use policy::{diagnostic_status::diagnostic_exit, git_terminal::endpoint_name,
+        judge_request::failed_replacement, route_reply::adoption_allowed};
+    expect(endpoint_name("b", "a", None).is_none());
+    expect(matches!(endpoint_name("a", "a", Some("a")), Some(name) if name == "candidate"));
+    expect(matches!(endpoint_name("b", "a", Some("b")), Some(name) if name == "base"));
+    expect(adoption_allowed(false, true));
+    expect(!adoption_allowed(true, true));
+    expect(!adoption_allowed(false, false));
+    expect(!failed_replacement(false, None));
+    expect(!failed_replacement(true, Some("passed")));
+    expect(failed_replacement(true, None));
+    expect(failed_replacement(true, Some("failed")));
+    expect(diagnostic_exit(0) == 0 && diagnostic_exit(1) == 2);
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -1111,6 +1385,47 @@ fn operation_success_requires_all_fields_on_one_exact_result() {
     ];
     let cannot_combine = policy::has_result(&split, "build", &Status::Passed, Some(0));
     assert(!cannot_combine);
+    let aligned = policy::operation_accepted(&values, "build", Some("build"), 0, false);
+    let missing_record = policy::operation_accepted(&values, "build", None, 0, false);
+    let other_record = policy::operation_accepted(&values, "build", Some("other"), 0, false);
+    let bad_exit = policy::operation_accepted(&values, "build", Some("build"), 1, false);
+    let failed = policy::operation_accepted(&values, "build", Some("build"), 0, true);
+    let inconsistent = policy::operation_accepted(&split, "build", Some("build"), 0, false);
+    assert(aligned && !missing_record && !other_record && !bad_exit && !failed && !inconsistent);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn retained_descriptors_reject_truncation_and_short_batches() {
+    use policy::retained_session::{descriptor_batch, descriptor_header, descriptor_offset};
+    let end = descriptor_batch(0, 32);
+    let full = descriptor_batch(32, 32);
+    let short = descriptor_batch(31, 32);
+    let too_many = descriptor_batch(33, 32);
+    assert(end == Ok(None) && full == Ok(Some(true)) && short == Ok(Some(false)) && too_many.is_err());
+    let marker = descriptor_header(1, 1, false);
+    let wrong = descriptor_header(1, 2, false);
+    let cut = descriptor_header(1, 1, true);
+    let missing = descriptor_header(0, 1, false);
+    assert(marker && !wrong && !cut && !missing);
+    let advance = descriptor_offset(1, 33, 32, true, 32);
+    let incomplete = descriptor_offset(1, 32, 32, true, 0);
+    let overflow = descriptor_offset(1, 33, 32, true, usize::MAX);
+    assert(advance == Ok(Some(64usize)) && incomplete.is_err() && overflow.is_err());
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
+fn execution_receipts_must_cover_the_plan_with_one_encoded_process() {
+    let valid = policy::execution_error(true, 2, 2, Some("chrono-ci-executions/v2"));
+    let absent = policy::execution_error(true, 2, 2, None);
+    let missing = policy::execution_error(true, 1, 2, Some("chrono-ci-executions/v2"));
+    let extra = policy::execution_error(true, 3, 2, None);
+    let wrong_names = policy::execution_error(false, 2, 2, Some("chrono-ci-executions/v2"));
+    assert(valid.is_none());
+    assert(absent.is_some() && missing.is_some() && extra.is_some() && wrong_names.is_some());
+    let record = policy::receipt_error(false, true);
+    let duplicate = policy::receipt_error(true, true);
+    let missing_encoding = policy::receipt_error(false, false);
+    assert(record.is_none() && duplicate.is_some() && missing_encoding.is_some());
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -1360,8 +1675,34 @@ mod cli;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn terminal_status_and_request_limit_control_the_process_result() {
+    for (status, code) in [
+        (Status::Passed, 0),
+        (Status::Failed, 1),
+        (Status::Blocked, 1),
+        (Status::NotRequired, 0),
+    ] {
+        assert_eq!(cli::response_exit(status), code);
+    }
+    assert!(cli::request_bytes(vec![0; 1048576]).is_ok());
+    assert_eq!(
+        cli::request_bytes(vec![0; 1048577]),
+        Err("request too large")
+    );
+    assert!(matches!(
+        cli::command(2, "requirements-v1", "--full-evidence"),
+        cli::Command::Requirements(true)
+    ));
+    assert!(matches!(
+        cli::command(2, "requirements-v1", "--bad"),
+        cli::Command::Judge
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn help_selects_one_language_only_for_explicit_requests() {
-    use cli::help;
+    let help = |args: &[std::ffi::OsString]| cli::help_text(&cli::invocation(args));
     let en = help(&["--help".into()]).unwrap();
     assert_eq!(Some(en), help(&["--help".into(), "en".into()]));
     let zh = help(&["--help".into(), "zh-CN".into()]).unwrap();

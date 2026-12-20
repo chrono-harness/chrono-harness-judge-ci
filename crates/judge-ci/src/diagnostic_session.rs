@@ -13,18 +13,38 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Reply {
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(rename_all = "snake_case"))]
+pub enum Reply<T> {
     Ready,
     Accepted,
     Write(String),
     Flush,
-    Finished(Vec<Value>),
+    Finished(Vec<T>),
+}
+
+pub enum Setup<T, E> { Ready, Failed(Vec<T>), Protocol(Option<E>) }
+
+pub fn setup<T,E>(reply: Result<Reply<T>,E>) -> (state: Setup<T,E>)
+    ensures state == match reply {
+        Ok(Reply::Ready) => Setup::Ready,
+        Ok(Reply::Finished(rows)) if rows.len() > 0 => Setup::Failed(rows),
+        Err(error) => Setup::Protocol(Some(error)),
+        _ => Setup::Protocol(None),
+    },
+{
+    match reply {
+        Ok(Reply::Ready) => Setup::Ready,
+        Ok(Reply::Finished(rows)) if diagnostic_exit(rows.len()) != 0 => Setup::Failed(rows),
+        Err(error) => Setup::Protocol(Some(error)),
+        _ => Setup::Protocol(None),
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 4b05c7548952a0bcc0d3f879217ae0a5697710fcb00bfbbb8827f6b24ee84981 Encode the error code and native diagnostic message as JSON.
 pub(super) fn failure(code: &str, message: impl Into<String>) -> Value {
     json!({"schema":"chrono-error/v1", "error":{
         "type":"chrono_judge_ci::diagnostic_session", "code":code,
@@ -41,13 +61,15 @@ struct Channel<I, O, W> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<I: Write, O: BufRead, W: Write> Channel<I, O, W> {
+    // verus-boundary ebd9a70f3fe9ceddbe5d9ed1ff49f424ba42318e21a51e533e06127a6d1ae963 Write and flush a serialized line on the diagnostics pipe.
     fn send(&mut self, value: impl Serialize) -> io::Result<()> {
         serde_json::to_writer(&mut self.input, &value)?;
         self.input.write_all(b"\n")?;
         self.input.flush()
     }
 
-    fn reply(&mut self) -> io::Result<Reply> {
+    // verus-boundary eeb4f943964f35f12a391aa98f80da0be64514492a42357bf6cd75a4703449dd Decode complete_line frames on the child pipe and acknowledge the native sink's writes and flushes.
+    fn reply(&mut self) -> io::Result<Reply<Value>> {
         let mut line = String::new();
         loop {
             line.clear();
@@ -75,6 +97,7 @@ impl<I: Write, O: BufRead, W: Write> Channel<I, O, W> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 9931307cbd90e66b97e9f56cc93d20b8ec2b1eff941b303e873e796e9d638af7 Spawn and reap the trace process, join its stderr reader, and report terminal_matches mismatches.
 pub(super) fn run<T>(
     root: &Path,
     program: &str,
@@ -130,6 +153,7 @@ pub(super) fn run<T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary edc4dbe057d2e49f37e2fe4001a6d27e2964b78084827cdf03b4c163239a12f3 Drive the tracing subscriber and pipe acknowledgments using setup for the handshake and diagnostic_exit for terminal records.
 fn session<I, O, W, T>(
     mut channel: Channel<I, O, W>,
     errors: &mut Vec<Value>,
@@ -140,9 +164,9 @@ where
     O: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
-    match channel.reply() {
-        Ok(Reply::Ready) => (),
-        Ok(Reply::Finished(records)) if !records.is_empty() => {
+    match setup(channel.reply()) {
+        Setup::Ready => (),
+        Setup::Failed(records) => {
             let message = records[0]["error"]["message"]
                 .as_str()
                 .unwrap_or("diagnostics setup failed")
@@ -150,9 +174,8 @@ where
             errors.extend(records);
             return (Err(message), Some(2));
         }
-        reply => {
-            let message = reply
-                .err()
+        Setup::Protocol(error) => {
+            let message = error
                 .map(|e| e.to_string())
                 .unwrap_or_else(|| "missing diagnostics ready reply".into());
             errors.push(failure("E_LOG_PROTOCOL", &message));
@@ -170,7 +193,9 @@ where
                 .send(json!({"event":event}))
                 .and_then(|()| match channel.reply()? {
                     Reply::Accepted => Ok(None),
-                    Reply::Finished(records) if !records.is_empty() => Ok(Some(records)),
+                    Reply::Finished(records) if diagnostic_exit(records.len()) != 0 => {
+                        Ok(Some(records))
+                    }
                     _ => Err(io::Error::other("missing tracing event acknowledgment")),
                 });
         }
@@ -190,7 +215,7 @@ where
     });
     let status = match finished {
         Ok(records) => {
-            let status = if records.is_empty() { 0 } else { 2 };
+            let status = diagnostic_exit(records.len());
             errors.extend(records);
             Some(status)
         }
@@ -204,7 +229,9 @@ where
 
 /// Forward lifecycle and trace events to the diagnostics executable selected by the host.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 8e7f5c18aaa8046d9b385bf4df6505b8f1188ba7220245fd3e9550ce5b2448d7 Resolve the working directory, run the native CLI logger and print its transport error.
 pub fn cli(run: impl FnOnce() -> u8) -> u8 {
+    // verus-boundary deea217481b7ddaab83fe53276eb3a9ba1e639cb6b9591b3f8cbd0aef01fb5d6 Resolve optional host logging, forward trace events and panic state through the child and compare terminal_matches.
     fn logged(root: &Path, run: impl FnOnce() -> u8) -> Result<u8, String> {
         match std::fs::symlink_metadata(root.join(".chrono-harness/logging.json")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(run()),
@@ -235,6 +262,7 @@ pub fn cli(run: impl FnOnce() -> u8) -> u8 {
             .map_err(|e| e.to_string())?;
         let mut response = BufReader::new(child.stdout.take().unwrap());
         let stream = BufWriter::new(child.stdin.take().unwrap());
+        // verus-boundary f2389b4d16e7444c1261abfb55389af7f73295354416210d142dc411586c7901 Serialize one CLI lifecycle event and flush the child pipe.
         fn send(stream: &mut impl Write, value: &Value) -> io::Result<()> {
             serde_json::to_writer(&mut *stream, value)?;
             stream.write_all(b"\n")?;
@@ -271,7 +299,7 @@ pub fn cli(run: impl FnOnce() -> u8) -> u8 {
         let code = result
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             .map_err(|e| e.to_string())?;
-        if status.code() != Some(i32::from(code)) {
+        if !terminal_matches(Some(i32::from(code)), status.code(), 0) {
             return Err(format!(
                 "diagnostics returned {status} for judge exit {code}"
             ));
@@ -294,9 +322,11 @@ pub(super) struct Stderr;
 #[cfg(not(verus_keep_ghost))]
 #[cfg(unix)]
 impl Write for Stderr {
+    // verus-boundary ca05c9defb0b13b33739fb93f27891ce0f8761d606f907baee27c082dee3bf46 Propagate the native stderr write count or OS error.
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         rustix::io::write(std::io::stderr(), bytes).map_err(Into::into)
     }
+    // verus-boundary 6001e7c4eb8693b533a294fb07255e0aed50ec18be27ecac63d16cfe866aae4f Expose the unbuffered stderr descriptor through std::io::Write.
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -304,6 +334,12 @@ impl Write for Stderr {
 
 use vstd::prelude::*;
 verus! {
+pub fn diagnostic_exit(records: usize) -> (code: i32)
+    ensures code == if records == 0 { 0i32 } else { 2i32 },
+{
+    if records == 0 { 0 } else { 2 }
+}
+
 pub fn terminal_matches(expected: Option<i32>, actual: Option<i32>, stderr_len: usize) -> (valid: bool)
     ensures valid == (expected.is_some() && actual == expected && stderr_len == 0),
 {

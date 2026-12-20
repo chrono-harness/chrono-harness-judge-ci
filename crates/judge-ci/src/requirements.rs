@@ -48,6 +48,7 @@ enum Query {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2760d2bd09c42ced336c77b0b0795ed0f9b322cbfb2c694d493e729a087d29d5 Decode the requirements wire variant, invoke the registered provider, read_reports in provider order and bind profile, report path and admitted_report bytes before restoration.
 pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
     match decode::<Query>(input)? {
         Query::Schedule {
@@ -107,21 +108,20 @@ pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
                 Path::new(&context),
                 scope,
                 &|units| {
-                    let mut reports = Vec::new();
-                    for unit in units {
+                    let reports = read_reports(units, |unit| -> Result<_, String> {
                         let input = registered
                             .get(unit)
                             .ok_or("migration unit missing provider registration")?;
                         let raw = read_bounded(root, &input.report_path, limit)?;
-                        reports.push(FullReportInput {
+                        Ok(FullReportInput {
                             unit: unit.clone(),
                             path: input.report_path.clone(),
                             sha256: sha256(&raw),
                             runner_sha256: None,
                             judge_sha256: None,
                             artifacts: None,
-                        });
-                    }
+                        })
+                    })?;
                     Ok(FullManifest {
                         schema: "chrono-full-collection/v1".into(),
                         reports,
@@ -182,6 +182,62 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+#[verifier::prophetic]
+pub open spec fn read_succeeded<'a,T,R,E,F: Fn(&'a T) -> Result<R,E>>(read: &F, unit: &'a T) -> bool {
+    exists|row:R| (*read).ensures((unit,), Ok(row))
+}
+
+/// The first unreadable report prevents publication of the entire migration manifest.
+pub fn read_reports<'a,T,R,E,F: Fn(&'a T) -> Result<R,E>>(units: &'a [T], read: F)
+    -> (result: Result<Vec<R>, E>)
+    requires forall|i:int| 0 <= i < units.len() ==> read.requires((&units@[i],)),
+    ensures match result {
+        Ok(reports) => reports.len() == units.len() &&
+            forall|i:int| 0 <= i < units.len() ==> read.ensures((&units@[i],), Ok(reports@[i])),
+        Err(error) => exists|i:int| 0 <= i < units.len() && read.ensures((&units@[i],), Err(error)) &&
+            forall|j:int| 0 <= j < i ==> read_succeeded(&read, &units@[j]),
+    },
+{
+    let (reports, failure) = read_prefix(units, read);
+    match failure {
+        None => Ok(reports),
+        Some(error) => {
+            assert forall|j:int| 0 <= j < reports.len() implies read_succeeded(&read, &units@[j]) by {
+                assert(read.ensures((&units@[j],), Ok(reports@[j])));
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Both migration and collection stop at the first error. Collection also
+/// retains the verified prefix and uses its length to locate the rejected row.
+pub fn read_prefix<'a,T,R,E,F: Fn(&'a T) -> Result<R,E>>(units: &'a [T], read: F)
+    -> (out: (Vec<R>, Option<E>))
+    requires forall|i:int| 0 <= i < units.len() ==> read.requires((&units@[i],)),
+    ensures out.0.len() <= units.len(),
+        forall|i:int| 0 <= i < out.0.len() ==> read.ensures((&units@[i],), Ok(out.0@[i])),
+        match out.1 {
+            None => out.0.len() == units.len(),
+            Some(error) => out.0.len() < units.len() && read.ensures((&units@[out.0.len() as int],), Err(error)),
+        },
+{
+    let mut reports = Vec::new();
+    while reports.len() < units.len()
+        invariant reports.len() <= units.len(),
+            forall|i:int| 0 <= i < units.len() ==> read.requires((&units@[i],)),
+            forall|i:int| 0 <= i < reports.len() ==> read.ensures((&units@[i],), Ok(reports@[i])),
+        decreases units.len() - reports.len(),
+    {
+        let index = reports.len();
+        match read(&units[index]) {
+            Ok(row) => reports.push(row),
+            Err(error) => return (reports, Some(error)),
+        }
+    }
+    (reports, None)
+}
+
 /// Identifies the exact profile before its bytes can be decoded.
 pub fn profile_matches(observed: &str, declared: &str) -> (ok: bool)
     ensures ok == (observed@ == declared@),

@@ -232,6 +232,7 @@ pub(super) struct Receipt {
 pub(crate) mod timeout_wire {
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    // verus-boundary c2abc40338addf353b4b0faaa44be16ae763d78f3879375b1ec3712fa0e10ee9 Write a Serde integer or decimal string as selected by decimal_timeout.
     pub fn serialize<S: Serializer>(seconds: &u64, s: S) -> Result<S::Ok, S::Error> {
         if !super::decimal_timeout(*seconds) {
             s.serialize_u64(*seconds)
@@ -240,6 +241,7 @@ pub(crate) mod timeout_wire {
         }
     }
 
+    // verus-boundary c16b300697eb6249254ff8a70616a78c4716931e19d8572e3c1551438d2ddda0 Serialize the native process record using decimal_timeout for large timeouts.
     pub fn observation<S: Serializer>(
         process: &crate::route_wire::ProcessResult,
         s: S,
@@ -262,11 +264,13 @@ pub(crate) mod timeout_wire {
         #[derive(Deserialize)]
         struct Wrapped(#[serde(deserialize_with = "super::deserialize")] u64);
 
+        // verus-boundary 9187af3605138b352b009dcbf6eed2265705d1085de72fb31dfe709e15e5169c Decode a nullable Serde field through the same timeout wire parser.
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
             Ok(Option::<Wrapped>::deserialize(d)?.map(|wrapped| wrapped.0))
         }
     }
 
+    // verus-boundary ab00b4a745d0ff61af4e9cc495484ddb0af50ce1036d7a332d8145ffa9c58ed7 Parse a Serde number or string, checking decimal rendering with canonical_timeout.
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -279,7 +283,7 @@ pub(crate) mod timeout_wire {
             Timeout::Decimal(text) => text
                 .parse::<u64>()
                 .ok()
-                .filter(|n| super::decimal_timeout(*n) && n.to_string() == text)
+                .filter(|n| super::canonical_timeout(*n, &n.to_string(), &text))
                 .ok_or_else(|| D::Error::custom("invalid exact timeout")),
         }
     }
@@ -291,6 +295,12 @@ use vstd::prelude::verus;
 use vstd::prelude::*;
 
 verus! {
+pub fn canonical_timeout(n: u64, decimal: &str, supplied: &str) -> (ok: bool)
+    ensures ok == (n as int >= 9007199254740992 && decimal@ == supplied@),
+{
+    decimal_timeout(n) && decimal == supplied
+}
+
 /// Only JSON's interoperable integer range can use a number token on the v2 wire.
 pub fn decimal_timeout(seconds: u64) -> (use_text: bool)
     ensures use_text == (seconds as int >= 9007199254740992),

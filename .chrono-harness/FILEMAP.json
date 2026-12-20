@@ -309,8 +309,8 @@
     },
     {
       "path": ".chrono-harness/ci/roadmap.rs",
-      "owner": "host",
-      "surface": "product",
+      "owner": "judge-ci-tests",
+      "surface": "test",
       "cost": "unmeasured",
       "edges": [
         {
@@ -1281,10 +1281,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1306,10 +1302,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1331,10 +1323,6 @@
           {
             "path": "crates/judge-ci/src/verified_consumption.rs",
             "operation": "verify.ci-preparation"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_consumption.rs",
-            "operation": "verify.ci-preparation-tests"
           }
         ]
       }
@@ -1356,10 +1344,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1381,10 +1365,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1406,10 +1386,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1431,10 +1407,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1456,10 +1428,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1481,10 +1449,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1506,10 +1470,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1531,10 +1491,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1556,10 +1512,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1581,10 +1533,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1606,10 +1554,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1631,10 +1575,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1656,10 +1596,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1681,10 +1617,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1706,10 +1638,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1731,10 +1659,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1756,10 +1680,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1781,10 +1701,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1806,10 +1722,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1831,10 +1743,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1856,10 +1764,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1881,10 +1785,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1906,10 +1806,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -1931,10 +1827,6 @@
           {
             "path": "crates/judge-ci/src/verified_consumption.rs",
             "operation": "verify.ci-preparation"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_consumption.rs",
-            "operation": "verify.ci-preparation-tests"
           }
         ]
       }
@@ -1958,16 +1850,8 @@
             "operation": "verify.ci-collection"
           },
           {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
-          },
-          {
             "path": "crates/judge-ci/src/verified_consumption.rs",
             "operation": "verify.ci-preparation"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_consumption.rs",
-            "operation": "verify.ci-preparation-tests"
           }
         ]
       }
@@ -1989,10 +1873,6 @@
           {
             "path": "crates/judge-ci/src/verified_collection.rs",
             "operation": "verify.ci-collection"
-          },
-          {
-            "path": "crates/judge-ci-tests/tests/verified_collection.rs",
-            "operation": "verify.ci-collection-tests"
           }
         ]
       }
@@ -2046,6 +1926,16 @@
       "kind": "runtime-input",
       "from": "input:chrono-judge-registration",
       "to": "judge:registration"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "tool:chrono-judge-registration",
+      "to": "project:judge-ci-tests"
+    },
+    {
+      "kind": "runtime-input",
+      "from": "input:chrono-judge-registration",
+      "to": "project:judge-ci-tests"
     },
     {
       "kind": "runtime-input",
@@ -2446,6 +2336,7 @@
   "execution_plans": {
     "test:judge-ci-tests": {
       "operations": [
+        "validate.judge-ci-contracts",
         "prepare.admission-proof-directory",
         "verify.ci-collection",
         "verify.ci-collection-tests",
