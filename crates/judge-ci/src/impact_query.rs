@@ -12,6 +12,10 @@ use std::{
     path::Path,
 };
 
+/// Tree projections, impact closures and source plans can cover every path in a repository.
+#[cfg(not(verus_keep_ghost))]
+const IMPACT_OUTPUT_LIMIT: usize = 64 * 1024 * 1024;
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[cfg(not(verus_keep_ghost))]
@@ -144,7 +148,10 @@ impl<'a> Query<'a> {
             args: vec![operation.into()],
             env: self.env.clone(),
             timeout_seconds: self.timeout,
-            output_limit_bytes: self.limit,
+            output_limit_bytes: match operation {
+                "filemap-tree-view-v1" | "closure-v1" | "source-plan-v1" => IMPACT_OUTPUT_LIMIT,
+                _ => self.limit,
+            },
         };
         let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
         let (exit, stdout, stderr) = invoke(command, &input)?;
