@@ -6,6 +6,118 @@ use chrono_judge_ci::{codec, full_oid, verified_collection};
 use std::path::Path;
 
 #[cfg(not(verus_keep_ghost))]
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn unpack(value: &serde_json::Value) -> serde_json::Value {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    assert_eq!(value["schema"], "chrono-ci-evidence-zstd/v1");
+    let data = STANDARD.decode(value["base64"].as_str().unwrap()).unwrap();
+    let raw = zstd::bulk::decompress(&data, 16 * 1024 * 1024).unwrap();
+    assert_eq!(value["bytes"], raw.len());
+    assert_eq!(value["sha256"], digest(&raw));
+    serde_json::from_slice(&raw).unwrap()
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn compact_requirements_preserve_decisions_at_the_stdout_boundary() {
+    use chrono_judge_ci::originals::compact_requirements;
+    use serde_json::json;
+    let mut reply = json!({
+        "required_units":["test"],"global_selected":["test:one"],"changed_paths":["source"],
+        "selection_explanation":{"seed_causes":""},
+        "git_facts":{"processes":["observed".repeat(512)]},
+        "filemap_git_facts":{"processes":["captured".repeat(512)]}
+    });
+    let limit = 8 * 1024 * 1024;
+    let padding = limit - 1 - reply.to_string().len();
+    reply["selection_explanation"]["seed_causes"] = json!("x".repeat(padding));
+    let mut small = reply.clone();
+    compact_requirements(&mut small).unwrap();
+    assert_eq!(small, reply);
+    reply["selection_explanation"]["seed_causes"] = json!("x".repeat(padding + 1));
+    let mut large = reply.clone();
+    compact_requirements(&mut large).unwrap();
+    assert!(large.to_string().len() < limit);
+    let summaries = large
+        .as_object_mut()
+        .unwrap()
+        .remove("evidence_digests")
+        .unwrap();
+    for key in ["selection_explanation", "git_facts", "filemap_git_facts"] {
+        let raw = reply
+            .as_object_mut()
+            .unwrap()
+            .remove(key)
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            summaries[key],
+            json!({"bytes":raw.len(),"sha256":digest(raw.as_bytes())})
+        );
+    }
+    assert_eq!(large, reply);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn large_unit_and_collector_explanations_remain_recoverable_after_git_retention() {
+    use chrono_judge_ci::{
+        originals::{Original, encode_response},
+        wire::Request,
+    };
+    use serde_json::{Value, json};
+    let directory = ".chrono-harness/state/preparation/";
+    for scope in [
+        json!({"unit":"setup","kind":"unit"}),
+        json!({"manifest":"manifest","kind":"collect"}),
+    ] {
+        let request:Request=serde_json::from_value(json!({
+            "protocol":"chrono-ci-judge/v1","request_id":"run","host_root":"/host","config_path":"profile",
+            "config_sha256":"sha","base":"previous","candidate":"candidate","initial":false,"scope":scope,
+            "observations":{"git_facts_directory":directory,"git_facts_output_limit_bytes":1024,
+                "preparation":{"request":{}}}
+        })).unwrap();
+        let facts = json!({"processes":["git".repeat(1000)]});
+        let explanation = json!({"seed_causes":["a/long/path".repeat(5000)]});
+        let response = json!({
+            "protocol":"chrono-ci-judge/v1","request_id":"run","status":"failed",
+            "results":[{"id":"coverage","status":"failed","cause":"missing","exit_code":null}],
+            "evidence":{"git_facts":facts,"selection_explanation":explanation}
+        });
+        let bytes = encode_response(
+            &request,
+            serde_json::from_value(response.clone()).unwrap(),
+            |_, dir, text| {
+                assert_eq!(text, facts.to_string());
+                let sha256 = digest(text.as_bytes());
+                Ok(Original {
+                    path: format!("{dir}git-facts-{sha256}.json"),
+                    sha256,
+                })
+            },
+        )
+        .unwrap();
+        assert!(bytes.len() <= 1024);
+        let wire: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire["results"], response["results"]);
+        assert_eq!(wire["status"], response["status"]);
+        assert!(wire["evidence"]["git_facts_original"]["sha256"].is_string());
+        assert_eq!(
+            unpack(&wire["evidence"]["selection_explanation"]),
+            explanation
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn aggregate_impact_queries_have_separate_bounded_replies_in_both_schedulers() {
     use chrono_judge_ci::{impact_query::Query, observed::observed_frame};

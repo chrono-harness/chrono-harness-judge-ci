@@ -57,6 +57,47 @@ pub fn retain_git_facts(root: &Path, directory: &str, text: String) -> Result<Or
     crate::runtime_session::finish_reply(saved, storage.close())
 }
 
+/// Encode only ancillary evidence. Keep native CI decisions directly comparable.
+#[cfg(not(verus_keep_ghost))]
+fn compact_field(evidence: &mut Value, key: &str) -> Result<(), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let Some(value) = evidence.get_mut(key) else {
+        return Ok(());
+    };
+    let raw = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    if raw.len() < 1024 {
+        return Ok(());
+    }
+    let compressed = zstd::bulk::compress(&raw, 9).map_err(|e| e.to_string())?;
+    let encoded = json!({
+        "schema": "chrono-ci-evidence-zstd/v1",
+        "bytes": raw.len(),
+        "sha256": crate::files::sha256(&raw),
+        "base64": STANDARD.encode(compressed)
+    });
+    if encoded.to_string().len() < raw.len() {
+        *value = encoded;
+    }
+    Ok(())
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub fn compact_requirements(reply: &mut Value) -> Result<(), String> {
+    let size = serde_json::to_vec(reply).map_err(|e| e.to_string())?.len();
+    if needs_original(size as u64, 8 * 1024 * 1024) {
+        for key in ["selection_explanation", "git_facts", "filemap_git_facts"] {
+            if let Some(value) = reply.as_object_mut().and_then(|fields| fields.remove(key)) {
+                let raw = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+                reply["evidence_digests"][key] = json!({
+                    "bytes": raw.len(),
+                    "sha256": crate::files::sha256(&raw)
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Retain the exact Git observation only when the complete inline response would exceed stdout.
 #[cfg(not(verus_keep_ghost))]
 pub fn encode_response(
@@ -87,6 +128,10 @@ pub fn encode_response(
                 return Err("retained Git facts identity mismatch".into());
             }
             response.evidence["git_facts_original"] = json!(saved);
+            bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+        }
+        if needs_original(bytes.len() as u64, limit) {
+            compact_field(&mut response.evidence, "selection_explanation")?;
             bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         }
     }

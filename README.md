@@ -25,6 +25,10 @@ Run `chrono-judge-ci requirements-v1` from the checked Git host’s root. Send o
 | `full-collect` | base, candidate, context, scope | full collection requirements and Git observations, reading registered transition reports as needed |
 | `unit-originals` | profile_sha256, unit, report, transport | unit and report_sha256 after original verification |
 
+When the complete reply including its newline exceeds 8 MiB, the default query keeps the decisions and paths. It replaces `selection_explanation`, `git_facts` and `filemap_git_facts` where present with `evidence_digests` entries keyed by field name. Each gives `bytes` and `sha256` of the compact JSON value. Use `requirements-v1 --full-evidence` to request inline observations for that invocation. A later query observes new processes. The decision fields themselves must fit the caller's budget.
+
+For a prepared verdict over the runner limit, the judge retains Git facts first. If still oversized, it may encode `evidence.selection_explanation` as `chrono-ci-evidence-zstd/v1`. Decode `base64` with standard Base64, then decompress Zstandard under a local size cap. Verify the original JSON byte count `bytes` and `sha256` before use. The runner still enforces its original limit.
+
 For `unit-originals`, supply the original publication `path` and `sha256` in `report`. Set `transport.source_directory` to the upload directory and `transport.directory` to the download directory. Reading the original report checks host limits, digests and preparation receipts.
 
 ## Investigate a failed collection

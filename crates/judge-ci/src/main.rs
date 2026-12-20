@@ -86,13 +86,19 @@ fn run() -> u8 {
                 Ok(bytes)
             }
         });
-    let query = std::env::args_os().skip(1).eq(["requirements-v1"]);
+    let detailed = std::env::args_os()
+        .skip(1)
+        .eq(["requirements-v1", "--full-evidence"]);
+    let query = detailed || std::env::args_os().skip(1).eq(["requirements-v1"]);
     let stdout = std::io::stdout();
     let mut output = std::io::BufWriter::new(stdout.lock());
     let result = input.and_then(|bytes| {
         if query {
             let root = std::env::current_dir().map_err(|e| e.to_string())?;
-            let response = chrono_judge_ci::requirements::query(&root, &bytes)?;
+            let mut response = chrono_judge_ci::requirements::query(&root, &bytes)?;
+            if !detailed {
+                chrono_judge_ci::originals::compact_requirements(&mut response)?;
+            }
             write_response(&mut output, &response)?;
             Ok(0)
         } else {
