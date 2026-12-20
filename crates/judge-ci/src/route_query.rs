@@ -303,6 +303,7 @@ pub(super) fn source_plan(
     query: &crate::impact_query::Query<'_>,
     program: &str,
     config: &str,
+    adoption: Option<Value>,
     previous: Option<SourceEndpoint<'_>>,
     candidate: SourceEndpoint<'_>,
     affected: &BTreeSet<String>,
@@ -313,14 +314,17 @@ pub(super) fn source_plan(
 ) -> Result<(), String> {
     let (binding, offset) = crate::source_observations::binding(facts)?;
     let git = offset.map(|_| json!({"config":config, "git_facts":binding}));
-    let reply = query.read(
-        program,
-        "source-plan-v1",
-        &json!({
-            "git":git, "previous":previous, "candidate":candidate, "affected":affected,
-            "methods":methods, "operations":operations
-        }),
-    )?;
+    let mut request = json!({
+        "git":git, "previous":previous, "candidate":candidate, "affected":affected,
+        "methods":methods, "operations":operations
+    });
+    if let Some(adoption) = adoption {
+        if previous.is_some() || offset.is_none() {
+            return Err("E_PLAN_BINDING: adoption requires a bound first registration".into());
+        }
+        request["adoption"] = adoption;
+    }
+    let reply = query.read(program, "source-plan-v1", &request)?;
     evidence.admit(
         previous.map(|e| e.commit),
         candidate.commit,

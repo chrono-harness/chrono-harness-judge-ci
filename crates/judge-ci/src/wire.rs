@@ -26,6 +26,18 @@ pub struct Request {
     pub initial: bool,
 }
 
+/// Only an admitted first registration has a Git base without a previous registry.
+#[cfg(not(verus_keep_ghost))]
+pub fn source_adoption(
+    bound: bool,
+    first: bool,
+    base: Option<&str>,
+    profile: &str,
+) -> Option<Value> {
+    base.filter(|_| bound && first)
+        .map(|base| serde_json::json!({"base":base, "profile":profile}))
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

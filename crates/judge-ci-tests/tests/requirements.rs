@@ -918,3 +918,20 @@ fn repair_preserves_raw_reservations_and_file_ownership_in_each_document() {
     repaired["files"].as_array_mut().unwrap().remove(0);
     assert!(registration_document_additions(root, repaired, &paths).is_err());
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_bound_first_registration_forwards_the_requested_base_and_profile() {
+    use chrono_judge_ci::wire::source_adoption;
+    let oid = "a".repeat(40);
+    let profile = ".chrono-harness/ci/check.json";
+    for bound in [true, false] {
+        for first in [true, false] {
+            assert_eq!(
+                source_adoption(bound, first, Some(&oid), profile),
+                (bound && first).then(|| serde_json::json!({"base":oid,"profile":profile}))
+            );
+            assert_eq!(source_adoption(bound, first, None, profile), None);
+        }
+    }
+}
