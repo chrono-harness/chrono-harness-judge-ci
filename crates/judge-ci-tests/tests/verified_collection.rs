@@ -584,6 +584,22 @@ fn only_ready_runs_the_session_and_migration_cannot_repeat() {
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn blocked_collection_does_not_start_and_unit_selection_is_preserved() {
+    use policy::request_wire::{Evaluation, Scope, evaluation};
+    let collect = Some(Scope::Collect { manifest: "manifest".to_string() });
+    expect(matches!(evaluation(&collect, 1), Evaluation::Reject));
+    expect(matches!(evaluation(&collect, 0), Evaluation::Collect(path) if path == "manifest"));
+    let unit = Some(Scope::Unit { unit: "chosen".to_string() });
+    expect(matches!(evaluation(&unit, 1), Evaluation::Execute { unit: Some(id), prepare: false } if id == "chosen"));
+    expect(matches!(evaluation(&None, 0), Evaluation::Execute { unit: None, prepare: true }));
+    expect(matches!(evaluation(&None, 2), Evaluation::Execute { unit: None, prepare: false }));
+    let mut rows = Vec::new();
+    expect(policy::diagnostic_status(&mut rows, 0).is_none());
+    expect(matches!(policy::diagnostic_status(&mut rows, 1), Some(Status::Failed)));
+    expect(rows.len() == 1);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn endpoint_and_failure_precedence() {
     use policy::{diagnostic_status::diagnostic_exit, git_terminal::endpoint_name,
         judge_request::failed_replacement, route_reply::adoption_allowed};

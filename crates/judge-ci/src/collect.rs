@@ -42,6 +42,32 @@ pub fn consume_inventory<T,E,F: FnOnce() -> Result<(),E>>(missing: &[T], inspect
     if missing.len() != 0 { None } else { Some(inspect()) }
 }
 
+pub fn bind_receipt<'a,T,E, A: FnOnce() -> Option<E>, B: FnOnce(&'a T) -> Result<(),E>>(
+    expanded: Result<&'a T,E>, replay: A, bind: B) -> (result: Result<(),E>)
+    requires expanded.is_ok() ==> replay.requires(()),
+        forall|r:&T| expanded == Ok(r) && replay.ensures((), None) ==> bind.requires((r,)),
+    ensures match expanded {
+        Err(e) => result == Err(e),
+        Ok(receipt) => (replay.ensures((), None) && bind.ensures((receipt,), result))
+            || (result matches Err(e) && replay.ensures((), Some(e))),
+    },
+{
+    let receipt = match expanded { Err(e) => return Err(e), Ok(r) => r };
+    if let Some(error) = replay() { return Err(error); }
+    bind(receipt)
+}
+
+pub fn same_execution_plan<A: FnOnce() -> bool, B: FnOnce() -> bool>(scheduling: bool, selected: A, ordered: B)
+    -> (ok: bool)
+    requires scheduling ==> selected.requires(()),
+        scheduling && selected.ensures((), true) ==> ordered.requires(()),
+    ensures if !scheduling { !ok } else {
+        (!ok && selected.ensures((), false)) || (selected.ensures((), true) && ordered.ensures((), ok))
+    },
+{
+    scheduling && selected() && ordered()
+}
+
 pub fn preparation_error(prepared: bool, transported: bool, separate_response: bool, retained: bool)
     -> (error: Option<&'static str>)
     ensures error == if !prepared && transported { Some("native short report missing original preparation") }
@@ -1020,10 +1046,11 @@ fn collect_checked(
             execute: &snapshot.execute,
         }
         .ordered(&req.host_root, &routes, Some(&plan.binding))?;
-        if plan.scheduling != snapshot.scheduling
-            || object!(chosen) != object!(plan.selected)
-            || object!(operations) != object!(plan.operations)
-        {
+        if !same_execution_plan(
+            plan.scheduling == snapshot.scheduling,
+            || object!(chosen) == object!(plan.selected),
+            || object!(operations) == object!(plan.operations),
+        ) {
             return Err(
                 "unit execution plan differs from registered operations/order/bounds".into(),
             );
@@ -1135,24 +1162,23 @@ fn collect_checked(
         let mut checks =
             super::route_query::check_receipts(&req.host_root, &routes, &plan, supplied)?;
         for ((operation, row), receipt) in operations.iter().zip(executed).zip(receipts) {
-            let receipt = receipt?;
-            if let Some(error) = checks.remove(&operation.method.operation).flatten() {
-                return Err(error);
-            }
-            binding.check(
-                "passed",
-                operation.method.operation.as_str(),
-                Some(&receipt),
+            bind_receipt(
+                receipt.as_ref().map_err(Clone::clone),
+                || checks.remove(&operation.method.operation).flatten(),
+                |receipt| {
+                    binding.check("passed", operation.method.operation.as_str(), Some(receipt))?;
+                    if !verified_collection::operation_accepted(
+                        &unit_results,
+                        &operation.method.operation,
+                        row["operation"].as_str(),
+                        receipt.process.exit_code,
+                        receipt.process.failure.is_some(),
+                    ) {
+                        return Err("unit operation original evidence failed or disagrees".into());
+                    }
+                    Ok(())
+                },
             )?;
-            if !verified_collection::operation_accepted(
-                &unit_results,
-                &operation.method.operation,
-                row["operation"].as_str(),
-                receipt.process.exit_code,
-                receipt.process.failure.is_some(),
-            ) {
-                return Err("unit operation original evidence failed or disagrees".into());
-            }
         }
         // Successful replacement markers are not emitted by the scoped producer.
         if !verified_collection::coverage_accepted(&unit_results, &expected_ids, &not_required_ids)
@@ -1180,9 +1206,7 @@ fn collect_checked(
     ) {
         Ok(verified) => verified,
         Err((cause, diagnostics)) => {
-            let (status, mut failures) = verified_collection::inventory_failure(cause);
-            // Replace the provisional inventory result, preserving completed unit checks.
-            failures.extend(results.into_iter().skip(1));
+            let (status, failures) = verified_collection::rejected_collection(results, cause);
             return Ok(Response {
                 protocol: units::scope_protocol(req).into(),
                 request_id: req.request_id.clone(),

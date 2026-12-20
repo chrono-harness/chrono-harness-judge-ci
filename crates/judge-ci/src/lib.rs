@@ -496,9 +496,7 @@ fn snapshot(
             .ok_or("expected FILEMAP project_edges array")?
             .extend(extra);
     }
-    if ![object!(1), object!(2)].contains(&fm["schema_version"])
-        || ![object!(1), object!(2)].contains(&pr["schema_version"])
-    {
+    if !registry_versions(fm["schema_version"].as_u64(), pr["schema_version"].as_u64()) {
         return Err("unsupported registry version".into());
     }
     let artifacts = if let Some(values) = &registration {
@@ -728,7 +726,7 @@ fn snapshot(
         nodes.insert(format!("file:{path}"));
     }
     for path in tree.keys() {
-        if !defer_missing_inventory && !files.contains_key(path) {
+        if !tracked_allowed(defer_missing_inventory, files.contains_key(path)) {
             return Err(format!("unregistered tracked path at {oid}: {path}"));
         }
         if p.is_declared_artifact(path) {
@@ -1116,7 +1114,7 @@ fn ci_impact(
         }
         for e in old.edges.symmetric_difference(&new.edges) {
             seeds.insert(e.from.clone());
-            if e.kind != "test-execution" {
+            if seed_target(&e.kind) {
                 seeds.insert(e.to.clone());
             }
         }
@@ -1152,7 +1150,7 @@ fn ci_impact(
             let tests: BTreeSet<String> =
                 query.read(registration, "scheduling-tests-v1", &object!(endpoints))?;
             for test in tests {
-                if !old.plans.contains_key(&test) && !new.plans.contains_key(&test) {
+                if !registered_test(old.plans.contains_key(&test), new.plans.contains_key(&test)) {
                     return Err("E_PLAN_BINDING: scheduling returned an unregistered test".into());
                 }
                 extras
@@ -1263,6 +1261,7 @@ pub fn judge(req: &Request) -> Response {
 /// Explicit sink adoption; the sealed host profile still selects diagnostics.
 /// Child streams and verdicts do not pass through this diagnostic sink.
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 943faa4d440817f11062eb2e72f648346376b9c68a7c6e60041ae097955b439e Bind the native diagnostic subscriber and Git session to evaluate, then publish inventory_failure and diagnostic_status results with the original JSON observations.
 pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
     req: &Request,
     sink: W,
@@ -1354,8 +1353,10 @@ pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
             .into_iter()
             .map(|message| diagnostic_session::failure("E_PROJECT_TRACE", message)),
     );
-    if !diagnostic_errors.is_empty() {
-        response.status = verified_collection::diagnostic_failure(&mut response.results);
+    if let Some(status) =
+        verified_collection::diagnostic_status(&mut response.results, diagnostic_errors.len())
+    {
+        response.status = status;
         response.evidence["diagnostic_errors"] = object!(diagnostic_errors);
     }
     response
@@ -1897,10 +1898,7 @@ fn inventory_profile(
     let bound = header["bound"]
         .as_bool()
         .ok_or("missing Git reader binding")?;
-    if p.facts_config.is_some() {
-        if !bound {
-            return Err("scoped v2 requires a bound full-v3 facts_config".into());
-        }
+    if require_facts(p.facts_config.is_some(), bound)? {
         reader.verify_config(root, &req.candidate)?;
     }
     verify_oid(reader, root, &req.candidate)?;
@@ -2071,13 +2069,19 @@ fn inventory_profile(
     if let Some(base_tree) = unregistered_base {
         // The candidate's file rows are being adopted for the first time.
         // Select the whole new inventory while reporting the actual Git delta.
-        if let Some(path) = base_tree.keys().find(|path| !new.tree.contains_key(*path)) {
-            return Err(format!(
-                "adoption has no previous registration for removed path: {path}"
-            ));
-        }
-        if let Some(path) = new.tree.keys().find(|path| !new.files.contains_key(*path)) {
-            return Err(format!("adoption candidate omits tracked file: {path}"));
+        match adoption_issue(
+            base_tree.keys().find(|path| !new.tree.contains_key(*path)),
+            || new.tree.keys().find(|path| !new.files.contains_key(*path)),
+        ) {
+            Some(AdoptionIssue::Removed(path)) => {
+                return Err(format!(
+                    "adoption has no previous registration for removed path: {path}"
+                ));
+            }
+            Some(AdoptionIssue::Missing(path)) => {
+                return Err(format!("adoption candidate omits tracked file: {path}"));
+            }
+            None => {}
         }
         paths = changed(&base_tree, &new.tree);
         selection_explanation["registration_adoption"] = object!({
@@ -2459,29 +2463,30 @@ fn evaluate(
         inventory_profile(req, reader, evidence, scope, true, true, profile)
     })?;
     let root = &req.host_root;
-    if let Some(Scope::Collect { manifest }) = &req.scope {
-        if !verified_collection::can_validate_selected_plan(&blocked) {
-            return Err(format!("blocked global obligations: {blocked:?}"));
+    let (unit, prepare) = match wire::evaluation(&req.scope, blocked.len()) {
+        wire::Evaluation::Reject => return Err(format!("blocked global obligations: {blocked:?}")),
+        wire::Evaluation::Execute { unit, prepare } => (unit, prepare),
+        wire::Evaluation::Collect(manifest) => {
+            let mut response = collect::collect(
+                req,
+                reader,
+                manifest,
+                &config,
+                &new,
+                &global_selected,
+                &methods,
+                &declarations,
+                &environment_policy,
+            )?;
+            clean(reader, root, &req.candidate, &p)?;
+            response.evidence["changed_paths"] = object!(paths);
+            response.evidence["selection_explanation"] = selection_explanation;
+            response.evidence["removed"] = object!(removed);
+            response.evidence["retirement_context"] = retirement_context;
+            return Ok(response);
         }
-        let mut response = collect::collect(
-            req,
-            reader,
-            manifest,
-            &config,
-            &new,
-            &global_selected,
-            &methods,
-            &declarations,
-            &environment_policy,
-        )?;
-        clean(reader, root, &req.candidate, &p)?;
-        response.evidence["changed_paths"] = object!(paths);
-        response.evidence["selection_explanation"] = selection_explanation;
-        response.evidence["removed"] = object!(removed);
-        response.evidence["retirement_context"] = retirement_context;
-        return Ok(response);
-    }
-    if let Some(Scope::Unit { unit }) = &req.scope {
+    };
+    if let Some(unit) = unit {
         selected = units::selection(
             root,
             p.units.as_ref().ok_or("unit profile missing assignments")?,
@@ -2489,7 +2494,7 @@ fn evaluate(
             unit,
         )?;
     }
-    let plan = if verified_collection::can_validate_selected_plan(&blocked) {
+    let plan = if prepare {
         Some(prepare_plan(
             req,
             &config,
@@ -2620,20 +2625,14 @@ fn evaluate(
             exit_code: None,
         });
     }
-    if let Err(e) = tracing::info_span!("ci.phase", phase = "post_snapshot").in_scope(|| {
+    let checked = tracing::info_span!("ci.phase", phase = "post_snapshot").in_scope(|| {
         tracing::info!(
             event_id = "ci.phase_started",
             "validating post-execution snapshot"
         );
         clean(reader, root, &req.candidate, &p)
-    }) {
-        results.push(CheckResult {
-            id: "ci.post-snapshot".into(),
-            status: Status::Failed,
-            cause: e,
-            exit_code: None,
-        })
-    }
+    });
+    verified_collection::post_snapshot(&mut results, checked);
     let mut response = Response {
         protocol: units::scope_protocol(req).into(),
         request_id: req.request_id.clone(),
@@ -2654,6 +2653,54 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+pub fn registry_versions(filemap: Option<u64>, projects: Option<u64>) -> (ok: bool)
+    ensures ok == ((filemap == Some(1u64) || filemap == Some(2u64))
+        && (projects == Some(1u64) || projects == Some(2u64))),
+{
+    matches!(filemap, Some(1) | Some(2)) && matches!(projects, Some(1) | Some(2))
+}
+
+pub fn tracked_allowed(defer: bool, present: bool) -> (ok: bool)
+    ensures ok == (defer || present),
+{
+    defer || present
+}
+
+pub fn registered_test(before: bool, after: bool) -> (valid: bool)
+    ensures valid == (before || after),
+{
+    before || after
+}
+
+pub fn seed_target(kind: &str) -> (seed: bool)
+    ensures seed == (kind@ != "test-execution"@),
+{
+    kind != "test-execution"
+}
+
+pub fn require_facts(configured: bool, bound: bool) -> (verify: Result<bool,&'static str>)
+    ensures verify == if configured && !bound { Err("scoped v2 requires a bound full-v3 facts_config") }
+        else { Ok(configured) },
+{
+    if configured && !bound { Err("scoped v2 requires a bound full-v3 facts_config") }
+    else { Ok(configured) }
+}
+
+pub enum AdoptionIssue<T> { Removed(T), Missing(T) }
+
+pub fn adoption_issue<T,F: FnOnce() -> Option<T>>(removed: Option<T>, missing: F)
+    -> (issue: Option<AdoptionIssue<T>>)
+    requires removed.is_none() ==> missing.requires(()),
+    ensures match issue {
+        Some(AdoptionIssue::Removed(path)) => removed == Some(path),
+        Some(AdoptionIssue::Missing(path)) => removed.is_none() && missing.ensures((), Some(path)),
+        None => removed.is_none() && missing.ensures((), None),
+    },
+{
+    if let Some(path) = removed { return Some(AdoptionIssue::Removed(path)); }
+    match missing() { Some(path) => Some(AdoptionIssue::Missing(path)), None => None }
+}
+
 pub fn endpoint_change<'a,T, F: FnOnce(&'a T, &'a T) -> bool>(before: Option<&'a T>, after: Option<&'a T>, same: F)
     -> (changed: bool)
     requires match (before,after) { (Some(a),Some(b)) => same.requires((a,b)), _ => true },

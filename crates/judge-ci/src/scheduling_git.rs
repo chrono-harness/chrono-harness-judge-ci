@@ -105,6 +105,7 @@ pub(crate) struct FilemapReservations {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 1cd981090e49784b2611502a1bce5c44394d0fe74d39a6f341f7507ed6c7979e Invoke the registered JSON projection and resolve native origin pointers and tree entries through projected_origins and valid_origin.
 pub(crate) fn project_filemap(
     path: &str,
     projects_path: &str,
@@ -126,13 +127,10 @@ pub(crate) fn project_filemap(
     let modes: BTreeMap<_, _> = tree.iter().map(|(path, (mode, _))| (path, mode)).collect();
     input["tree"] = json!(modes);
     let mut view = read("filemap-tree-view-v1", &input)?;
-    if view.filemap.get("reserved_files").is_some() {
-        return Err("E_FILEMAP_RESERVATION: tree view did not consume reserved_files".into());
-    }
-    let origins = view
-        .file_origins
-        .take()
-        .ok_or("E_FILEMAP_RESERVATION: missing file origins")?;
+    let origins = projected_origins(
+        view.filemap.get("reserved_files").is_some(),
+        view.file_origins.take(),
+    )?;
     let mut paths = BTreeSet::new();
     for (file, origin) in origins {
         if let Some(index) = origin.pointer.strip_prefix("/reserved_files/") {
@@ -295,6 +293,7 @@ pub(crate) fn read(
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 2488ed2f98a5171700e0d1b87b2c176116f2625c62cfbfc325e3cf0dd382f129 Exchange runner frames over paired streams using reservation_tree for conditional inventory reads and terminal_error to admit the final observation.
 pub(crate) fn collect(
     mut input: impl Write,
     mut output: impl BufRead,
@@ -330,27 +329,25 @@ pub(crate) fn collect(
     };
     let previous: Snapshot = snapshot("base")?;
     let candidate: Snapshot = snapshot("candidate")?;
-    let mut reserved_tree = |side: &str,
-                             snapshot: &Snapshot|
-     -> Result<Option<InventoryTree>, String> {
-        let config = snapshot
-            .values
-            .get(&snapshot.effective_path)
-            .ok_or("missing effective registration config")?;
-        let reserved = config["registries"]["filemap"]
-            .as_str()
-            .and_then(|path| snapshot.values.get(path))
-            .is_some_and(|root| root.get("reserved_files").is_some());
-        if !reserved {
-            return Ok(None);
-        }
+    let mut reserved_tree =
+        |side: &str, snapshot: &Snapshot| -> Result<Option<InventoryTree>, String> {
+            let config = snapshot
+                .values
+                .get(&snapshot.effective_path)
+                .ok_or("missing effective registration config")?;
+            let reserved = config["registries"]["filemap"]
+                .as_str()
+                .and_then(|path| snapshot.values.get(path))
+                .is_some_and(|root| root.get("reserved_files").is_some());
+            reservation_tree(reserved, || {
         let entries: BTreeMap<String, Entry> = exchange(
             &mut input,
             &mut output,
             json!({"op":"tree-entries","endpoint":side,"retain_output_modes":side == "candidate"}),
         )?;
-        inventory(entries).map(Some)
-    };
+        inventory(entries)
+        }).transpose()
+        };
     let previous_tree = reserved_tree("base", &previous)?;
     let candidate_tree = reserved_tree("candidate", &candidate)?;
     exchange::<()>(&mut input, &mut output, verify)?;
@@ -626,6 +623,22 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub fn reservation_tree<T,E,F: FnOnce() -> Result<T,E>>(reserved: bool, read: F)
+    -> (tree: Option<Result<T,E>>)
+    requires reserved ==> read.requires(()),
+    ensures match tree { None => !reserved, Some(reply) => reserved && read.ensures((), reply) },
+{
+    if reserved { Some(read()) } else { None }
+}
+
+pub fn projected_origins<T>(unconsumed: bool, origins: Option<T>) -> (result: Result<T,&'static str>)
+    ensures result == if unconsumed { Err("E_FILEMAP_RESERVATION: tree view did not consume reserved_files") }
+        else { match origins { Some(values) => Ok(values), None => Err("E_FILEMAP_RESERVATION: missing file origins") } },
+{
+    if unconsumed { return Err("E_FILEMAP_RESERVATION: tree view did not consume reserved_files"); }
+    match origins { Some(values) => Ok(values), None => Err("E_FILEMAP_RESERVATION: missing file origins") }
+}
+
 pub fn regular_blob_mode(mode: &str) -> (ok: bool)
     ensures ok == (mode@ == "100644"@ || mode@ == "100755"@),
 {

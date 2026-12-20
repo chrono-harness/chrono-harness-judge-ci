@@ -181,8 +181,8 @@ pub mod request_wire;
 #[cfg(not(verus_keep_ghost))]
 pub mod request_wire {
     pub use crate::wire::{
-        Scope, adopted_base_matches, first_registration, initial_parent_allowed, request_header,
-        scope_matches, scoped_base,
+        Evaluation, Scope, adopted_base_matches, evaluation, first_registration,
+        initial_parent_allowed, request_header, scope_matches, scoped_base,
     };
 }
 #[cfg(verus_keep_ghost)]
@@ -436,6 +436,47 @@ pub fn inventory_failure(cause: String) -> (failure: (Status, Vec<CheckResult>))
     }];
     assert(report_failure(rows@));
     (Status::Failed, rows)
+}
+
+/// Replace the provisional inventory row without losing any completed units.
+pub fn rejected_collection(mut rows: Vec<CheckResult>, cause: String)
+    -> (response: (Status, Vec<CheckResult>))
+    ensures response.0 == Status::Failed, report_status(response.1@) == Status::Failed,
+        response.1.len() > 0, response.1@[0].id@ == "ci.inventory"@,
+        response.1@[0].cause == cause, response.1@[0].status == Status::Failed,
+        response.1.len() == if rows.len() == 0 { 1int } else { rows.len() as int },
+        forall|i:int| 1 <= i < rows.len() ==> response.1@[i] == rows@[i],
+{
+    let row = CheckResult { id: "ci.inventory".to_string(), status: Status::Failed, cause, exit_code: None };
+    if rows.len() == 0 { rows.push(row); }
+    else { rows.set(0, row); }
+    assert(rows@[0].status == Status::Failed);
+    assert(report_failure(rows@));
+    (Status::Failed, rows)
+}
+
+pub fn post_snapshot(rows: &mut Vec<CheckResult>, checked: Result<(),String>)
+    ensures match checked {
+        Ok(()) => final(rows)@ == old(rows)@,
+        Err(error) => final(rows).len() == old(rows).len() + 1 &&
+            final(rows)@.drop_last() == old(rows)@ && final(rows)@.last().status == Status::Failed &&
+            final(rows)@.last().id@ == "ci.post-snapshot"@ && final(rows)@.last().cause == error &&
+            report_status(final(rows)@) == Status::Failed,
+    },
+{
+    if let Err(error) = checked {
+        rows.push(CheckResult { id: "ci.post-snapshot".to_string(), status: Status::Failed, cause: error, exit_code: None });
+        assert(report_failure(rows@));
+    }
+}
+
+pub fn diagnostic_status(rows: &mut Vec<CheckResult>, errors: usize) -> (status: Option<Status>)
+    ensures if errors == 0 { status.is_none() && final(rows)@ == old(rows)@ }
+        else { status == Some(Status::Failed) && final(rows).len() == old(rows).len() + 1 &&
+            final(rows)@.drop_last() == old(rows)@ && report_status(final(rows)@) == Status::Failed },
+{
+    if errors == 0 { return None; }
+    Some(diagnostic_failure(rows))
 }
 
 /// 诊断失败追加原有列表，保全先前顺序、重复及全部字段，并产生失败终态。

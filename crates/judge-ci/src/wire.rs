@@ -73,6 +73,30 @@ pub enum Scope {
     Collect { manifest: String },
 }
 
+pub enum Evaluation<'a> {
+    Collect(&'a str),
+    Reject,
+    Execute { unit: Option<&'a str>, prepare: bool },
+}
+
+pub fn evaluation(scope: &Option<Scope>, blocked: usize) -> (route: Evaluation<'_>)
+    ensures match (scope, route) {
+        (Some(Scope::Collect { manifest }), Evaluation::Collect(path)) => blocked == 0 && path@ == manifest@,
+        (Some(Scope::Collect { .. }), Evaluation::Reject) => blocked > 0,
+        (Some(Scope::Unit { unit }), Evaluation::Execute { unit: Some(name), prepare }) =>
+            unit@ == name@ && prepare == (blocked == 0),
+        (None, Evaluation::Execute { unit: None, prepare }) => prepare == (blocked == 0),
+        _ => false,
+    },
+{
+    match scope {
+        Some(Scope::Collect { manifest }) => if blocked == 0 { Evaluation::Collect(manifest.as_str()) }
+            else { Evaluation::Reject },
+        Some(Scope::Unit { unit }) => Evaluation::Execute { unit: Some(unit.as_str()), prepare: blocked == 0 },
+        None => Evaluation::Execute { unit: None, prepare: blocked == 0 },
+    }
+}
+
 pub open spec fn scopes_equal(left: &Option<Scope>, right: &Option<Scope>) -> bool {
     match (left, right) {
         (None, None) => true,
