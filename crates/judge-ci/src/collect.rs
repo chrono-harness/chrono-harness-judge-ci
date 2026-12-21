@@ -44,7 +44,7 @@ pub fn consume_inventory<T,R,F: FnOnce() -> R>(missing: &[T], inspect: F)
         None => missing.len() > 0,
     },
 {
-    if missing.len() != 0 { None } else { Some(inspect()) }
+    if missing.len() == 0 { None } else { Some(inspect()) }
 }
 
 pub fn bind_receipt<'a,T,E, A: FnOnce() -> Option<E>, B: FnOnce(&'a T) -> Result<(),E>>(
