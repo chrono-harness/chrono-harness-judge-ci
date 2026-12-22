@@ -241,4 +241,23 @@ pub fn projection_matches(expected: (&str, &str, &str), actual: (&str, &str, &st
 {
     equal_text(expected.0, actual.0) && endpoints_match((expected.1, expected.2), (actual.1, actual.2))
 }
+
+/// A provider rejection may carry Git observations. Admit those before exposing the result.
+pub fn accept_transition<T,F:FnOnce()->Result<(),String>>(
+    expected:(&str,&str), actual:(&str,&str), result:Result<T,String>, record:F,
+) -> (out:Result<T,String>)
+    requires expected.0@ == actual.0@ && expected.1@ == actual.1@ ==> record.requires(()),
+    ensures if expected.0@ != actual.0@ || expected.1@ != actual.1@ {
+        out matches Err(e) && e@ == "E_PLAN_BINDING: registration returned different CI endpoints"@
+    } else {
+        (record.ensures((),Ok(())) && out == result)
+            || (out matches Err(e) && record.ensures((),Err(e)))
+    },
+{
+    if !endpoints_match(expected,actual) {
+        return Err("E_PLAN_BINDING: registration returned different CI endpoints".to_string());
+    }
+    record()?;
+    result
+}
 }

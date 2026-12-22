@@ -211,6 +211,39 @@ fn scheduling_rejects_profile_errors_in_input_order_before_querying_git() {
         }
     });
     let mut bad = config.clone();
+    let mut valid = config.clone();
+    valid["schema"] = json!("chrono-ci-check/v1");
+    valid["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("collection_limits");
+    reject(&valid, "expected full nonzero lowercase OID: abc");
+    let mut input: chrono_judge_ci::wire::Request = serde_json::from_value(json!({
+        "protocol":"chrono-ci-judge/v1", "request_id":"inventory", "host_root":root,
+        "config_path":"profile", "config_sha256":"wrong", "candidate":"abc", "initial":true
+    }))
+    .unwrap();
+    let stale = chrono_judge_ci::judge(&input);
+    assert_eq!(
+        stale.results[0].cause,
+        "config does not match candidate/request"
+    );
+    input.config_sha256 = digest(&fs::read(&path).unwrap());
+    let rejected = chrono_judge_ci::judge(&input);
+    assert_eq!(rejected.request_id, "inventory");
+    assert_eq!(
+        rejected.status,
+        verified_collection::result_types::Status::Failed
+    );
+    assert_eq!(rejected.results.len(), 1);
+    assert_eq!(rejected.results[0].id, "ci.inventory");
+    assert_eq!(
+        rejected.results[0].cause,
+        "expected full nonzero lowercase OID: abc"
+    );
+    assert_eq!(rejected.evidence["candidate"], "abc");
+    assert_eq!(rejected.evidence["executed"], json!([]));
+    assert_eq!(rejected.evidence["parity"], "unestablished");
     bad["policy"]["selection_evidence"] = json!(null);
     bad["policy"]["operation_timeout_seconds"] = json!(0);
     reject(&bad, "unsupported selection_evidence representation");
@@ -1400,6 +1433,18 @@ fn forward_registration_admits_only_complete_inventory_repairs() {
     };
     let repaired = check(&after_tree, &after).unwrap();
     assert_eq!(
+        check(&after_tree, &json!({})).unwrap_err(),
+        "missing/array field files"
+    );
+    assert_eq!(
+        check(&after_tree, &json!({"files":[{"path":7}]})).unwrap_err(),
+        "missing/string field path"
+    );
+    assert_eq!(
+        check(&after_tree, &json!({"files":[row(path),row(path)]})).unwrap_err(),
+        format!("duplicate FILEMAP path {path}")
+    );
+    assert_eq!(
         repaired,
         ["missing.en.md".to_owned(), "missing.zh.md".to_owned()].into()
     );
@@ -1523,6 +1568,11 @@ fn repair_preserves_raw_reservations_and_file_ownership_in_each_document() {
     let mut repaired = root.clone();
     repaired["files"].as_array_mut().unwrap().push(missing);
     assert!(registration_document_additions(root.clone(), repaired.clone(), &paths).is_ok());
+    let duplicate = json!({"files":[existing,existing],"reserved_files":["changed"]});
+    assert_eq!(
+        registration_document_additions(root.clone(), duplicate, &paths).unwrap_err(),
+        "duplicate file row"
+    );
     let mut changed_reservations = repaired.clone();
     changed_reservations["reserved_files"] = json!([{"prefix": "volume/"}]);
     assert!(registration_document_additions(root.clone(), changed_reservations, &paths).is_err());

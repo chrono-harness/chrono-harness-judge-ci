@@ -367,7 +367,7 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ede2c43e07b430c4cd60870f7f4149b07b985bc9dcb742c323064e61e04f2935 Read registered tool documents or native scoped tool declarations and reject duplicate map entries.
+// verus-boundary 0c363b9473cf4a1c2fceadeb879d9e764de087939838c2ad54bdb9c61ed89277 Load the endpoint registration or project local programs and use first_declaration for every registered tool.
 fn endpoint_tools(
     reader: &Reader,
     root: &Path,
@@ -388,7 +388,7 @@ fn endpoint_tools(
         for tool in array(config, "tools")? {
             let name = text(tool, "id")?;
             id(name)?;
-            if tools.insert(name.to_owned(), tool.clone()).is_some() {
+            if !first_declaration(&mut tools, name.to_owned(), tool.clone()) {
                 return Err(format!("duplicate registered tool {name}"));
             }
         }
@@ -483,7 +483,7 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f2b718f139ec6c33e6e55a0eafc1ee55575f04d3ed0e4703e8de464e3bbda9d9 Resolve the Git modes and FILEMAP rows for known_surface, tracked_allowed, link_action and regular_blob_mode.
+// verus-boundary c27b8e1389a2340082e6e128b4f4522c095c09b55efb65364904bf96091e5ac0 Resolve Git modes and FILEMAP rows for first_declaration, known_surface, tracked_issue, link_action and regular_blob_mode.
 fn read_file_rows(
     reader: &Reader,
     root: &Path,
@@ -506,17 +506,22 @@ fn read_file_rows(
             return Err(format!("unknown surface: {path}"));
         }
         text(f, "cost")?;
-        if files.insert(path.to_string(), f.clone()).is_some() {
+        if !first_declaration(&mut files, path.to_string(), f.clone()) {
             return Err(format!("duplicate FILEMAP path {path}"));
         }
         nodes.insert(format!("file:{path}"));
     }
     for path in tree.keys() {
-        if !tracked_allowed(defer_missing_inventory, files.contains_key(path)) {
-            return Err(format!("unregistered tracked path at {oid}: {path}"));
-        }
-        if p.is_declared_artifact(path) {
-            return Err(format!("tracked path overlaps artifact exemption: {path}"));
+        match tracked_issue(defer_missing_inventory, files.contains_key(path), || {
+            p.is_declared_artifact(path)
+        }) {
+            Some(TrackedIssue::Missing) => {
+                return Err(format!("unregistered tracked path at {oid}: {path}"));
+            }
+            Some(TrackedIssue::Artifact) => {
+                return Err(format!("tracked path overlaps artifact exemption: {path}"));
+            }
+            None => {}
         }
     }
     for (path, f) in &files {
@@ -558,7 +563,7 @@ fn read_file_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 616e6ba9ab731e6d8d06ed6103faa3e119260b582033a65d35ddc3a67eb1d40c Index the native project, script and tool maps and validate compiler contracts through the runner, action_tool_allowed, test_binding and bound_operation.
+// verus-boundary c296daa30ca58f519ee7c85220f20b7e966b90d4a1f5571403add0f653e26208 Index native JSON and query compiler contracts. Use first_declaration, owner_namespace, action_issue, test_binding and bound_operation for actions.
 fn read_operations(
     root: &Path,
     pr: &Value,
@@ -619,14 +624,10 @@ fn read_operations(
             if !owners.contains(name) {
                 return Err(format!("undeclared owner {name}"));
             }
-            if projects.insert(name.to_owned(), entry.clone()).is_some() {
+            if !first_declaration(&mut projects, name.to_owned(), entry.clone()) {
                 return Err(format!("duplicate project/script {name}"));
             }
-            let prefix = if pr["schema_version"] == 2 && collection == "scripts" {
-                "script"
-            } else {
-                "project"
-            };
+            let prefix = owner_namespace(pr["schema_version"] == 2, collection);
             owner_nodes.insert(name.to_owned(), format!("{prefix}:{name}"));
             nodes.insert(format!("script:{name}"));
             nodes.insert(format!("project:{name}"));
@@ -648,29 +649,31 @@ fn read_operations(
                 let operation = action.operation.as_str();
                 id(operation)?;
                 let tool = action.tool.as_str();
-                if !verified_collection::action_tool_allowed(
+                let argv = action.argv;
+                match verified_collection::action_issue(
                     registration.is_some(),
                     tools.contains_key(tool),
                     p.tools.contains_key(tool),
+                    &argv,
                 ) {
-                    return Err(format!("unknown tool {tool}"));
+                    Some(verified_collection::ActionIssue::Tool) => {
+                        return Err(format!("unknown tool {tool}"));
+                    }
+                    Some(verified_collection::ActionIssue::Argument) => {
+                        return Err(format!("invalid action {operation}"));
+                    }
+                    None => {}
                 }
-                let argv = action.argv;
-                if argv.iter().any(|s| s.contains('\0')) {
-                    return Err(format!("invalid action {operation}"));
-                }
-                if ops
-                    .insert(
-                        operation.to_string(),
-                        (
-                            name.to_string(),
-                            tool.to_string(),
-                            argv,
-                            action.output_contract,
-                        ),
-                    )
-                    .is_some()
-                {
+                if !first_declaration(
+                    &mut ops,
+                    operation.to_string(),
+                    (
+                        name.to_string(),
+                        tool.to_string(),
+                        argv,
+                        action.output_contract,
+                    ),
+                ) {
                     return Err(format!("duplicate operation {operation}"));
                 }
             }
@@ -697,7 +700,7 @@ fn read_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 035f48747cdb03ee4e1b577a64f6905b6d02d9c2f5fdc6a41b89662fdd96a442 Enumerate changed project and operation keys and the symmetric difference of native edge sets for endpoint_change and seed_target.
+// verus-boundary f19a70ea3da8f9a106df5d5c0b923d0e415f2054de11975560275dd511c93bcb Enumerate both endpoint registries and native edge differences for endpoint_change, carry_owners and seed_edge.
 fn seed_changes(
     old: &Snapshot,
     new: &Snapshot,
@@ -714,12 +717,10 @@ fn seed_changes(
                 .cloned(),
         );
     }
-    for p in changed(&old.projects, &new.projects) {
-        for snapshot in [old, new] {
-            if let Some(node) = snapshot.owner_nodes.get(&p) {
-                seeds.insert(node.clone());
-            }
-        }
+    let projects = changed(&old.projects, &new.projects);
+    let keys = projects.iter().collect::<Vec<_>>();
+    for snapshot in [old, new] {
+        carry_owners(seeds, &keys, &snapshot.owner_nodes);
     }
     for test in changed(&old.execute, &new.execute) {
         extras
@@ -743,15 +744,12 @@ fn seed_changes(
         }
     }
     for e in old.edges.symmetric_difference(&new.edges) {
-        seeds.insert(e.from.clone());
-        if seed_target(&e.kind) {
-            seeds.insert(e.to.clone());
-        }
+        seed_edge(seeds, &e.kind, &e.from, &e.to);
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7bfbd081ced9ba5cfae71ab93ebcf039a7c95d4d055a953447215335cd3caf02 Translate plan_change and changed_assignments results into evidence strings and resolve scheduling-tests-v1 responses through registered_test.
+// verus-boundary 2a6f80b93d326b08bd0f891692faf2371869751e2912809f99b989c40501c635 Translate plan_change and changed_assignments into reasons and send the admitted_plan scheduling query, checking registered_test.
 fn plan_changes(
     query: &Query<'_>,
     registration: &str,
@@ -778,7 +776,7 @@ fn plan_changes(
         );
         reasons.extend(change.into_iter().flatten().map(str::to_owned));
     }
-    if old.scheduling != new.scheduling {
+    let scheduling = admitted_plan(old.scheduling != new.scheduling, || {
         let endpoints = [old, new].map(|snapshot| {
             let operations: BTreeMap<_, _> = snapshot
                 .plans
@@ -787,8 +785,9 @@ fn plan_changes(
                 .collect();
             object!({"scheduling":snapshot.scheduling, "operations":operations})
         });
-        let tests: BTreeSet<String> =
-            query.read(registration, "scheduling-tests-v1", &object!(endpoints))?;
+        query.read::<BTreeSet<String>>(registration, "scheduling-tests-v1", &object!(endpoints))
+    });
+    if let Some(tests) = scheduling.transpose()? {
         for test in tests {
             if !registered_test(old.plans.contains_key(&test), new.plans.contains_key(&test)) {
                 return Err("E_PLAN_BINDING: scheduling returned an unregistered test".into());
@@ -817,7 +816,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 97632f8f24a76ffa0f71c6e3ee04c3dda654bbdaf176be92e35e583648bfb034 Assemble the native Git, FILEMAP and registration snapshots using project_units, registry_versions, use_startup, adoption_binding and filemap_plans before populating the checked node maps.
+// verus-boundary c1a83a235d32b45bc7cbbebec753bb01bdc4a7de08e0e389f2c03912f2f662a0 Project the fixed registry pair and query startup or execution bindings. Apply registry_versions, adoption_binding, filemap_plans and sole_binding before indexing.
 fn snapshot(
     reader: &Reader,
     root: &Path,
@@ -968,7 +967,7 @@ fn snapshot(
     let mut execute = BTreeMap::new();
     let mut test_owners = BTreeMap::new();
     for (test, bindings) in registered_tests {
-        let Ok([binding]) = <[_; 1]>::try_from(bindings) else {
+        let Some(binding) = sole_binding(bindings) else {
             return Err(format!("E_TEST_BINDING: duplicate test identity {test}"));
         };
         test_owners.insert(test.clone(), binding.owner);
@@ -1033,7 +1032,7 @@ fn snapshot(
     Ok(snapshot)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a98fb1af5bd3f4e8f023a089a457c952e8ba2975f084dc62990238111d05963e Read the native checkout and index flags and supply checkout_error with the untracked artifact lookup.
+// verus-boundary a3cc72458cca3d07f170efd37241bcbd8b3bb82c552ee08b755eb10e97c1c69c Supply checkout observations, index query and the untracked artifact search to checked_checkout.
 fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1049,20 +1048,24 @@ fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<()
         reason: String,
     }
     let checkout: Checkout = reader.checkout(root, &p.artifacts)?;
-    if !verified_collection::verified_text::equal_text(&checkout.head, candidate) {
-        return Err("checkout HEAD does not equal candidate".into());
-    }
-    let issue: Option<IndexIssue> = crate::runtime_session::Session::query(
-        root,
-        "judge-evidence-v1",
-        object!({"operation":"checkout-index-issue","flags":checkout.index_flags}),
-    )?;
-    match checkout_error(issue, checkout.tracked.len(), || {
-        checkout
-            .untracked
-            .into_iter()
-            .find(|path| !p.is_declared_artifact(path))
-    }) {
+    match checked_checkout(
+        &checkout.head,
+        candidate,
+        || {
+            crate::runtime_session::Session::query::<Option<IndexIssue>>(
+                root,
+                "judge-evidence-v1",
+                object!({"operation":"checkout-index-issue","flags":checkout.index_flags}),
+            )
+        },
+        checkout.tracked.len(),
+        || {
+            checkout
+                .untracked
+                .into_iter()
+                .find(|path| !p.is_declared_artifact(path))
+        },
+    )? {
         Some(CheckoutError::Index(issue)) => Err(format!(
             "unsupported index flags ({}): {}",
             issue.reason, issue.path
@@ -1085,7 +1088,7 @@ fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BT
 /// Existing declarations and file contents remain historical data; missing rows
 /// are not invented for the base. Their new candidate edges enter ordinary DELTA.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4457c30657196e66ba28d5ea7108a95a34f0a0967882a6c4a6fc132930668c1f Project native FILEMAP row sets and filesystem siblings for repair_file_allowed, repair_rows and repair_complete.
+// verus-boundary 1c344a166517f9b19ae1bc9ae0075b62ac3866f10f7b7536c03ff24521148c12 Project FILEMAP rows with first_declaration and native sibling paths for repair_file_allowed, repair_rows and repair_complete.
 pub fn forward_file_registration(
     base: &str,
     filemap_path: &str,
@@ -1098,7 +1101,7 @@ pub fn forward_file_registration(
         let mut rows = BTreeMap::new();
         for row in array(document, "files")? {
             let path = text(row, "path")?;
-            if rows.insert(path.to_owned(), row.clone()).is_some() {
+            if !first_declaration(&mut rows, path.to_owned(), row.clone()) {
                 return Err(format!("duplicate FILEMAP path {path}"));
             }
         }
@@ -1173,7 +1176,7 @@ pub fn forward_file_registration(
 }
 /// Check the actual document before projections consume reservations or expand configuration edges.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0a114c4040a684fd8bc8410f1660a8f0a18ff27e141ee7e26a583b48831902cc Extract the two JSON file arrays into ordered maps and supply their lookups to registration_conflict.
+// verus-boundary b19056d8efdb784e4b0cac1e665ec5d7c366f4a5f823c14f02864911486e9fc1 Extract the two JSON file arrays with first_declaration and supply their lookups to registration_conflict.
 pub fn registration_document_additions(
     mut before: Value,
     mut candidate: Value,
@@ -1191,7 +1194,7 @@ pub fn registration_document_additions(
         let mut by_path = BTreeMap::new();
         for row in rows {
             let path = text(&row, "path")?.to_owned();
-            if by_path.insert(path, row).is_some() {
+            if !first_declaration(&mut by_path, path, row) {
                 return Err("duplicate file row".into());
             }
         }
@@ -1240,7 +1243,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a1e5e7a499d84c2ca44c80c24d80ef49802d78225e8e5477f35a09b0d92799da Build ordered native seed and reason sets with seed_changes, plan_changes and extra_selection and decode the FILEMAP closure response.
+// verus-boundary 4c1ea86e5818fe83a798760f3bd6c4f2a5fbc72ed6e492a1a9d7fe07c45e4ef7 Project native tool and endpoint sets into extra_selection and registered_program, then apply closure_record, include_nodes and carry_owners to the FILEMAP reply.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1296,17 +1299,13 @@ fn ci_impact(
     let before = old.map(|s| &s.edges).unwrap_or(&empty);
     let seeds: Vec<_> = seeds.into_iter().map(|node| object!({"id":node,"node":node,"reference":node,"reason":"scoped CI path, registration or operation seed"})).collect();
     let replay = new.policy.selection_evidence.as_deref() == Some("reachable-graph/v1");
-    let program = new
-        .tools
-        .get("chrono-judge-filemap")
-        .map(|tool| {
-            tool["program"]
-                .as_str()
-                .filter(|path| !path.is_empty())
-                .ok_or("invalid registered chrono-judge-filemap program")
-        })
-        .transpose()?
-        .unwrap_or("chrono-judge-filemap");
+    let program = route_query::registered_program(
+        "chrono-judge-filemap",
+        new.tools
+            .get("chrono-judge-filemap")
+            .map(|tool| tool["program"].as_str()),
+    )
+    .ok_or("invalid registered chrono-judge-filemap program")?;
     let query = Query::scoped(root, &new.policy)?;
     let closure: impact_query::Reachability = query.read(
         program,
@@ -1315,26 +1314,25 @@ fn ci_impact(
             "base":before,"candidate":new.edges,"seeds":seeds,"reachable_only":replay
         }),
     )?;
-    let closure_evidence = if replay {
-        object!({"schema":"chrono-ci-reachability/v1","reached":closure.reached,"selected_tests":closure.selected_tests})
-    } else {
-        closure.closure.ok_or("missing full graph closure")?
-    };
+    let closure_evidence = closure_record(
+        replay,
+        closure.closure,
+        || object!({"schema":"chrono-ci-reachability/v1","reached":closure.reached,"selected_tests":closure.selected_tests}),
+    )?;
     let mut selected = closure.selected_tests;
-    selected.extend(extras.keys().cloned());
+    include_nodes(&mut selected, &extras.keys().collect::<Vec<_>>());
     let mut explanation = object!({"scope":"chrono-ci-check/v1-adapter","edges":closure.edges,"seed_causes":seeds,"closure":closure_evidence,"extra_selections":extras});
     if replay {
         explanation["representation"] = object!("reachable-graph/v1");
     }
     let mut affected = closure.reached;
     if old.is_none() {
-        affected.extend(new.owner_nodes.values().cloned());
+        include_nodes(&mut affected, &new.owner_nodes.values().collect::<Vec<_>>());
     }
-    // Direct plan/tool selections also carry their explicitly registered test owner.
-    affected.extend(
-        selected
-            .iter()
-            .filter_map(|test| new.test_owners.get(test).cloned()),
+    carry_owners(
+        &mut affected,
+        &selected.iter().collect::<Vec<_>>(),
+        &new.test_owners,
     );
     Ok((paths, selected, explanation, affected))
 }
@@ -1855,7 +1853,7 @@ fn inventory(
     )
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8ce9092865a424f886d00a2b2d43d74a0e488383c353bacc4b04e2e62b73dd3d Request a registered document check and compare the service's effective path with equal_text.
+// verus-boundary ea4856c5efc22c3839029888083a54efd0705e32afb2d755fa9b20d34691045c Decode the registration service's admitted path and check effective_registration.
 fn check_registration_documents(
     query: &Query<'_>,
     program: &str,
@@ -1868,10 +1866,7 @@ fn check_registration_documents(
         "check-documents-v1",
         &object!({"entry": entry, "documents": documents}),
     )?;
-    if !verified_collection::verified_text::equal_text(&admitted, effective) {
-        return Err("registration admitted a different effective configuration".into());
-    }
-    Ok(())
+    effective_registration(&admitted, effective).map_err(String::from)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1886,7 +1881,7 @@ struct TransitionReply<T> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<T> TransitionReply<T> {
-    // verus-boundary 5ba2094247f700019946483dc4303bfff1dc79cb1af14343b3057d705f6a55ed Deserialize a transition reply, check endpoints_match and record the native Git facts before returning the service result.
+    // verus-boundary 3eb0268a490ba4f104f039623954bced2bd47249b149ac7b21e6e23679d4549a Supply deserialized endpoints, Git evidence recording and the original service result to accept_transition.
     fn checked(
         self,
         evidence: &mut source_observations::GitEvidence,
@@ -1895,14 +1890,12 @@ impl<T> TransitionReply<T> {
         binding: &Value,
         offset: Option<usize>,
     ) -> Result<T, String> {
-        if !full_registration::endpoints_match(
+        full_registration::accept_transition(
             (previous, candidate),
             (&self.previous, &self.candidate),
-        ) {
-            return Err("E_PLAN_BINDING: registration returned different CI endpoints".into());
-        }
-        evidence.record(binding, offset, self.git_facts)?;
-        self.result
+            self.result,
+            || evidence.record(binding, offset, self.git_facts),
+        )
     }
 }
 
@@ -1943,8 +1936,9 @@ struct TestRetirement {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 06a7bd2063dd221628f64075a18aeaea300cd6d21bdc4107a00e3d0ac8504ed0 Read inherited OS variables and overlay the registered and local JSON environment maps in declaration order.
-fn registered_environment(
+#[doc(hidden)]
+// verus-boundary 643dd9a485176eaad964f7d5ae16227fc1ff9f98a67f9fa9b574f0d33a5fa7c8 Read inherited OS variables and overlay the registered and local JSON environment maps in declaration order.
+pub fn registered_environment(
     cfg: &Value,
     p: &Policy,
 ) -> Result<(BTreeMap<String, String>, Value), String> {
@@ -2200,7 +2194,7 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fd899c51687c032c03755e484c93c9ca66b550e1d0e900a1e51e403267ba23a3 Exchange check-invocation-v1 and ci-transition-v1 with registration_checks, missing_plans and retirement_binding. Pass the registered replacements to apply_retirement.
+// verus-boundary f50bdc5a8e5c96a8cf9d6b4122928b7d24e99599d7ae9cc648f6b33d9271d22e Send admit_registration requests and a native transition, then resolve missing_plans, retirement_binding and apply_retirement.
 fn registration_inputs(
     req: &Request,
     reader: &Reader,
@@ -2236,19 +2230,26 @@ fn registration_inputs(
                 .ok_or("missing candidate registration")?;
             let values = &identity.values;
             let cfg = &values[&identity.effective_path];
-            if registration_checks(cfg["schema_version"].as_u64(), false).1 {
-                check_registration_documents(
-                    query,
-                    program,
-                    config_path,
-                    &values,
-                    &identity.effective_path,
-                )?;
-                crate::runtime_session::Session::one::<()>(
-                    root,
-                    "check-invocation-v1",
-                    &object!({"mode":"scoped-request","request":req,"config":cfg,"admit_entry":admit_entry}),
-                )?;
+            if admit_registration(
+                cfg["schema_version"].as_u64(),
+                false,
+                || {
+                    check_registration_documents(
+                        query,
+                        program,
+                        config_path,
+                        values,
+                        &identity.effective_path,
+                    )
+                },
+                || {
+                    crate::runtime_session::Session::one::<()>(
+                        root,
+                        "check-invocation-v1",
+                        &object!({"mode":"scoped-request","request":req,"config":cfg,"admit_entry":admit_entry}),
+                    )
+                },
+            )? {
                 declarations = cfg["tools"].clone();
                 (environment, environment_policy) = registered_environment(cfg, p)?;
             }
@@ -2270,19 +2271,25 @@ fn registration_inputs(
         let b_config = b
             .get(&b_identity.effective_path)
             .ok_or("missing effective candidate registration config")?;
-        if registration_checks(b_config["schema_version"].as_u64(), true).0 {
-            check_registration_documents(
-                query,
-                program,
-                config_path,
-                &b,
-                &b_identity.effective_path,
-            )?;
-        }
-        crate::runtime_session::Session::one::<()>(
-            root,
-            "check-invocation-v1",
-            &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
+        admit_registration(
+            b_config["schema_version"].as_u64(),
+            true,
+            || {
+                check_registration_documents(
+                    query,
+                    program,
+                    config_path,
+                    b,
+                    &b_identity.effective_path,
+                )
+            },
+            || {
+                crate::runtime_session::Session::one::<()>(
+                    root,
+                    "check-invocation-v1",
+                    &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
+                )
+            },
         )?;
         (environment, environment_policy) = registered_environment(b_config, p)?;
         let retired: BTreeSet<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
@@ -2330,7 +2337,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 426e9e54ee45c4ac08fe4ca2d7f9558eeda24b2b51c2b1517fc60151bfaab744 Connect native Git and registration readers to require_facts, scoped_base, previous_snapshot, repaired_inventory and adoption_issue and route the remaining missing_plans diagnostics through can_validate_selected_plan.
+// verus-boundary 4fc15453641fcf373d294663c717de64aa6c4ea013b494c352860ae424a65581 Open Git and wire admit_candidate, scoped_base, repaired_inventory, adoption_issue and include_nodes to registrations, project pairs and source planning.
 fn inventory_profile(
     req: &Request,
     reader: &mut Reader,
@@ -2367,16 +2374,15 @@ fn inventory_profile(
     let bound = header["bound"]
         .as_bool()
         .ok_or("missing Git reader binding")?;
-    if require_facts(p.facts_config.is_some(), bound)? {
-        reader.verify_config(root, &req.candidate)?;
-    }
-    verify_oid(reader, root, &req.candidate)?;
-    if at(reader, root, &req.candidate, &req.config_path)? != bytes {
-        return Err("config does not match candidate/request".into());
-    }
-    if verify_checkout {
-        clean(reader, root, &req.candidate, &p)?;
-    }
+    admit_candidate(
+        p.facts_config.is_some(),
+        bound,
+        || reader.verify_config(root, &req.candidate),
+        || verify_oid(reader, root, &req.candidate),
+        || at(reader, root, &req.candidate, &req.config_path).map(|actual| actual == bytes),
+        verify_checkout,
+        || clean(reader, root, &req.candidate, &p),
+    )?;
     let candidate_tools = endpoint_tools(reader, root, &req.candidate, &p)?;
     let program =
         route_query::installed(root, &candidate_tools.tools, "chrono-judge-registration")?;
@@ -2469,7 +2475,10 @@ fn inventory_profile(
         &paths,
         &affected,
     )?;
-    selected.extend(consumption.required_tests.iter().cloned());
+    include_nodes(
+        &mut selected,
+        &consumption.required_tests.iter().collect::<Vec<_>>(),
+    );
     selection_explanation["causal_consumption"] = object!(consumption);
     if new.registry["schema_version"] == 2 {
         project_pairs::check(
@@ -2857,6 +2866,31 @@ pub open spec fn plan_exists<V>(plans: &std::collections::BTreeMap<String,V>, te
     exists|key:String| #[trigger] plans@.contains_key(key) && key@ == test@
 }
 
+/// Declaration tables are discarded on a duplicate. Never admit a repeated name.
+pub fn first_declaration<V>(table:&mut std::collections::BTreeMap<String,V>, name:String, value:V)
+    -> (fresh:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(table)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(table)),
+        fresh == !plan_exists(old(table),&name),
+        fresh ==> final(table)@ == old(table)@.insert(name,value),
+{
+    table.insert(name,value).is_none()
+}
+
+pub fn owner_namespace(v2:bool, collection:&str) -> (prefix:&'static str)
+    ensures prefix == if v2 && collection@ == "scripts"@ { "script" } else { "project" },
+{
+    if v2 && collection == "scripts" { "script" } else { "project" }
+}
+
+pub fn sole_binding<T>(mut rows:Vec<T>) -> (out:Option<T>)
+    ensures out == if rows.len() == 1 { Some(rows@[0]) } else { None },
+{
+    if rows.len() != 1 { return None; }
+    rows.pop()
+}
+
 /// Before retirement these are the transition obligations. Afterwards any
 /// remaining missing plan must block execution and collection.
 pub fn missing_plans<'a,V>(selected: &[&'a String], plans: &std::collections::BTreeMap<String,V>)
@@ -2898,6 +2932,35 @@ pub fn registration_checks(version: Option<u64>, transition: bool) -> (checks: (
 {
     let documents = version == Some(5u64);
     (documents, transition || documents)
+}
+
+pub fn effective_registration(admitted:&str, expected:&str) -> (out:Result<(),&'static str>)
+    ensures out == if admitted@ == expected@ { Ok(()) }
+        else { Err("registration admitted a different effective configuration") },
+{
+    if admitted != expected { return Err("registration admitted a different effective configuration"); }
+    Ok(())
+}
+
+/// Check v5 documents before invocation. A transition always requires invocation admission.
+pub fn admit_registration<E,D:FnOnce()->Result<(),E>,I:FnOnce()->Result<(),E>>(
+    version:Option<u64>, transition:bool, documents:D, invoke:I,
+) -> (out:Result<bool,E>)
+    requires version == Some(5u64) ==> documents.requires(()),
+        (if version == Some(5u64) { documents.ensures((),Ok(())) } else { transition })
+            ==> invoke.requires(()),
+    ensures if version != Some(5u64) && !transition { out == Ok(false) }
+        else { match out {
+            Ok(used) => used && (version != Some(5u64) || documents.ensures((),Ok(())))
+                && invoke.ensures((),Ok(())),
+            Err(e) => (version == Some(5u64) && documents.ensures((),Err(e)))
+                || ((version != Some(5u64) || documents.ensures((),Ok(()))) && invoke.ensures((),Err(e))),
+        } },
+{
+    let (check, needed) = registration_checks(version,transition);
+    if check { documents()?; }
+    if needed { invoke()?; }
+    Ok(needed)
 }
 
 pub enum Publication<T> { Absent, Original(T), Compact(T) }
@@ -2992,6 +3055,20 @@ pub fn tracked_allowed(defer: bool, present: bool) -> (ok: bool)
     defer || present
 }
 
+pub enum TrackedIssue { Missing, Artifact }
+
+/// Deferring a historical inventory hole never permits tracking a declared artifact.
+pub fn tracked_issue<F:FnOnce()->bool>(defer:bool, present:bool, artifact:F)
+    -> (out:Option<TrackedIssue>)
+    requires (defer || present) ==> artifact.requires(()),
+    ensures if !defer && !present { out == Some(TrackedIssue::Missing) }
+        else { (artifact.ensures((),true) && out == Some(TrackedIssue::Artifact))
+            || (artifact.ensures((),false) && out == None) },
+{
+    if !tracked_allowed(defer,present) { return Some(TrackedIssue::Missing); }
+    if artifact() { Some(TrackedIssue::Artifact) } else { None }
+}
+
 pub fn registered_test(before: bool, after: bool) -> (valid: bool)
     ensures valid == (before || after),
 {
@@ -3022,12 +3099,118 @@ pub fn seed_target(kind: &str) -> (seed: bool)
     kind != "test-execution"
 }
 
+/// A changed execution binding selects through its source, never by seeding the test itself.
+pub fn seed_edge(seeds:&mut std::collections::BTreeSet<String>, kind:&str, from:&String, to:&String)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(seeds)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        final(seeds).deep_view() == if kind@ == "test-execution"@ {
+            old(seeds).deep_view().insert(from@)
+        } else { old(seeds).deep_view().insert(from@).insert(to@) },
+{
+    seeds.insert(from.clone());
+    if seed_target(kind) { seeds.insert(to.clone()); }
+}
+
+/// Preserve all prior selections, including graph results that have no additional cause.
+pub fn include_nodes(selected:&mut std::collections::BTreeSet<String>, additions:&[&String])
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(selected)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(selected)),
+        forall|node:Seq<char>| #[trigger] final(selected).deep_view().contains(node) <==>
+            old(selected).deep_view().contains(node) ||
+            exists|i:int| 0 <= i < additions.len() && additions@[i]@ == node,
+{
+    let mut i = 0usize;
+    while i < additions.len()
+        invariant i <= additions.len(),
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(selected),
+            forall|node:Seq<char>| #[trigger] selected.deep_view().contains(node) <==>
+                old(selected).deep_view().contains(node) ||
+                exists|j:int| 0 <= j < i && additions@[j]@ == node,
+        decreases additions.len() - i,
+    {
+        selected.insert(additions[i].clone());
+        i += 1;
+    }
+}
+
+/// Project changes use both endpoints. Selected tests use the candidate's ownership map.
+pub fn carry_owners(affected:&mut std::collections::BTreeSet<String>, keys:&[&String],
+    owners:&std::collections::BTreeMap<String,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(affected)), vstd::std_specs::btree::btree_map_inv(owners),
+    ensures vstd::std_specs::btree::btree_set_inv(final(affected)),
+        forall|node:Seq<char>| #[trigger] final(affected).deep_view().contains(node) <==>
+            old(affected).deep_view().contains(node) ||
+            exists|i:int| 0 <= i < keys.len() && owners.deep_view().contains_pair(keys@[i]@,node),
+{
+    let mut i = 0usize;
+    while i < keys.len()
+        invariant i <= keys.len(),
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(affected), vstd::std_specs::btree::btree_map_inv(owners),
+            forall|node:Seq<char>| #[trigger] affected.deep_view().contains(node) <==>
+                old(affected).deep_view().contains(node) ||
+                exists|j:int| 0 <= j < i && owners.deep_view().contains_pair(keys@[j]@,node),
+        decreases keys.len() - i,
+    {
+        if let Some(owner) = owners.get(keys[i]) { affected.insert(owner.clone()); }
+        i += 1;
+    }
+}
+
+pub fn closure_record<T,F:FnOnce()->T>(replay:bool, full:Option<T>, reachable:F)
+    -> (out:Result<T,&'static str>)
+    requires replay ==> reachable.requires(()),
+    ensures if replay { out matches Ok(record) && reachable.ensures((),record) }
+        else { out == match full { Some(value) => Ok(value), None => Err("missing full graph closure") } },
+{
+    if replay { return Ok(reachable()); }
+    match full { Some(v) => Ok(v), None => Err("missing full graph closure") }
+}
+
 pub fn require_facts(configured: bool, bound: bool) -> (verify: Result<bool,&'static str>)
     ensures verify == if configured && !bound { Err("scoped v2 requires a bound full-v3 facts_config") }
         else { Ok(configured) },
 {
     if configured && !bound { Err("scoped v2 requires a bound full-v3 facts_config") }
     else { Ok(configured) }
+}
+
+/// Keep the candidate, sealed profile and optional checkout in their admission order.
+pub fn admit_candidate<C:FnOnce()->Result<(),String>,O:FnOnce()->Result<(),String>,
+    P:FnOnce()->Result<bool,String>,W:FnOnce()->Result<(),String>>(
+    configured:bool, bound:bool, config:C, oid:O, profile:P, check:bool, checkout:W,
+) -> (out:Result<(),String>)
+    requires configured && bound ==> config.requires(()),
+        (!configured || (bound && config.ensures((),Ok(())))) ==> oid.requires(()),
+        (!configured || (bound && config.ensures((),Ok(())))) && oid.ensures((),Ok(())) ==> profile.requires(()),
+        (!configured || (bound && config.ensures((),Ok(())))) && oid.ensures((),Ok(())) &&
+            profile.ensures((),Ok(true)) && check ==> checkout.requires(()),
+    ensures if configured && !bound {
+        out matches Err(e) && e@ == "scoped v2 requires a bound full-v3 facts_config"@
+    } else {
+        (configured && out.is_err() && config.ensures((),out)) ||
+        ((!configured || config.ensures((),Ok(()))) &&
+            ((out.is_err() && oid.ensures((),out)) ||
+            (oid.ensures((),Ok(())) && (
+                (out matches Err(e) && profile.ensures((),Err(e))) ||
+                (profile.ensures((),Ok(false)) && (out matches Err(e) && e@ == "config does not match candidate/request"@)) ||
+                (profile.ensures((),Ok(true)) && if check { checkout.ensures((),out) } else { out == Ok(()) })
+            ))))
+    },
+{
+    match require_facts(configured,bound) {
+        Err(e) => return Err(e.to_string()),
+        Ok(true) => config()?,
+        Ok(false) => {},
+    }
+    oid()?;
+    if !profile()? { return Err("config does not match candidate/request".to_string()); }
+    if check { checkout()?; }
+    Ok(())
 }
 
 pub enum AdoptionIssue<T> { Removed(T), Missing(T) }
@@ -3083,6 +3266,24 @@ pub fn registration_conflict<A: FnOnce() -> Option<String>, B: FnOnce() -> Optio
 }
 
 pub enum CheckoutError<T> { Index(T), Tracked, Unknown(String) }
+
+pub fn checked_checkout<T,I:FnOnce()->Result<Option<T>,String>,F:FnOnce()->Option<String>>(
+    head:&str, candidate:&str, index:I, tracked_count:usize, unknown:F,
+) -> (out:Result<Option<CheckoutError<T>>,String>)
+    requires head@ == candidate@ ==> index.requires(()),
+        head@ == candidate@ && tracked_count == 0 && index.ensures((),Ok(None)) ==> unknown.requires(()),
+    ensures if head@ != candidate@ { out matches Err(e) && e@ == "checkout HEAD does not equal candidate"@ }
+        else { match out {
+            Err(e) => index.ensures((),Err(e)),
+            Ok(Some(CheckoutError::Index(issue))) => index.ensures((),Ok(Some(issue))),
+            Ok(Some(CheckoutError::Tracked)) => index.ensures((),Ok(None)) && tracked_count > 0,
+            Ok(Some(CheckoutError::Unknown(path))) => index.ensures((),Ok(None)) && tracked_count == 0 && unknown.ensures((),Some(path)),
+            Ok(None) => index.ensures((),Ok(None)) && tracked_count == 0 && unknown.ensures((),None),
+        } },
+{
+    if head != candidate { return Err("checkout HEAD does not equal candidate".to_string()); }
+    Ok(checkout_error(index()?,tracked_count,unknown))
+}
 
 pub fn checkout_error<T,F: FnOnce() -> Option<String>>(issue: Option<T>, tracked_count: usize, unknown: F)
     -> (error: Option<CheckoutError<T>>)
