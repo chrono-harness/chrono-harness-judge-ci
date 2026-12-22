@@ -1134,6 +1134,18 @@
       ]
     },
     {
+      "path": "crates/judge-ci-tests/tests/support/receipt_host.rs",
+      "owner": "judge-ci-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:judge-ci-tests"
+        }
+      ]
+    },
+    {
       "path": "crates/judge-ci-tests/tests/project_pairs.rs",
       "owner": "judge-ci-tests",
       "surface": "test",

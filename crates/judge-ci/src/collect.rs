@@ -206,6 +206,21 @@ pub fn unique_declaration<F:Fn(usize)->bool>(count: usize, matches_id: F)
     found
 }
 
+/// Do not consult the routing service for an unbound producer or environment.
+pub fn unit_order<T,E:FnOnce()->Result<(),String>,O:FnOnce()->Result<T,String>>(
+    same_root:bool, environment:E, order:O,
+) -> (out:Result<T,String>)
+    requires same_root ==> environment.requires(()),
+        same_root && environment.ensures((),Ok(())) ==> order.requires(()),
+    ensures if !same_root { out matches Err(e) && e@ == "unit plan binding mismatch"@ }
+        else { (out matches Err(e) && environment.ensures((),Err(e))) ||
+            (environment.ensures((),Ok(())) && order.ensures((),out)) },
+{
+    if !same_root { return Err("unit plan binding mismatch".to_string()); }
+    environment()?;
+    order()
+}
+
 pub fn same_execution_plan<A: FnOnce() -> bool, B: FnOnce() -> bool>(scheduling: bool, selected: A, ordered: B)
     -> (ok: bool)
     requires scheduling ==> selected.requires(()),
@@ -1403,7 +1418,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary df5405de566cff995c8e7f4d82eb121f084133cf3ac71aecf5d16f705a09bfd6 Pass ordered plan names through outside for both partitions, bind native JSON to Partition and same_execution_plan, retain original_failure and serialize the collection verdict.
+// verus-boundary 743a7ee8a1ab2e07399444b755a1fd447a2742ac414f664a010b745d691434c9 Project report partitions, use unit_order to admit the plan root and environment before routing, and pass accepted operations to tool and receipt replay.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -1504,24 +1519,26 @@ fn collect_checked(
                 super::route_query::read(&req.host_root, &routes, operation, request)
             },
         )?;
-        if plan.root != original.host_root {
-            return Err("unit plan binding mismatch".into());
-        }
-        check_environment(environment_policy, &plan.environment)?;
         let super::route_query::Ordered {
             selected: chosen,
             operations,
-        } = super::route_query::Graph {
-            selected: &owned,
-            plans: &snapshot.plans,
-            methods,
-            execute: &snapshot.execute,
-        }
-        .ordered(
-            &req.host_root,
-            &routes,
-            Some(&plan.binding),
-            super::route_query::read,
+        } = unit_order(
+            plan.root == original.host_root,
+            || check_environment(environment_policy, &plan.environment),
+            || {
+                super::route_query::Graph {
+                    selected: &owned,
+                    plans: &snapshot.plans,
+                    methods,
+                    execute: &snapshot.execute,
+                }
+                .ordered(
+                    &req.host_root,
+                    &routes,
+                    Some(&plan.binding),
+                    super::route_query::read,
+                )
+            },
         )?;
         if !same_execution_plan(
             plan.scheduling == snapshot.scheduling,

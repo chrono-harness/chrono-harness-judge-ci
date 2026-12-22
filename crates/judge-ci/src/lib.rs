@@ -2172,7 +2172,7 @@ fn repaired_inventory(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c628e414c869fdcdb12c484d0c6fcb4be268984a21bc250b648ed66b5068dee4 Bind native outputs and pass operations through operation_result_with_sources and coverage_result. Supply retained and compact writers to publish_receipt.
+// verus-boundary 7cd21d273757ceb16c500405b40ec57f9d34a36085d7908f155700ddf0fde2e1 Bind each output and publish_rows in provider order with retained and compact storage callbacks selected by publish_receipt.
 fn replay_outputs(
     req: &Request,
     reader: &Reader,
@@ -2198,7 +2198,7 @@ fn replay_outputs(
         None
     };
     let report_limit = p.collection_limits.clone().unwrap_or_default().report_bytes;
-    for result in outcome.executed.iter().chain(&outcome.blocked) {
+    let replay = |result: &project_execution::Operation| {
         let row = verified_collection::operation_result_with_sources(
             result.operation.as_str(),
             result.status.as_str(),
@@ -2210,11 +2210,13 @@ fn replay_outputs(
                 result.receipt.as_ref(),
             ),
         );
-        results.push(verified_collection::coverage_result(
+        verified_collection::coverage_result(
             row,
             binding.requires_compiler_output(&result.operation),
-        ));
-        if let Some(published) = publish_receipt(
+        )
+    };
+    let publish = |result: &project_execution::Operation| {
+        publish_receipt(
             result.receipt.as_ref(),
             retained_results,
             |receipt| {
@@ -2234,10 +2236,10 @@ fn replay_outputs(
                     .call(object!({"operation":"compact-process","process":original["process"]}))?;
                 Ok(object!({"operation":result.operation,"receipt":original}))
             },
-        ) {
-            executed.push(published?);
-        }
-    }
+        )
+    };
+    publish_rows(&outcome.executed, results, executed, replay, publish)?;
+    publish_rows(&outcome.blocked, results, executed, replay, publish)?;
     if let Some(storage) = compact {
         storage.close()?;
     }
@@ -2744,7 +2746,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 070570d7ee028180093a4d257651ea669cbcb1ce1b5be95d4db94464804321a6 Dispatch native collection or execution via evaluation and admitted_plan, then serialize replay_outputs, failed_replacement, outside, post_snapshot and response_status.
+// verus-boundary 9ce318c1c60be3efbb73e6513808824b23ce54711ed305bd4118771b59767cf8 Use evaluation, admitted_plan and execute_and_replay to bind project responses to their exact plans before replacements, post_snapshot and response_status.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2849,26 +2851,32 @@ fn evaluate(
         })
     }
     if let Some(plan) = &plan {
-        let outcome = execute_plan(req, plan, &new.tools, &p, project_errors)?;
-        operation_state = outcome.operation_state.clone();
-        replay_outputs(
-            req,
-            reader,
+        let (state, tests) = execute_and_replay(
             plan,
-            &new,
-            &p,
-            &outcome,
-            retained_results,
-            &mut results,
-            &mut executed,
+            |ordered| execute_plan(req, ordered, &new.tools, &p, project_errors),
+            |ordered, outcome| {
+                replay_outputs(
+                    req,
+                    reader,
+                    ordered,
+                    &new,
+                    &p,
+                    &outcome,
+                    retained_results,
+                    &mut results,
+                    &mut executed,
+                )?;
+                Ok((outcome.operation_state, outcome.tests))
+            },
         )?;
+        operation_state = state;
         for (old, replacement) in removed
             .iter()
             .filter_map(|(old, to)| to.as_ref().map(|to| (old, to)))
         {
             if failed_replacement(
                 selected.contains(replacement),
-                outcome.tests.get(replacement).map(String::as_str),
+                tests.get(replacement).map(String::as_str),
             ) {
                 results.push(CheckResult {
                     id: format!("replacement:{old}"),
@@ -3041,6 +3049,76 @@ pub fn admit_registration<E,D:FnOnce()->Result<(),E>,I:FnOnce()->Result<(),E>>(
 }
 
 pub enum Publication<T> { Absent, Original(T), Compact(T) }
+
+/// Only replay the reply of this exact execution, against that same ordered plan.
+pub fn execute_and_replay<'a,P,O,T,F:FnOnce(&'a P)->Result<O,String>,
+    G:FnOnce(&'a P,O)->Result<T,String>>(plan:&'a P, execute:F, replay:G)
+    -> (out:Result<T,String>)
+    requires execute.requires((plan,)),
+        forall|o:O| execute.ensures((plan,),Ok(o)) ==> replay.requires((plan,o)),
+    ensures (out matches Err(e) && execute.ensures((plan,),Err(e))) ||
+        exists|o:O| execute.ensures((plan,),Ok(o)) && replay.ensures((plan,o),out),
+{
+    let outcome = execute(plan)?;
+    replay(plan,outcome)
+}
+
+/// A row without a receipt contributes a result but no published entry.
+#[verifier::prophetic]
+pub open spec fn published_prefix<'a,T:'a,V,F:Fn(&'a T)->Option<Result<V,String>>>(
+    rows:Seq<T>, count:nat, initial:Seq<V>, current:Seq<V>, publish:F,
+) -> bool
+    decreases count,
+{
+    if count == 0 { current == initial }
+    else {
+        (publish.ensures((&rows[count-1],),None)
+            && published_prefix(rows,(count-1) as nat,initial,current,publish))
+        || (current.len() > 0 && publish.ensures((&rows[count-1],),Some(Ok(current.last())))
+            && published_prefix(rows,(count-1) as nat,initial,current.drop_last(),publish))
+    }
+}
+
+/// Append in provider order. The failing row has a result but no published receipt.
+pub fn publish_rows<'a,T,R,V,F:Fn(&'a T)->R,G:Fn(&'a T)->Option<Result<V,String>>>(
+    rows:&'a [T], results:&mut Vec<R>, receipts:&mut Vec<V>, check:F, publish:G,
+) -> (out:Result<(),String>)
+    requires
+        forall|i:int| 0 <= i < rows.len() ==> check.requires((&rows@[i],)),
+        forall|i:int| 0 <= i < rows.len() ==> publish.requires((&rows@[i],)),
+    ensures
+        final(results)@.take(old(results)@.len() as int) == old(results)@,
+        forall|i:int| 0 <= i < final(results)@.len() - old(results)@.len() ==>
+            check.ensures((&rows@[i],),final(results)@[old(results)@.len()+i]),
+        match out {
+            Ok(()) => final(results)@.len() == old(results)@.len() + rows.len() &&
+                published_prefix(rows@,rows@.len(),old(receipts)@,final(receipts)@,publish),
+            Err(e) => exists|i:int| 0 <= i < rows.len() &&
+                final(results)@.len() == old(results)@.len() + i + 1 &&
+                published_prefix(rows@,i as nat,old(receipts)@,final(receipts)@,publish) &&
+                publish.ensures((&rows@[i],),Some(Err(e))),
+        },
+{
+    for i in 0..rows.len()
+        invariant
+            forall|j:int| 0 <= j < rows.len() ==> check.requires((&rows@[j],)),
+            forall|j:int| 0 <= j < rows.len() ==> publish.requires((&rows@[j],)),
+            results@.len() == old(results)@.len()+i,
+            results@.take(old(results)@.len() as int) == old(results)@,
+            forall|j:int| 0 <= j < i ==> check.ensures((&rows@[j],),results@[old(results)@.len()+j]),
+            published_prefix(rows@,i as nat,old(receipts)@,receipts@,publish),
+    {
+        results.push(check(&rows[i]));
+        assert(results@.take(old(results)@.len() as int) =~= old(results)@);
+        if let Some(entry) = publish(&rows[i]) {
+            let ghost prior = receipts@;
+            receipts.push(entry?);
+            assert(receipts@.drop_last() =~= prior);
+        }
+        assert(published_prefix(rows@,(i+1) as nat,old(receipts)@,receipts@,publish));
+    }
+    Ok(())
+}
 
 pub fn selected_report<T,F:FnOnce(T)->Result<String,String>>(scope:Option<T>, global:&str, query:F)
     -> (out:Result<String,String>)
