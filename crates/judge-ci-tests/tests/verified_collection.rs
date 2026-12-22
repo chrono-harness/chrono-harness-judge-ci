@@ -2268,7 +2268,12 @@ fn collected_stdout_and_inline_response_bind_the_original_before_plan_replay() {
     use policy::unit_admission::decode_unit_input;
     use serde_json::json;
     use sha2::{Digest, Sha256};
-    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let hash = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
     let mut config: CheckConfig =
         serde_json::from_str(include_str!("fixtures/unit-profile.json")).unwrap();
     config.judge.program = "tools/judge".into();
