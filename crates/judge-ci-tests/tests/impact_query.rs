@@ -1,7 +1,32 @@
+#![allow(unexpected_cfgs)]
+#[cfg(not(verus_keep_ghost))]
 use chrono_judge_ci::impact_query::Query;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+verus! {
+pub fn rejected_batch_does_not_displace_prior_observations(at:usize, first:u8, second:u8) {
+    use super::policy::git_rows::{next_insertion, record_external};
+    let mut rows = Vec::new();
+    let accepted = record_external(&mut rows,false,Some(first),true,Some(at));
+    assert(accepted.is_ok());
+    let rejected = record_external(&mut rows,false,Some(second),false,Some(at));
+    assert(rejected.is_err());
+    let later = record_external(&mut rows,false,Some(second),true,Some(at));
+    assert(later.is_ok());
+    let right = next_insertion(&mut rows);
+    let left = next_insertion(&mut rows);
+    assert(right == Some((at,second)) && left == Some((at,first)));
+    assert(rows@.len() == 0);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_child_result() {
     let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":4096}});
@@ -35,9 +60,11 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
     assert_eq!(run(Err("timeout".into())).unwrap_err(), "timeout");
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[path = "../../judge-ci/src/source_observations.rs"]
 mod source_observations;
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn source_plan_errors_are_ordered_and_only_bound_batches_are_inserted() {
     use source_observations::{GitEvidence, binding};
@@ -93,6 +120,7 @@ fn source_plan_errors_are_ordered_and_only_bound_batches_are_inserted() {
     assert_eq!(failed.finish(Value::Null), prefix);
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn source_rejection_retains_git_processes_between_the_two_caller_reads() {
     let binding = json!({"config_sha256":"fixed"});
@@ -133,6 +161,7 @@ fn source_rejection_retains_git_processes_between_the_two_caller_reads() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn separate_queries_at_the_same_position_keep_their_original_process_order() {
     let facts = json!({"config_sha256":"fixed","processes":["before"]});
