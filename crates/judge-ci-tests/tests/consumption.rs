@@ -445,6 +445,87 @@ fn preparation_requires_registered_invocation_and_early_verification() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn node_only_inputs_and_endpoint_specific_owners_reach_startup_evidence() {
+    let mut old = host();
+    let mut new = host();
+    // No direct path change. Each node has to select the chain by itself.
+    method(&mut old, "build.runner").owner = "project:old-runner".into();
+    method(&mut new, "build.runner").owner = "project:new-runner".into();
+    let evidence = "test:host-bootstrap-native-tests";
+    let run = |node: &str| {
+        consumption::validate_delta(Some(&old), &new, &BTreeSet::new(), &paths(&[node])).unwrap()
+    };
+    for name in [POLICY, UNITS, STARTUP, PREPARATION, CHECK, CORE, CACHE] {
+        let selected = run(&format!("file:{name}"));
+        assert_eq!(selected.checked, paths(&["runner-startup"]), "{name}");
+        assert_eq!(selected.required_tests, paths(&[evidence]));
+        let other = run(&format!("file:{name}.unrelated"));
+        assert_eq!(other.historical, paths(&["runner-startup"]));
+        assert!(other.required_tests.is_empty());
+    }
+    for node in ["project:old-runner", "project:new-runner", evidence] {
+        assert_eq!(run(node).required_tests, paths(&[evidence]), "{node}");
+    }
+    assert!(run("project:runner").checked.is_empty());
+    // No duplicate reference from a profile or preparation document on the
+    // historical side. Both ends of the historical data binding still matter.
+    old.documents.remove(CORE);
+    old.documents.remove(PREPARATION);
+    for (operation, owner) in [
+        ("host.bootstrap-verus", "script:old-producer"),
+        ("host.verus-extract-shared", "script:old-consumer"),
+    ] {
+        method(&mut old, operation).owner = owner.into();
+        let selected =
+            consumption::validate_delta(Some(&old), &new, &BTreeSet::new(), &paths(&[owner]))
+                .unwrap();
+        assert_eq!(selected.required_tests, paths(&[evidence]), "{owner}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn ordered_startup_chains_share_one_required_test_and_stop_on_the_first_error() {
+    let mut old = host();
+    let mut new = host();
+    let mut a = new.adoption.as_ref().unwrap()["shared_startup"][0].clone();
+    let unchanged = a.clone();
+    a["id"] = json!("alpha");
+    let mut z = a.clone();
+    z["id"] = json!("zeta");
+    let run = |old: &Endpoint, new: &Endpoint| {
+        consumption::validate_delta(Some(old), new, &BTreeSet::new(), &BTreeSet::new())
+    };
+    new.adoption.as_mut().unwrap()["shared_startup"] = json!([z, unchanged, a]);
+    let result = run(&old, &new).unwrap();
+    assert_eq!(result.checked, paths(&["alpha", "zeta"]));
+    assert_eq!(result.historical, paths(&["runner-startup"]));
+    assert_eq!(
+        result.required_tests,
+        paths(&["test:host-bootstrap-native-tests"])
+    );
+    z["caller"] = json!("absent.zeta");
+    new.adoption.as_mut().unwrap()["shared_startup"] = json!([z, a]);
+    assert_eq!(
+        run(&old, &new).unwrap_err(),
+        "E_CONSUMPTION_RETIRED: runner-startup: adopted chain removed; retirement is not certified"
+    );
+    a["caller"] = json!("absent.alpha");
+    new.adoption.as_mut().unwrap()["shared_startup"] = json!([z, a]);
+    assert_eq!(
+        run(&old, &new).unwrap_err(),
+        "E_CONSUMPTION: alpha: missing/ambiguous operation absent.alpha"
+    );
+    // The unchanged middle row now fails during lookup, after a successful
+    // alpha and before zeta's malformed caller. Preserve the endpoint's error.
+    old.startup.as_mut().unwrap().methods = Err("base methods unavailable".into());
+    a["caller"] = unchanged["caller"].clone();
+    new.adoption.as_mut().unwrap()["shared_startup"] = json!([z, unchanged, a]);
+    assert_eq!(run(&old, &new).unwrap_err(), "base methods unavailable");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn both_endpoints_select_removed_inputs_and_old_owners_without_global_rejudgment() {
     let mut old = host();
     let mut new = host();

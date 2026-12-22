@@ -2323,6 +2323,115 @@ fn forward_registration_admits_only_complete_inventory_repairs() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn repair_checks_tree_then_content_then_rows_then_non_file_declarations() {
+    use chrono_judge_ci::forward_file_registration;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let root = "registry/FILEMAP.json";
+    let mut before = BTreeMap::from([
+        ("a".to_owned(), ("100644".to_owned(), "a".to_owned())),
+        ("missing".into(), ("120000".into(), "link".into())),
+    ]);
+    let mut candidate = before.clone();
+    candidate.get_mut("a").unwrap().1 = "changed".into();
+    let missing = candidate.remove("missing").unwrap();
+    candidate.insert("moved".into(), missing);
+    let old = json!({"files":[{"path":"a","owner":"kept"}],"project_edges":[]});
+    let mut new =
+        json!({"files":[{"path":"a","owner":"other"}],"project_edges":[{"changed":true}]});
+    let reject = |base: &BTreeMap<_, _>,
+                  next: &BTreeMap<_, _>,
+                  doc: &serde_json::Value,
+                  reason: &str| {
+        assert_eq!(
+            forward_file_registration("base", root, base, &old, next, doc).unwrap_err(),
+            format!(
+                "unregistered tracked path at base: missing; forward registration denied: {reason}"
+            )
+        );
+    };
+    // Equal path counts do not allow indexing a renamed entry.
+    reject(&before, &candidate, &new, "tracked path set changed");
+    let moved = candidate.remove("moved").unwrap();
+    candidate.insert("missing".into(), moved);
+    reject(
+        &before,
+        &candidate,
+        &new,
+        "non-FILEMAP bytes or file mode changed",
+    );
+    candidate = before.clone();
+    reject(
+        &before,
+        &candidate,
+        &new,
+        "missing historical file is not a regular blob",
+    );
+    before.get_mut("missing").unwrap().0 = "100755".into();
+    candidate = before.clone();
+    reject(
+        &before,
+        &candidate,
+        &new,
+        "existing file row changed or was removed",
+    );
+    new["files"][0] = old["files"][0].clone();
+    reject(
+        &before,
+        &candidate,
+        &new,
+        "candidate does not cover exactly the missing file rows",
+    );
+    new["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"missing"}));
+    reject(
+        &before,
+        &candidate,
+        &new,
+        "non-file FILEMAP declaration changed",
+    );
+    new["project_edges"] = json!([]);
+    assert_eq!(
+        forward_file_registration("base", root, &before, &old, &candidate, &new).unwrap(),
+        ["missing".to_owned()].into()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn raw_repair_rejects_metadata_before_the_first_moved_or_extra_row() {
+    use chrono_judge_ci::registration_document_additions;
+    use serde_json::json;
+    let missing = ["allowed".to_owned()].into();
+    let before = json!({"files":[{"path":"z"},{"path":"a"}],"reserved_files":[]});
+    let mut after =
+        json!({"files":[{"path":"y"},{"path":"allowed"},{"path":"b"}],"reserved_files":["new"]});
+    let reject = |doc: &serde_json::Value| {
+        registration_document_additions(before.clone(), doc.clone(), &missing).unwrap_err()
+    };
+    assert_eq!(reject(&after), "non-file FILEMAP declaration changed");
+    after["reserved_files"] = json!([]);
+    assert_eq!(reject(&after), "existing file row changed or moved: a");
+    after["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"a"}));
+    assert_eq!(reject(&after), "existing file row changed or moved: z");
+    after["files"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"z"}));
+    assert_eq!(reject(&after), "added row was already registered: b");
+    after["files"].as_array_mut().unwrap().remove(2);
+    assert_eq!(reject(&after), "added row was already registered: y");
+    after["files"].as_array_mut().unwrap().remove(0);
+    registration_document_additions(before, after, &missing).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn inventory_repair_seeds_both_new_rows_when_git_only_changes_the_shard() {
     use chrono_judge_ci::file_row_seeds;
     use serde_json::json;

@@ -183,60 +183,67 @@ impl Endpoint {
             )
         })
     }
-    // verus-boundary 9c61a23f079f1bc4c6228d78a92b705610f16b8755434d280033e3bc7a669f23 Enumerate configuration, startup, preparation and profile document references from native JSON.
+    // verus-boundary 5944f561b688c45b8ed62ec320d1d9fcbe8ab0e89531e039536917b8e646ce1a Project profile and check paths from native JSON and pass the endpoint's configuration paths to referenced_paths.
     fn paths(&self, c: &Chain) -> BTreeSet<String> {
         let mut paths = self.config_paths.clone();
-        paths.extend([c.units.clone(), c.startup.clone()]);
-        if let Some(p) = &c.preparation {
-            paths.insert(p.config.clone());
-        }
-        if let Some(u) = self.documents.get(&c.units) {
-            if let Some(p) = u["collection"]["check_config"].as_str() {
-                paths.insert(p.into());
-            }
-        }
-        if let Some(s) = self.documents.get(&c.startup) {
-            for profile in s["consumers"][&c.consumer]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                if let Some(p) = s["profiles"][profile]["config"].as_str() {
-                    paths.insert(p.into());
-                }
-            }
-        }
+        let check = self
+            .documents
+            .get(&c.units)
+            .and_then(|v| v["collection"]["check_config"].as_str());
+        let profiles = self
+            .documents
+            .get(&c.startup)
+            .into_iter()
+            .flat_map(|s| {
+                s["consumers"][&c.consumer]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|name| {
+                        name.as_str()
+                            .and_then(|id| s["profiles"][id]["config"].as_str())
+                    })
+            })
+            .collect::<Vec<_>>();
+        referenced_paths(
+            &mut paths,
+            &c.units,
+            &c.startup,
+            c.preparation.as_ref().map(|p| p.config.as_str()),
+            check,
+            &profiles,
+        );
         paths
     }
-    // verus-boundary f48bb157137252a6728c84f83d0ccea4372506231608c8e6eade5d2f96fdc2eb Collect operation identifiers from the decoded chain, its output records and profile documents.
-    fn operations(&self, c: &Chain) -> BTreeSet<String> {
-        let mut operations = BTreeSet::from([
-            c.producer.clone(),
-            c.caller.clone(),
-            c.evidence.operation.clone(),
-        ]);
-        if let Some(p) = &c.preparation {
-            operations.extend([p.operation.clone(), p.verifier.clone()]);
-        }
-        for output in c.data_outputs.values() {
-            operations.extend([output.producer.clone(), output.consumer.clone()]);
-        }
-        for path in self.paths(c) {
-            if let Some(v) = self.documents.get(&path) {
-                operations.extend(
-                    v["operations"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned),
-                );
-            }
-        }
+    // verus-boundary 958cdc025be41370f1dd54987b2b67990dc3c9c1dfb64d1717c2cf9b6e40b5df Project preparation, data and document references for referenced_operations.
+    fn operations(&self, c: &Chain, paths: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut operations = BTreeSet::new();
+        let declared = paths
+            .iter()
+            .filter_map(|path| self.documents.get(path))
+            .filter_map(|doc| doc["operations"].as_array())
+            .flatten()
+            .map(Value::as_str)
+            .collect::<Vec<_>>();
+        let outputs = c
+            .data_outputs
+            .values()
+            .map(|v| (v.producer.as_str(), v.consumer.as_str()))
+            .collect::<Vec<_>>();
+        referenced_operations(
+            &mut operations,
+            &c.producer,
+            &c.caller,
+            &c.evidence.operation,
+            c.preparation
+                .as_ref()
+                .map(|p| (p.operation.as_str(), p.verifier.as_str())),
+            &outputs,
+            &declared,
+        );
         operations
     }
-    // verus-boundary 0977a87d909ebfe4eaec54fd72e06359dfb674f794b9c26b641954109f8d9d98 Resolve registered path and method owners in native maps for affected_chain.
+    // verus-boundary cf2514d882483866c91ed37e82473538e8bda2c2d027d5386baafd5cd4d06f5b Resolve endpoint declarations and method owners for touches_paths, touches_owner and affected_chain.
     fn affected(
         &self,
         c: &Chain,
@@ -248,16 +255,18 @@ impl Endpoint {
             .methods
             .as_ref()
             .map_err(Clone::clone)?;
+        let inputs = self.paths(c);
         Ok(affected_chain(
-            self.paths(c)
-                .iter()
-                .any(|p| paths.contains(p) || nodes.contains(&format!("file:{p}"))),
+            touches_paths(&inputs.iter().collect::<Vec<_>>(), paths, nodes),
             || {
-                self.operations(c).iter().any(|op| {
-                    methods
-                        .get(op)
-                        .is_some_and(|m| m.iter().any(|m| nodes.contains(&m.owner)))
-                })
+                let operations = self.operations(c, &inputs);
+                let owners = operations
+                    .iter()
+                    .filter_map(|id| methods.get(id))
+                    .flatten()
+                    .map(|m| &m.owner)
+                    .collect::<Vec<_>>();
+                touches_owner(&owners, nodes)
             },
             nodes.contains(&c.evidence.test),
         ))
@@ -273,7 +282,7 @@ pub struct Checked {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 96ee7cf92a5f7946369f805f89b90c4d0895076c7bd6e02f5496b1237bb311ef Enumerate both ordered chain maps for chain_selected and selected_chain and store the checked, historical and required test sets.
+// verus-boundary c8186da2e0b6bade0396428ca83f7d9a61b5d73338c8021b53f4918c78478dd5 Decode both contracts, bind ordered IDs to current evidence, and supply chain_selected and validate_chain to check_chains. Format the first failure.
 pub fn validate_delta(
     old: Option<&Endpoint>,
     new: &Endpoint,
@@ -286,37 +295,48 @@ pub fn validate_delta(
         .unwrap_or_default();
     let after = contract(new.adoption.as_ref())?;
     let mut result = Checked::default();
-    for id in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-        let a = before.get(id);
-        let b = after.get(id);
-        let selected = chain_selected(
-            old.is_some(),
-            a == b,
-            || {
-                a.zip(old)
-                    .map(|(c, s)| s.affected(c, changed, affected))
-                    .transpose()
-                    .map(|v| v.unwrap_or(false))
-            },
-            || {
-                b.map(|c| new.affected(c, changed, affected))
-                    .transpose()
-                    .map(|v| v.unwrap_or(false))
-            },
-        )?;
-        let Some(c) = selected_chain(selected, b).map_err(|()| {
-            format!(
-                "E_CONSUMPTION_RETIRED: {id}: adopted chain removed; retirement is not certified"
+    let rows = before
+        .keys()
+        .chain(after.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|id| {
+            let a = before.get(id);
+            let b = after.get(id);
+            (id, a, b.map(|c| (c, &c.evidence.test)), a == b)
+        })
+        .collect::<Vec<_>>();
+    check_chains(
+        &rows,
+        |(_, a, b, same)| {
+            chain_selected(
+                old.is_some(),
+                same,
+                || {
+                    a.zip(old)
+                        .map(|(c, s)| s.affected(c, changed, affected))
+                        .transpose()
+                        .map(|v| v.unwrap_or(false))
+                },
+                || {
+                    b.map(|(c, _)| new.affected(c, changed, affected))
+                        .transpose()
+                        .map(|v| v.unwrap_or(false))
+                },
             )
-        })?
-        else {
-            result.historical.insert(id.clone());
-            continue;
-        };
-        validate_chain(new, c).map_err(|e| format!("E_CONSUMPTION: {id}: {e}"))?;
-        result.checked.insert(id.clone());
-        result.required_tests.insert(c.evidence.test.clone());
-    }
+        },
+        |c| validate_chain(new, c),
+        &mut result.checked,
+        &mut result.historical,
+        &mut result.required_tests,
+    )
+    .map_err(|(id, reason)| match reason {
+        ChainIssue::Lookup(error) => error,
+        ChainIssue::Retired => format!(
+            "E_CONSUMPTION_RETIRED: {id}: adopted chain removed; retirement is not certified"
+        ),
+        ChainIssue::Rejected(e) => format!("E_CONSUMPTION: {id}: {e}"),
+    })?;
     Ok(result)
 }
 
@@ -734,6 +754,225 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
+type Names=std::collections::BTreeSet<String>;
+
+spec fn includes_name(rows:Seq<Option<&str>>,name:Seq<char>) -> bool {
+    exists|i:int| 0 <= i < rows.len() && (#[trigger] rows[i] matches Some(s) && s@ == name)
+}
+
+fn add_names(out:&mut Names,rows:&[Option<&str>])
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(out)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(out)),
+        forall|n:Seq<char>| #[trigger] final(out).deep_view().contains(n) <==>
+            old(out).deep_view().contains(n) || includes_name(rows@,n),
+{
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(out),
+            forall|n:Seq<char>| #[trigger] out.deep_view().contains(n) <==>
+                old(out).deep_view().contains(n) ||
+                exists|j:int| 0 <= j < i && (#[trigger] rows@[j] matches Some(s) && s@ == n),
+    {
+        if let Some(s)=rows[i] {out.insert(s.to_string());}
+    }
+}
+
+/// Keep the endpoint's own configuration paths and only the profiles of this consumer.
+fn referenced_paths(out:&mut Names,units:&str,startup:&str,preparation:Option<&str>,
+    check:Option<&str>,profiles:&[Option<&str>])
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(out)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(out)),
+        forall|n:Seq<char>| #[trigger] final(out).deep_view().contains(n) <==>
+            old(out).deep_view().contains(n) || n == units@ || n == startup@ ||
+            (preparation matches Some(p) && n == p@) || (check matches Some(p) && n == p@) ||
+            includes_name(profiles@,n),
+{
+    out.insert(units.to_string());
+    out.insert(startup.to_string());
+    if let Some(p)=preparation {out.insert(p.to_string());}
+    if let Some(p)=check {out.insert(p.to_string());}
+    add_names(out,profiles);
+}
+
+fn referenced_operations(out:&mut Names,producer:&str,caller:&str,evidence:&str,
+    preparation:Option<(&str,&str)>,outputs:&[(&str,&str)],declared:&[Option<&str>])
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(out)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(out)),
+        forall|n:Seq<char>| #[trigger] final(out).deep_view().contains(n) <==>
+            old(out).deep_view().contains(n) || n == producer@ || n == caller@ || n == evidence@ ||
+            (preparation matches Some(p) && (n == p.0@ || n == p.1@)) || includes_name(declared@,n) ||
+            exists|i:int| 0 <= i < outputs.len() && (outputs@[i].0@ == n || outputs@[i].1@ == n),
+{
+    out.insert(producer.to_string());
+    out.insert(caller.to_string());
+    out.insert(evidence.to_string());
+    if let Some((op,verifier))=preparation {
+        out.insert(op.to_string());
+        out.insert(verifier.to_string());
+    }
+    add_names(out,declared);
+    let ghost initial=out.deep_view();
+    for i in 0..outputs.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(out),
+            forall|n:Seq<char>| #[trigger] out.deep_view().contains(n) <==> initial.contains(n) ||
+                exists|j:int| 0 <= j < i && (outputs@[j].0@ == n || outputs@[j].1@ == n),
+    {
+        let (from,to)=outputs[i];
+        out.insert(from.to_string());
+        out.insert(to.to_string());
+    }
+}
+
+spec fn path_hit(path:Seq<char>,paths:Set<Seq<char>>,nodes:Set<Seq<char>>) -> bool {
+    paths.contains(path) || nodes.contains("file:"@ + path)
+}
+
+fn touches_paths(inputs:&[&String],paths:&Names,nodes:&Names) -> (hit:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(paths),vstd::std_specs::btree::btree_set_inv(nodes),
+    ensures hit == exists|i:int| 0 <= i < inputs.len() &&
+        path_hit(inputs@[i]@,paths.deep_view(),nodes.deep_view()),
+{
+    for i in 0..inputs.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(paths),vstd::std_specs::btree::btree_set_inv(nodes),
+            forall|j:int| 0 <= j < i ==> !path_hit(inputs@[j]@,paths.deep_view(),nodes.deep_view()),
+    {
+        let path=inputs[i];
+        if paths.contains(path) {return true;}
+        let mut node="file:".to_string();
+        node.push_str(path);
+        if nodes.contains(&node) {return true;}
+    }
+    false
+}
+
+fn touches_owner(owners:&[&String],nodes:&Names) -> (hit:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(nodes),
+    ensures hit == exists|i:int| 0 <= i < owners.len() && nodes.deep_view().contains(owners@[i]@),
+{
+    for i in 0..owners.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(nodes),
+            forall|j:int| 0 <= j < i ==> !nodes.deep_view().contains(owners@[j]@),
+    {
+        if nodes.contains(owners[i]) {return true;}
+    }
+    false
+}
+
+// ID, two endpoint declarations, the candidate's evidence test, and structural equality.
+type ChainRow<'a,T> = (&'a String,Option<&'a T>,Option<(&'a T,&'a String)>,bool);
+enum ChainIssue { Lookup(String), Retired, Rejected(String) }
+
+#[verifier::prophetic]
+spec fn chain_outcome<'a,T,F:Fn(ChainRow<'a,T>)->Result<bool,String>,V:Fn(&'a T)->Result<(),String>>(
+    row:ChainRow<'a,T>,pick:F,validate:V,out:Result<Option<&'a String>,ChainIssue>) -> bool {
+    (out matches Err(ChainIssue::Lookup(e)) && pick.ensures((row,),Err(e))) ||
+    (out == Ok(None) && pick.ensures((row,),Ok(false))) ||
+    (pick.ensures((row,),Ok(true)) && match row.2 {
+        None => out == Err(ChainIssue::Retired),
+        Some((chain,test)) => (out == Ok(Some(test)) && exists|v:()| validate.ensures((chain,),Ok(v))) ||
+            (out matches Err(ChainIssue::Rejected(e)) && validate.ensures((chain,),Err(e))),
+    })
+}
+
+fn chain_verdict<'a,T,F:Fn(ChainRow<'a,T>)->Result<bool,String>,V:Fn(&'a T)->Result<(),String>>(
+    row:ChainRow<'a,T>,pick:&F,validate:&V) -> (out:Result<Option<&'a String>,ChainIssue>)
+    requires pick.requires((row,)), row.2 matches Some((c,_)) ==> validate.requires((c,)),
+    ensures chain_outcome(row,*pick,*validate,out),
+{
+    let selected=match pick(row) {
+        Ok(v)=>v, Err(e)=>return Err(ChainIssue::Lookup(e)),
+    };
+    match selected_chain(selected,row.2) {
+        Err(())=>Err(ChainIssue::Retired),
+        Ok(None)=>Ok(None),
+        Ok(Some((c,test)))=>match validate(c) {
+            Err(e)=>Err(ChainIssue::Rejected(e)),
+            Ok(v)=>{assert(validate.ensures((c,),Ok(v))); Ok(Some(test))},
+        }
+    }
+}
+
+type Accumulated = (Set<Seq<char>>,Set<Seq<char>>,Set<Seq<char>>);
+
+spec fn prefix_sets<'a,T>(rows:Seq<ChainRow<'a,T>>,seen:Seq<Option<&'a String>>,
+    initial:Accumulated) -> Accumulated
+    recommends seen.len() <= rows.len(),
+    decreases seen.len(),
+{
+    if seen.len()==0 { initial }
+    else {
+        let (checked,history,required)=prefix_sets(rows,seen.drop_last(),initial);
+        let id=rows[seen.len()-1].0@;
+        match seen.last() {
+            None => (checked,history.insert(id),required),
+            Some(test) => (checked.insert(id),history,required.insert(test@)),
+        }
+    }
+}
+
+/// The result sets contain exactly the successful prefix, even when the next
+/// chain fails. Multiple declarations can require the same test.
+fn check_chains<'a,T,F:Fn(ChainRow<'a,T>)->Result<bool,String>,V:Fn(&'a T)->Result<(),String>>(
+    rows:&[ChainRow<'a,T>],pick:F,validate:V,checked:&mut Names,history:&mut Names,required:&mut Names)
+    -> (out:Result<(),(&'a String,ChainIssue)>)
+    requires
+        vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(checked)),vstd::std_specs::btree::btree_set_inv(old(history)),
+        vstd::std_specs::btree::btree_set_inv(old(required)),
+        forall|i:int| 0 <= i < rows.len() ==> pick.requires((rows@[i],)),
+        forall|c:&'a T| validate.requires((c,)),
+    ensures exists|seen:Seq<Option<&'a String>>| seen.len() <= rows.len() &&
+        #[trigger] prefix_sets(rows@,seen,(old(checked).deep_view(),old(history).deep_view(),old(required).deep_view()))
+            == (final(checked).deep_view(),final(history).deep_view(),final(required).deep_view()) &&
+        (forall|i:int| 0 <= i < seen.len() ==> chain_outcome(rows@[i],pick,validate,Ok(seen[i]))) &&
+        match out {
+            Ok(())=>seen.len()==rows.len(),
+            Err((id,e))=>seen.len()<rows.len() && id==rows@[seen.len() as int].0 &&
+                chain_outcome(rows@[seen.len() as int],pick,validate,Err(e)),
+        },
+{
+    let ghost mut seen:Seq<Option<&String>>=Seq::empty();
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(checked),vstd::std_specs::btree::btree_set_inv(history),
+            vstd::std_specs::btree::btree_set_inv(required),
+            forall|k:int| 0 <= k < rows.len() ==> pick.requires((rows@[k],)),
+            forall|c:&'a T| validate.requires((c,)),
+            seen.len()==i,
+            forall|j:int| 0 <= j < i ==> chain_outcome(rows@[j],pick,validate,Ok(seen[j])),
+            prefix_sets(rows@,seen,(old(checked).deep_view(),old(history).deep_view(),old(required).deep_view()))
+                == (checked.deep_view(),history.deep_view(),required.deep_view()),
+    {
+        let row=rows[i];
+        let verdict=match chain_verdict(row,&pick,&validate) {
+            Ok(v)=>v,
+            Err(e)=>return Err((row.0,e)),
+        };
+        let ghost earlier=seen;
+        match verdict {
+            None=>{history.insert(row.0.clone());}
+            Some(test)=>{
+                checked.insert(row.0.clone());
+                required.insert(test.clone());
+            }
+        }
+        proof {
+            seen=seen.push(verdict);
+            assert(seen.last()==verdict);
+            assert(seen.drop_last() =~= earlier);
+        }
+    }
+    Ok(())
+}
+
 enum TestIssue<'a> { Missing, Name, Lookup(String), Dangling(&'a str) }
 
 #[verifier::prophetic]

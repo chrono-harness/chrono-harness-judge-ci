@@ -1157,7 +1157,7 @@ fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BT
 /// Existing declarations and file contents remain historical data; missing rows
 /// are not invented for the base. Their new candidate edges enter ordinary DELTA.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1c344a166517f9b19ae1bc9ae0075b62ac3866f10f7b7536c03ff24521148c12 Project FILEMAP rows with first_declaration and native sibling paths for repair_file_allowed, repair_rows and repair_complete.
+// verus-boundary 7be81916bb71a493f873be029402d67ba61fc9162307866ee57888e1865dc446 Index and compare JSON rows, resolve sibling paths and Git modes for missing_plans, repair_file_allowed, first_invalid_path and check_repair.
 pub fn forward_file_registration(
     base: &str,
     filemap_path: &str,
@@ -1177,11 +1177,9 @@ pub fn forward_file_registration(
         Ok(rows)
     };
     let before_rows = rows(before)?;
-    let missing: BTreeSet<_> = before_tree
-        .keys()
-        .filter(|path| !before_rows.contains_key(*path))
-        .cloned()
-        .collect();
+    let paths = before_tree.keys().collect::<Vec<_>>();
+    let absent = missing_plans(&paths, &before_rows);
+    let missing: BTreeSet<_> = absent.iter().copied().cloned().collect();
     let Some(first) = missing.first() else {
         return Ok(missing);
     };
@@ -1191,11 +1189,10 @@ pub fn forward_file_registration(
         )
     };
     let candidate_rows = rows(candidate)?;
-    if before_tree.keys().ne(candidate_tree.keys()) {
-        return Err(reject("tracked path set changed"));
-    }
+    let candidate_paths = candidate_tree.keys().collect::<Vec<_>>();
     let parent = Path::new(filemap_path).parent().unwrap_or(Path::new(""));
-    for (path, (mode, oid)) in before_tree {
+    let file_allowed = |path: &String| {
+        let (mode, oid) = &before_tree[path];
         let (new_mode, new_oid) = &candidate_tree[path];
         let path_ref = Path::new(path);
         let sibling = path_ref.parent() == Some(parent)
@@ -1203,34 +1200,8 @@ pub fn forward_file_registration(
                 .file_name()
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name.starts_with("filemap.") && name.ends_with(".json"));
-        if !repair_file_allowed(mode, new_mode, oid, new_oid, path, filemap_path, sibling) {
-            return Err(reject("non-FILEMAP bytes or file mode changed"));
-        }
-    }
-    repair_rows(
-        missing
-            .iter()
-            .all(|path| regular_blob_mode(&before_tree[path].0)),
-        || {
-            before_rows
-                .iter()
-                .all(|(path, row)| candidate_rows.get(path) == Some(row))
-        },
-    )
-    .map_err(reject)?;
-    let added: BTreeSet<_> = candidate_rows
-        .keys()
-        .filter(|path| !before_rows.contains_key(*path))
-        .cloned()
-        .collect();
-    if !repair_complete(
-        added == missing,
-        candidate_rows.keys().eq(candidate_tree.keys()),
-    ) {
-        return Err(reject(
-            "candidate does not cover exactly the missing file rows",
-        ));
-    }
+        repair_file_allowed(mode, new_mode, oid, new_oid, path, filemap_path, sibling)
+    };
     let metadata = |document: &Value| {
         let mut result = document.clone();
         if let Some(fields) = result.as_object_mut() {
@@ -1238,14 +1209,34 @@ pub fn forward_file_registration(
         }
         result
     };
-    if metadata(before) != metadata(candidate) {
-        return Err(reject("non-file FILEMAP declaration changed"));
-    }
+    check_repair(
+        &paths,
+        &candidate_paths,
+        &absent,
+        file_allowed,
+        |path| regular_blob_mode(&before_tree[path].0),
+        || {
+            first_invalid_path(&before_rows.keys().collect::<Vec<_>>(), |p| {
+                candidate_rows.get(p) == Some(&before_rows[p])
+            })
+            .is_none()
+        },
+        || {
+            let registered = candidate_rows.keys().collect::<Vec<_>>();
+            let added = missing_plans(&registered, &before_rows);
+            repair_complete(
+                same_paths(&added, &absent),
+                same_paths(&registered, &candidate_paths),
+            )
+        },
+        || metadata(before) == metadata(candidate),
+    )
+    .map_err(reject)?;
     Ok(missing)
 }
 /// Check the actual document before projections consume reservations or expand configuration edges.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b19056d8efdb784e4b0cac1e665ec5d7c366f4a5f823c14f02864911486e9fc1 Extract the two JSON file arrays with first_declaration and supply their lookups to registration_conflict.
+// verus-boundary c8bde24708d7dbaef2c13e32dd228a38b2715beda72cc3461965b009e697da17 Decode file arrays and supply raw JSON comparisons and key projections to registration_conflict, first_invalid_path and first_extra.
 pub fn registration_document_additions(
     mut before: Value,
     mut candidate: Value,
@@ -1274,16 +1265,13 @@ pub fn registration_document_additions(
     let conflict = registration_conflict(
         before == candidate,
         || {
-            old_rows
-                .iter()
-                .find(|(path, row)| new_rows.get(*path) != Some(*row))
-                .map(|(path, _)| path.clone())
+            first_invalid_path(&old_rows.keys().collect::<Vec<_>>(), |p| {
+                new_rows.get(p) == Some(&old_rows[p])
+            })
         },
         || {
-            new_rows
-                .keys()
-                .find(|path| !old_rows.contains_key(*path) && !missing.contains(*path))
-                .cloned()
+            let added = missing_plans(&new_rows.keys().collect::<Vec<_>>(), &old_rows);
+            first_extra(&added, missing)
         },
     );
     match conflict {
@@ -3534,6 +3522,102 @@ pub fn file_seed(path: &str) -> (seed: String)
     let mut seed = "file:".to_string();
     seed.push_str(path);
     seed
+}
+
+spec fn aligned(left:Seq<&String>,right:Seq<&String>) -> bool {
+    left.len()==right.len() && forall|i:int| 0 <= i < left.len() ==> left[i]@ == right[i]@
+}
+
+fn same_paths(left:&[&String],right:&[&String]) -> (equal:bool)
+    ensures equal == aligned(left@,right@),
+{
+    if left.len()!=right.len() {return false;}
+    for i in 0..left.len()
+        invariant left.len()==right.len(),
+            forall|j:int| 0 <= j < i ==> left@[j]@ == right@[j]@,
+    {
+        if left[i].as_str()!=right[i].as_str() {return false;}
+    }
+    true
+}
+
+#[verifier::prophetic]
+spec fn valid_prefix<'a,F:Fn(&'a String)->bool>(paths:Seq<&'a String>,end:int,valid:F) -> bool {
+    forall|i:int| 0 <= i < end ==> valid.ensures((paths[i],),true)
+}
+
+fn first_invalid_path<'a,F:Fn(&'a String)->bool>(paths:&[&'a String],valid:F) -> (bad:Option<String>)
+    requires forall|i:int| 0 <= i < paths.len() ==> valid.requires((paths@[i],)),
+    ensures match bad {
+        None=>valid_prefix(paths@,paths.len() as int,valid),
+        Some(p)=>exists|i:int| 0 <= i < paths.len() && paths@[i]@ == p@ &&
+            valid.ensures((paths@[i],),false) && valid_prefix(paths@,i,valid),
+    },
+{
+    for i in 0..paths.len()
+        invariant forall|k:int| 0 <= k < paths.len() ==> valid.requires((paths@[k],)),
+            valid_prefix(paths@,i as int,valid),
+    {
+        if !valid(paths[i]) {return Some(paths[i].clone());}
+    }
+    None
+}
+
+fn first_extra(added:&[&String],missing:&std::collections::BTreeSet<String>) -> (bad:Option<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(missing),
+    ensures match bad {
+        None=>forall|i:int| 0 <= i < added.len() ==> missing.deep_view().contains(added@[i]@),
+        Some(p)=>exists|i:int| 0 <= i < added.len() && added@[i]@ == p@ &&
+            !missing.deep_view().contains(p@) &&
+            forall|j:int| 0 <= j < i ==> missing.deep_view().contains(added@[j]@),
+    },
+{
+    for i in 0..added.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(missing),
+            forall|j:int| 0 <= j < i ==> missing.deep_view().contains(added@[j]@),
+    {
+        if !missing.contains(added[i]) {return Some(added[i].clone());}
+    }
+    None
+}
+
+/// On the projected inventory tree equality precedes any indexed candidate
+/// read. Metadata is last here, but first on the individual raw documents.
+fn check_repair<'a,F:Fn(&'a String)->bool,R:Fn(&'a String)->bool,
+    P:FnOnce()->bool,C:FnOnce()->bool,M:FnOnce()->bool>(
+    paths:&[&'a String],candidate:&[&String],missing:&[&'a String],allowed:F,regular:R,
+    preserved:P,complete:C,metadata:M) -> (out:Result<(),&'static str>)
+    requires
+        aligned(paths@,candidate@) ==> forall|i:int| 0 <= i < paths.len() ==> allowed.requires((paths@[i],)),
+        forall|i:int| 0 <= i < missing.len() ==> regular.requires((missing@[i],)),
+        preserved.requires(()),complete.requires(()),metadata.requires(()),
+    ensures if !aligned(paths@,candidate@) {out == Err("tracked path set changed")} else {
+        ((exists|i:int| 0 <= i < paths.len() && allowed.ensures((paths@[i],),false)
+            && valid_prefix(paths@,i,allowed)) && out == Err("non-FILEMAP bytes or file mode changed")) ||
+        (valid_prefix(paths@,paths.len() as int,allowed) && (
+            ((exists|i:int| 0 <= i < missing.len() && regular.ensures((missing@[i],),false)
+                && valid_prefix(missing@,i,regular)) && out == Err("missing historical file is not a regular blob")) ||
+            (valid_prefix(missing@,missing.len() as int,regular) && (
+                (preserved.ensures((),false) && out == Err("existing file row changed or was removed")) ||
+                (preserved.ensures((),true) && (
+                    (complete.ensures((),false) && out == Err("candidate does not cover exactly the missing file rows")) ||
+                    (complete.ensures((),true) && (
+                        (metadata.ensures((),false) && out == Err("non-file FILEMAP declaration changed")) ||
+                        (metadata.ensures((),true) && out == Ok(()))
+                    ))
+                ))
+            ))
+        ))
+    },
+{
+    if !same_paths(paths,candidate) {return Err("tracked path set changed");}
+    if first_invalid_path(paths,allowed).is_some() {return Err("non-FILEMAP bytes or file mode changed");}
+    repair_rows(first_invalid_path(missing,regular).is_none(),preserved)?;
+    if !complete() {return Err("candidate does not cover exactly the missing file rows");}
+    if !metadata() {return Err("non-file FILEMAP declaration changed");}
+    Ok(())
 }
 
 pub enum RowConflict { Metadata, Existing(String), Extra(String) }
