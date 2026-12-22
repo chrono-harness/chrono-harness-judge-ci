@@ -49,6 +49,14 @@ pub mod timeout_bounds {
 #[cfg(verus_keep_ghost)]
 #[path = "collect.rs"]
 pub mod unit_admission;
+#[cfg(not(verus_keep_ghost))]
+pub mod unit_admission {
+    pub use crate::collect::{
+        FileRejection, after_success, bind_receipt, check_environment, decode_unit_input,
+        expand_record, file_read_cap, restore_input, restore_reference, restore_stream,
+        unique_declaration, verify_in_order,
+    };
+}
 #[cfg(verus_keep_ghost)]
 #[path = "units.rs"]
 pub mod unit_protocol;

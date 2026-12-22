@@ -51,6 +51,52 @@ pub fn consume_inventory<T,R,F: FnOnce() -> R>(missing: &[T], inspect: F)
     if missing.len() != 0 { None } else { Some(inspect()) }
 }
 
+/// Do not call the reader with an ambiguous or unencoded process envelope.
+pub fn expand_record<T, F: FnOnce() -> Result<T,String>>(duplicate: bool, encoded: bool, expand: F)
+    -> (out: Result<T,String>)
+    requires !duplicate && encoded ==> expand.requires(()),
+    ensures if duplicate { out matches Err(e) && e@ == "unit execution has duplicate process evidence"@ }
+        else if !encoded { out matches Err(e) && e@ == "unit execution process encoding required"@ }
+        else { expand.ensures((), out) },
+{
+    match collection_policy::receipt_error(duplicate, encoded) {
+        Some(error) => Err(error.to_string()),
+        None => expand(),
+    }
+}
+
+/// Every preceding check must have succeeded at the point of rejection.
+pub fn verify_in_order<E, F: Fn(usize) -> Option<E>>(count: usize, check: F)
+    -> (out: Result<(), (usize,E)>)
+    requires forall|i:usize| i < count ==> check.requires((i,)),
+    ensures match out {
+        Ok(()) => forall|i:usize| i < count ==> check.ensures((i,), None),
+        Err((i,e)) => i < count && check.ensures((i,), Some(e))
+            && forall|j:usize| j < i ==> check.ensures((j,), None),
+    },
+{
+    for i in 0..count
+        invariant forall|j:usize| j < count ==> check.requires((j,)),
+            forall|j:usize| j < i ==> check.ensures((j,), None),
+    {
+        let reply = check(i);
+        if let Some(e) = reply {
+            return Err((i,e));
+        }
+    }
+    Ok(())
+}
+
+/// Preserve an earlier rejection before consulting the next source.
+pub fn after_success<T,E,F: FnOnce() -> Result<T,E>>(prior: Result<(),E>, next: F)
+    -> (out: Result<T,E>)
+    requires prior is Ok ==> next.requires(()),
+    ensures match prior { Err(e) => out == Err(e), Ok(()) => next.ensures((), out) },
+{
+    prior?;
+    next()
+}
+
 pub fn bind_receipt<'a,T,E, A: FnOnce() -> Option<E>, B: FnOnce(&'a T) -> Result<(),E>>(
     expanded: Result<&'a T,E>, replay: A, bind: B) -> (result: Result<(),E>)
     requires expanded.is_ok() ==> replay.requires(()),
@@ -64,6 +110,35 @@ pub fn bind_receipt<'a,T,E, A: FnOnce() -> Option<E>, B: FnOnce(&'a T) -> Result
     let receipt = match expanded { Err(e) => return Err(e), Ok(r) => r };
     if let Some(error) = replay() { return Err(error); }
     bind(receipt)
+}
+
+/// Reject a missing or ambiguous tool before inspecting its version process.
+pub fn unique_declaration<F:Fn(usize)->bool>(count: usize, matches_id: F)
+    -> (out: Option<usize>)
+    requires forall|i:usize| i < count ==> matches_id.requires((i,)),
+    ensures match out {
+        Some(k) => k < count && matches_id.ensures((k,),true)
+            && forall|j:usize| j < count && j != k ==> matches_id.ensures((j,),false),
+        None => (forall|j:usize| j < count ==> matches_id.ensures((j,), false))
+            || (exists|a:usize,b:usize| a < b < count && matches_id.ensures((a,),true)
+                && matches_id.ensures((b,),true)),
+    },
+{
+    let mut found: Option<usize> = None;
+    for i in 0..count
+        invariant forall|j:usize| j < count ==> matches_id.requires((j,)),
+            found matches Some(k) ==> k < i && matches_id.ensures((k,),true),
+            forall|j:usize| j < i && found != Some(j) ==> #[trigger] matches_id.ensures((j,),false),
+    {
+        if matches_id(i) {
+            if let Some(k) = found {
+                assert(matches_id.ensures((k,),true));
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
 }
 
 pub fn same_execution_plan<A: FnOnce() -> bool, B: FnOnce() -> bool>(scheduling: bool, selected: A, ordered: B)
@@ -111,6 +186,67 @@ pub fn original_failure(status: Status, rows: &Vec<CheckResult>) -> (failure: Op
     if matches!(status, Status::Passed) { None } else { Some(collection_policy::first_failure(rows)) }
 }
 
+/// A non-file has no admissible length. Allow one extra byte to detect growth.
+pub enum FileRejection { NotRegular, TooLarge }
+
+pub fn file_read_cap(regular: bool, size: u64, limit: u64) -> (out: Result<u64,FileRejection>)
+    ensures out == if !regular { Err(FileRejection::NotRegular) }
+        else if size > limit { Err(FileRejection::TooLarge) }
+        else { Ok(if limit == u64::MAX { limit } else { (limit + 1) as u64 }) },
+{
+    if !regular { return Err(FileRejection::NotRegular); }
+    if !collection_policy::original_size_allowed(size,limit) { return Err(FileRejection::TooLarge); }
+    Ok(collection_policy::original_read_cap(limit))
+}
+
+/// Only the exact admitted bytes may reach restoration, after checking the transport.
+pub fn restore_input<'a,T,F:FnOnce()->bool,G:FnOnce(&'a [u8])->Result<T,String>>(
+    bytes: &'a [u8], observed: &str, declared: &str, mismatch: String, allowed: F, restore: G,
+) -> (out: Result<T,String>)
+    requires observed@ == declared@ ==> allowed.requires(()),
+        observed@ == declared@ && allowed.ensures((),true) ==> restore.requires((bytes,)),
+    ensures if observed@ != declared@ { out == Err(mismatch) }
+        else { (allowed.ensures((),false) && (out matches Err(e)
+            && e@ == "original evidence transport is not a declared artifact"@))
+            || (allowed.ensures((),true) && restore.ensures((bytes,),out)) },
+{
+    let Some(raw) = collection_policy::admitted_report(bytes,observed,declared) else {
+        return Err(mismatch);
+    };
+    if !allowed() { return Err("original evidence transport is not a declared artifact".to_string()); }
+    restore(raw)
+}
+
+pub fn environment_mode(label: Option<&str>, prepared: bool, commitment: bool, candidates: bool)
+    -> (out: Result<bool,&'static str>)
+    ensures out == match label {
+        None => if commitment || candidates { Err("unit environment representation missing") }
+            else { Ok(false) },
+        Some(name) => if !prepared && name@ == "sha256"@ { Ok(true) }
+            else { Err("unsupported unit environment representation") },
+    },
+{
+    match identity_environment(label,prepared) {
+        None => Err("unsupported unit environment representation"),
+        Some(false) if commitment || candidates => Err("unit environment representation missing"),
+        Some(mode) => Ok(mode),
+    }
+}
+
+pub fn committed_program<P: FnOnce()->bool,F: FnOnce()->Result<bool,String>>(valid: bool, explicit: bool,
+    candidates: bool, same_path: P, search: F) -> (out: Result<bool,String>)
+    requires valid && explicit && !candidates ==> same_path.requires(()),
+        valid && !explicit ==> search.requires(()),
+    ensures if !valid { out matches Err(e) && e@ == "invalid unit environment identity"@ }
+        else if explicit && candidates { out == Ok(false) }
+        else if explicit { out matches Ok(ok) && same_path.ensures((),ok) }
+        else { search.ensures((),out) },
+{
+    if !valid { return Err("invalid unit environment identity".to_string()); }
+    if explicit { return Ok(!candidates && same_path()); }
+    search()
+}
+
 pub fn candidate_allowed(has_path: bool, absolute: bool, name: bool, valid: bool) -> (ok: bool)
     ensures ok == (has_path && absolute && name && valid),
 {
@@ -138,6 +274,32 @@ pub fn remaining_limit(limit: u64, consumed: u64) -> (left: u64)
     ensures left == if consumed >= limit { 0int } else { limit - consumed },
 {
     if consumed >= limit { 0 } else { limit - consumed }
+}
+
+pub fn restore_stream<E>(remaining: &mut u64, reply: Result<Vec<u8>,E>) -> (out: Result<Vec<u8>,E>)
+    ensures out == reply,
+        *final(remaining) == match reply {
+            Err(_) => *old(remaining),
+            Ok(raw) => if raw.len() >= *old(remaining) { 0u64 }
+                else { (*old(remaining) - raw.len()) as u64 },
+        },
+{
+    let raw = reply?;
+    *remaining = remaining_limit(*remaining, raw.len() as u64);
+    Ok(raw)
+}
+
+pub fn restore_reference<T,F: FnOnce()->Result<T,String>>(schema: &str, load: F)
+    -> (out: Result<T,String>)
+    requires schema@ == "chrono-check-reference/v1"@ ==> load.requires(()),
+    ensures if schema@ != "chrono-check-reference/v1"@ {
+        out matches Err(e) && e@ == "unit report reference schema mismatch"@
+    } else { load.ensures((),out) },
+{
+    if !equal_text(schema,"chrono-check-reference/v1") {
+        return Err("unit report reference schema mismatch".to_string());
+    }
+    load()
 }
 
 pub fn report_source<'a,T>(retained: bool, decoded: &'a T, inline: &'a T) -> (source: &'a T)
@@ -374,7 +536,7 @@ pub fn unit_response(value: &Value, request_id: &str, exit: i32) -> Result<Respo
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5d2dd951383a8efebbeed32c19ba661147cea06e5c268431c19ceb2a7f6130ff Request a retained path and read a regular file under original_size_allowed and bounded_original.
+// verus-boundary af45c4ce65b6b4bbc30036c1bf848ba3ad8d2d287fb539990a8bb05f5c2352ee Resolve the retained artifact and supply native file metadata and bytes to file_read_cap and bounded_original.
 fn read(
     root: &Path,
     path: &str,
@@ -391,19 +553,17 @@ fn read(
     let resolved: std::path::PathBuf =
         storage.call(object!({"operation":"checked-path","path":path}))?;
     let meta = fs::symlink_metadata(&resolved).map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err(format!("collection input must be a regular file: {path}"));
-    }
     let overflow = |observed| {
         format!("collection input exceeds {limit_name}: {path} ({observed} > {limit} bytes)")
     };
-    if !verified_collection::original_size_allowed(meta.len(), limit) {
-        return Err(overflow(meta.len()));
-    }
+    let cap = file_read_cap(meta.is_file(), meta.len(), limit).map_err(|reason| match reason {
+        FileRejection::NotRegular => format!("collection input must be a regular file: {path}"),
+        FileRejection::TooLarge => overflow(meta.len()),
+    })?;
     let mut bytes = Vec::new();
     fs::File::open(resolved)
         .map_err(|e| e.to_string())?
-        .take(verified_collection::original_read_cap(limit))
+        .take(cap)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     verified_collection::bounded_original(bytes, limit).map_err(|size| overflow(size as u64))
@@ -779,7 +939,7 @@ pub struct UnitOriginals {
 impl UnitOriginals {
     /// Verify the recorded command and its represented environment on the
     /// producer's host, including a bare program selected from its search path.
-    // verus-boundary 82ca799a375cf4032fd039821177d48232f883f7b57cfbc85022880fb4ced898 Obtain native environment digests, search path and executable observations for identity_environment, candidate_allowed and producer_command.
+    // verus-boundary b33613179870419c1f7dca65382c2cac465281828ff780086a412b7269a9fbd3 Decode the producer environment and supply native digests, paths and argv to environment_mode, process, committed_program, candidate_allowed and producer_command.
     pub fn validate_producer(&self, config: &CheckConfig) -> Result<(), String> {
         let producer = &self.producer;
         let original = &self.request;
@@ -794,13 +954,14 @@ impl UnitOriginals {
                     .ok_or("unit environment representation must be a string")
             })
             .transpose()?;
-        let path_matches = match identity_environment(label, prepared) {
-            Some(false) => {
-                if wire.get("unit_environment_digest").is_some()
-                    || wire.get("program_candidates_sha256").is_some()
-                {
-                    return Err("unit environment representation missing".into());
-                }
+        let candidates_present = wire.get("program_candidates_sha256").is_some();
+        let path_matches = match environment_mode(
+            label,
+            prepared,
+            wire.get("unit_environment_digest").is_some(),
+            candidates_present,
+        )? {
+            false => {
                 process(
                     producer,
                     producer.environment_digest == crate::codec::digest(&producer.environment)?,
@@ -813,32 +974,32 @@ impl UnitOriginals {
                 crate::files::program_candidates(&original.host_root, program, Some(search))?
                     .contains(&producer.executable)
             }
-            Some(true) => {
+            true => {
                 let commitment = crate::codec::digest(&(
                     &producer.environment_digest,
                     &producer.environment,
                     &wire["program_candidates_sha256"],
                 ))?;
                 process(producer, wire["unit_environment_digest"] == commitment)?;
-                if !producer.environment.values().all(|value| digest(value)) {
-                    return Err("invalid unit environment identity".into());
-                }
-                if program.contains('/') {
-                    wire.get("program_candidates_sha256").is_none()
-                        && producer.executable == original.host_root.join(program)
-                } else {
-                    let candidates: Vec<String> =
-                        serde_json::from_value(wire["program_candidates_sha256"].clone())
-                            .map_err(|_| "unit program candidate identities missing")?;
-                    candidate_allowed(
-                        producer.environment.contains_key("PATH"),
-                        producer.executable.is_absolute(),
-                        producer.executable.file_name() == Some(std::ffi::OsStr::new(program)),
-                        candidates.iter().all(|value| digest(value)),
-                    ) && candidates.contains(&crate::codec::digest(&producer.executable)?)
-                }
+                let explicit = program.contains('/');
+                committed_program(
+                    producer.environment.values().all(|value| digest(value)),
+                    explicit,
+                    candidates_present,
+                    || producer.executable == original.host_root.join(program),
+                    || {
+                        let candidates: Vec<String> =
+                            serde_json::from_value(wire["program_candidates_sha256"].clone())
+                                .map_err(|_| "unit program candidate identities missing")?;
+                        Ok(candidate_allowed(
+                            producer.environment.contains_key("PATH"),
+                            producer.executable.is_absolute(),
+                            producer.executable.file_name() == Some(std::ffi::OsStr::new(program)),
+                            candidates.iter().all(|value| digest(value)),
+                        ) && candidates.contains(&crate::codec::digest(&producer.executable)?))
+                    },
+                )?
             }
-            None => return Err("unsupported unit environment representation".into()),
         };
         let expected_argv = std::iter::once(producer.executable.to_string_lossy().into_owned())
             .chain(config.judge.args.iter().cloned());
@@ -851,7 +1012,7 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9895da297bb0de497b68f7a23bbd5fe744bb88567434e2a83a6cd5c843711d33 Decode the transport, resolve and restore bounded original streams using stored_report_error, remaining_limit, report_transport, scope_matches, preparation_error and git_facts_needed.
+// verus-boundary 833528591805c634361541d042239dc2437317d6ddef1865f2ae9e925cc79eb1 Resolve native references, preparation and Git facts using restore_reference, bounded_original, stored_report_error, report_transport, preparation_error, restore_stream and git_facts_needed.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
@@ -863,10 +1024,8 @@ pub fn unit_originals(
     let mut read = |o: &Original, limit: u64| -> Result<Vec<u8>, String> {
         originals::original_path(root, o, transport)?;
         let raw = read(o, limit)?;
-        if !verified_collection::original_size_allowed(raw.len() as u64, limit) {
-            return Err(format!("unit original digest/limit mismatch: {}", o.path));
-        }
-        Ok(raw)
+        verified_collection::bounded_original(raw, limit)
+            .map_err(|_| format!("unit original digest/limit mismatch: {}", o.path))
     };
     let published = json(bytes)?;
     let retained_streams = units::reference_publication(root, config)?;
@@ -883,11 +1042,10 @@ pub fn unit_originals(
     let (report, mut remaining) = if retained_streams {
         let reference: ReportReference =
             serde_json::from_value(published).map_err(|e| e.to_string())?;
-        if reference.schema != "chrono-check-reference/v1" {
-            return Err("unit report reference schema mismatch".into());
-        }
-        let path = originals::original_path(root, &reference.original, transport)?;
-        let raw = read(&reference.original, limits.report_bytes)?;
+        let (path, raw) = restore_reference(&reference.schema, || {
+            let path = originals::original_path(root, &reference.original, transport)?;
+            Ok((path, read(&reference.original, limits.report_bytes)?))
+        })?;
         let admitted =
             requirements::admitted_report(&raw, &sha256(&raw), &reference.original.sha256)
                 .ok_or_else(|| format!("original report digest mismatch: {unit} ({path})"))?;
@@ -949,9 +1107,8 @@ pub fn unit_originals(
             root,
             object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
             |original| {
-                let raw = read(original, remaining)?;
-                remaining = remaining_limit(remaining, raw.len() as u64);
-                Ok(raw)
+                let reply = read(original, remaining);
+                restore_stream(&mut remaining, reply)
             },
         )?
     } else {
@@ -986,19 +1143,17 @@ pub fn unit_originals(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f56212a1d4d9975964d2d1a7f8b104afc3a5df9b86a55ee43b84bbf91e99100c Pass receipt_error-admitted envelopes to the runner's expand-record operation.
+// verus-boundary 8244a2c44afdb731debb0e31b678d28c38126bd0fe4589623f95ad49bb9b9ab5 Read the JSON envelope and send expand-record through expand_record only on admission.
 fn expanded_receipt(
     session: &mut crate::runtime_session::Session,
     row: &Value,
 ) -> Result<Receipt, String> {
     let original = &row["receipt"];
-    if let Some(error) = verified_collection::receipt_error(
+    expand_record(
         row.get("process").is_some(),
         original["process"].get("encoding").is_some(),
-    ) {
-        return Err(error.into());
-    }
-    session.call(object!({"operation":"expand-record","record":original}))
+        || session.call(object!({"operation":"expand-record","record":original})),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1088,7 +1243,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8e6f9f1088282316d616f18569dfddf0891db7dd4320574a28a260efef80d6ef Consume the manifest via inspect_collection and decode_unit_input, serialize original_failure or replay the bound plan and receipts and publish rejected_collection or response_status with native evidence.
+// verus-boundary 41e45ad468f54f79116af49fbf5aa1d158628f764006e4da44d8400c51c2090b Project the inventory, failed originals and plan into inspect_collection, original_failure, Partition and same_execution_plan. Sequence tool and receipt replay with after_success and serialize the terminal evidence.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -1195,7 +1350,7 @@ fn collect_checked(
         if plan.root != original.host_root {
             return Err("unit plan binding mismatch".into());
         }
-        check_environment(environment_policy, &plan)?;
+        check_environment(environment_policy, &plan.environment)?;
         let super::route_query::Ordered {
             selected: chosen,
             operations,
@@ -1215,17 +1370,21 @@ fn collect_checked(
                 "unit execution plan differs from registered operations/order/bounds".into(),
             );
         }
-        replay_tools(req, &routes, &plan, &operations, declarations)?;
-        replay_receipts(
-            req,
-            reader,
-            snapshot,
-            &routes,
-            &plan,
-            &operations,
-            &unit_results,
-            &not_required,
-            e,
+        after_success(
+            replay_tools(req, &routes, &plan, &operations, declarations),
+            || {
+                replay_receipts(
+                    req,
+                    reader,
+                    snapshot,
+                    &routes,
+                    &plan,
+                    &operations,
+                    &unit_results,
+                    &not_required,
+                    e,
+                )
+            },
         )?;
         results.push(CheckResult {
             id: format!("ci.unit.{}", input.unit),
@@ -1278,7 +1437,7 @@ fn collect_checked(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16adeb6aed102fabfaa41788bf4a54992568e547e2689aadbf503d7adf6e17e9 Read the report within the configured bound and restore its transport through admitted_report, unit_originals and validate_producer.
+// verus-boundary e6c500a793cb7942fb5305e6ce3d55faef08a1929cb3571e1f79aca11940e542 Read bounded report bytes and supply observed digest and artifact policy to restore_input before unit_originals and validate_producer.
 fn read_unit_input(
     req: &Request,
     input: &originals::ReportInput,
@@ -1293,40 +1452,46 @@ fn read_unit_input(
         "report_bytes",
         limits.report_bytes,
     )?;
-    let admitted = requirements::admitted_report(&bytes, &sha256(&bytes), &input.sha256)
-        .ok_or_else(|| format!("unit report digest mismatch: {}", input.unit))?;
-    if input
-        .artifacts
-        .as_ref()
-        .is_some_and(|t| !p.in_artifact_directory(&t.directory))
-    {
-        return Err("original evidence transport is not a declared artifact".into());
-    }
-    let originals = unit_originals(
-        &req.host_root,
-        config,
-        &input.unit,
-        admitted,
-        input.artifacts.as_ref(),
-        |o, limit| {
-            let path = originals::original_path(&req.host_root, o, input.artifacts.as_ref())?;
-            read(
-                &req.host_root,
-                &path,
-                p,
-                "report_bytes (original/stream budget)",
-                limit,
-            )
+    restore_input(
+        &bytes,
+        &sha256(&bytes),
+        &input.sha256,
+        format!("unit report digest mismatch: {}", input.unit),
+        || {
+            input
+                .artifacts
+                .as_ref()
+                .is_none_or(|t| p.in_artifact_directory(&t.directory))
         },
-    )?;
-    originals.validate_producer(config)?;
+        |admitted| {
+            let originals = unit_originals(
+                &req.host_root,
+                config,
+                &input.unit,
+                admitted,
+                input.artifacts.as_ref(),
+                |o, limit| {
+                    let path =
+                        originals::original_path(&req.host_root, o, input.artifacts.as_ref())?;
+                    read(
+                        &req.host_root,
+                        &path,
+                        p,
+                        "report_bytes (original/stream budget)",
+                        limit,
+                    )
+                },
+            )?;
+            originals.validate_producer(config)?;
 
-    Ok(originals)
+            Ok(originals)
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bd6c5c5abe80cba769e31a04e2be65b33d210aae4fce17f5f487f77cf93cb4d7 Deserialize the prepared request and stdout into preparation_matches, report_source and OriginalBinding and preserve native host paths.
-fn decode_unit_input(
+// verus-boundary 258bfb71c9b69a46e66b6dc4addd3e2b1c5ca01ed442f6f4db82d91685c6aa13 Deserialize the prepared request and stdout into preparation_matches, report_source and OriginalBinding and preserve native host paths.
+pub fn decode_unit_input(
     req: &Request,
     input: &originals::ReportInput,
     report: &Value,
@@ -1393,15 +1558,18 @@ fn decode_unit_input(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f29d9f325e56758eeb41153f7e6e26419faba5b2317006d8003cb891b9ed4350 Obtain literal and inherited keys from native JSON maps for environment_valid.
-fn check_environment(environment_policy: &Value, plan: &Execution) -> Result<(), String> {
+// verus-boundary e9d584643e2ed8f9cbad059e375fb6919e964c0da8b09f2a9dda0aaf61ba8886 Obtain literal and inherited keys from native JSON maps for environment_valid.
+pub fn check_environment(
+    environment_policy: &Value,
+    environment: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let literals = environment_policy["values"]
         .as_object()
         .ok_or("environment literals missing")?;
     environment_valid(
-        literals.iter().all(|(key, value)| {
-            plan.environment.get(key).map(|s| object!(s)).as_ref() == Some(value)
-        }),
+        literals
+            .iter()
+            .all(|(key, value)| environment.get(key).map(|s| object!(s)).as_ref() == Some(value)),
         || {
             environment_policy["inherit"]
                 .as_array()
@@ -1411,9 +1579,7 @@ fn check_environment(environment_policy: &Value, plan: &Execution) -> Result<(),
                         .filter_map(Value::as_str)
                         .chain(literals.keys().map(String::as_str))
                         .collect();
-                    plan.environment
-                        .keys()
-                        .all(|key| allowed.contains(key.as_str()))
+                    environment.keys().all(|key| allowed.contains(key.as_str()))
                 })
         },
     )
@@ -1421,7 +1587,7 @@ fn check_environment(environment_policy: &Value, plan: &Execution) -> Result<(),
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 21ce6c26d29f34d8b661a8f1135de75d8fd0c37af94988aef47c2a03f27a1ce5 Resolve the declared tool set and supply captured processes to VersionBinding and check_unit_version, including the routes replay.
+// verus-boundary b7563c9d12592b0c3475e7dd071ed7f446268833c210d0b73a3c194da3b0f115 Compare native plan tool sets, locate each unique_declaration and supply the captured process to VersionBinding and check_unit_version with its route query.
 fn replay_tools(
     req: &Request,
     routes: &Path,
@@ -1434,16 +1600,10 @@ fn replay_tools(
         return Err("unit tool set differs from plan".into());
     }
     for (id, tool) in &plan.tools {
-        let definitions: Vec<_> = declarations
-            .as_array()
-            .ok_or("tool declarations missing")?
-            .iter()
-            .filter(|v| v["id"] == *id)
-            .collect();
-        if definitions.len() != 1 {
-            return Err("unit tool declaration missing/ambiguous".into());
-        }
-        let declaration = definitions[0];
+        let definitions = declarations.as_array().ok_or("tool declarations missing")?;
+        let index = unique_declaration(definitions.len(), |i| definitions[i]["id"] == *id)
+            .ok_or("unit tool declaration missing/ambiguous")?;
+        let declaration = &definitions[index];
         process(
             &tool.version,
             tool.version.environment_digest == crate::codec::digest(&tool.version.environment)?,
@@ -1498,7 +1658,7 @@ fn replay_tools(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 694fea485c225971dabf5bd8d60b21697ba56ba0f5034e1f845707ee5226ec47 Expand native process receipts and query routes in order for execution_error, bind_receipt, operation_accepted and coverage_accepted.
+// verus-boundary ade733d48b932dd0222dd34ecb975254cfba6da2cd9c846d1af9b321f2feaf6d Expand and close the evidence session, batch successful receipts through routes, then supply checks and source observations to verify_in_order, bind_receipt, after_success, operation_accepted and coverage_accepted.
 fn replay_receipts(
     req: &Request,
     reader: &Reader,
@@ -1545,30 +1705,39 @@ fn replay_receipts(
                 .map(|receipt| (op.method.operation.as_str(), receipt))
         })
         .collect();
-    let mut checks = super::route_query::check_receipts(&req.host_root, routes, plan, supplied)?;
-    for ((operation, row), receipt) in operations.iter().zip(executed).zip(receipts) {
+    let checks = std::cell::RefCell::new(super::route_query::check_receipts(
+        &req.host_root,
+        routes,
+        plan,
+        supplied,
+    )?);
+    let verified = verify_in_order(operations.len(), |i| {
+        let operation = &operations[i].method.operation;
         bind_receipt(
-            receipt.as_ref().map_err(Clone::clone),
-            || checks.remove(&operation.method.operation).flatten(),
+            receipts[i].as_ref().map_err(Clone::clone),
+            || checks.borrow_mut().remove(operation).flatten(),
             |receipt| {
-                binding.check("passed", operation.method.operation.as_str(), Some(receipt))?;
-                if !verified_collection::operation_accepted(
-                    unit_results,
-                    &operation.method.operation,
-                    row["operation"].as_str(),
-                    receipt.process.exit_code,
-                    receipt.process.failure.is_some(),
-                ) {
-                    return Err("unit operation original evidence failed or disagrees".into());
-                }
-                Ok(())
+                after_success(binding.check("passed", operation, Some(receipt)), || {
+                    if !verified_collection::operation_accepted(
+                        unit_results,
+                        operation,
+                        executed[i]["operation"].as_str(),
+                        receipt.process.exit_code,
+                        receipt.process.failure.is_some(),
+                    ) {
+                        return Err("unit operation original evidence failed or disagrees".into());
+                    }
+                    Ok(())
+                })
             },
-        )?;
-    }
+        )
+        .err()
+    });
     // Successful replacement markers are not emitted by the scoped producer.
-    if !verified_collection::coverage_accepted(unit_results, &expected_ids, &not_required_ids) {
-        return Err("unit result coverage differs from plan".into());
-    }
-
-    Ok(())
+    after_success(verified.map_err(|(_, error)| error), || {
+        if !verified_collection::coverage_accepted(unit_results, &expected_ids, &not_required_ids) {
+            return Err("unit result coverage differs from plan".into());
+        }
+        Ok(())
+    })
 }

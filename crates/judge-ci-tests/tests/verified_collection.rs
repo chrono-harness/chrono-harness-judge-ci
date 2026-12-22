@@ -162,7 +162,7 @@ fn replacement_stays_blocked_until_its_own_plan_exists() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn retained_session_reuses_live_handles_and_closes_only_the_last_owner() {
-    use policy::retained_session::{close_last, reuse_or_open};
+    use policy::retained_session::{CloseFailure, close_last, close_result, reuse_or_open};
     let live = std::rc::Rc::new(7u8);
     let reused = reuse_or_open::<_, (), _>(Some(live.clone()), || panic!("reopened")).unwrap();
     assert!(std::rc::Rc::ptr_eq(&live, &reused));
@@ -172,6 +172,183 @@ fn retained_session_reuses_live_handles_and_closes_only_the_last_owner() {
     assert_eq!(close_last(exclusive, |value| Err(value)), Err(7));
     assert_eq!(reuse_or_open::<u8, _, _>(None, || Err("open")), Err("open"));
     assert_eq!(reuse_or_open::<_, (), _>(None, || Ok(9)), Ok(9));
+    assert!(matches!(
+        close_result(Ok(7), Err("close")),
+        Err(CloseFailure::Single("close"))
+    ));
+    assert!(matches!(
+        close_result::<(), _>(Err("read"), Err("close")),
+        Err(CloseFailure::Both("read", "close"))
+    ));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn report_recovery_binds_bytes_before_transport_and_charges_only_returned_streams() {
+    use policy::unit_admission::{
+        FileRejection, file_read_cap, restore_input, restore_reference, restore_stream,
+    };
+    assert!(matches!(
+        file_read_cap(false, 8, 7),
+        Err(FileRejection::NotRegular)
+    ));
+    assert!(matches!(
+        file_read_cap(true, 8, 7),
+        Err(FileRejection::TooLarge)
+    ));
+    assert!(matches!(file_read_cap(true, 7, 7), Ok(8)));
+    assert!(matches!(file_read_cap(true, 0, u64::MAX), Ok(u64::MAX)));
+    let unused = |_: &[u8]| -> Result<(), String> { panic!("restored rejected input") };
+    assert_eq!(
+        restore_input(
+            b"data",
+            "a",
+            "b",
+            "digest".into(),
+            || panic!("inspected transport"),
+            unused
+        )
+        .unwrap_err(),
+        "digest"
+    );
+    assert_eq!(
+        restore_input(b"data", "a", "a", "digest".into(), || false, unused).unwrap_err(),
+        "original evidence transport is not a declared artifact"
+    );
+    assert_eq!(
+        restore_reference::<(), _>("wrong", || panic!("resolved reference")).unwrap_err(),
+        "unit report reference schema mismatch"
+    );
+    let mut remaining = 5;
+    let original = restore_input(
+        b"data",
+        "a",
+        "a",
+        "digest".into(),
+        || true,
+        |bytes| {
+            restore_reference("chrono-check-reference/v1", || {
+                restore_stream(&mut remaining, Ok(bytes.to_vec()))
+            })
+        },
+    )
+    .unwrap();
+    assert_eq!(original, b"data");
+    assert_eq!(remaining, 1);
+    assert_eq!(
+        restore_stream(&mut remaining, Err("lost stream")),
+        Err("lost stream")
+    );
+    assert_eq!(remaining, 1);
+    assert_eq!(
+        restore_stream::<()>(&mut remaining, Ok(vec![0])),
+        Ok(vec![0])
+    );
+    assert_eq!(remaining, 0);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn environment_literals_precede_inherited_inputs_and_declarations_must_be_unique() {
+    use policy::unit_admission::{check_environment, unique_declaration};
+    use serde_json::json;
+    let actual = std::collections::BTreeMap::from([
+        ("K".into(), "value".into()),
+        ("PATH".into(), "bin".into()),
+    ]);
+    let check = |policy| check_environment(&policy, &actual);
+    assert_eq!(
+        check(json!({})).unwrap_err(),
+        "environment literals missing"
+    );
+    assert_eq!(
+        check(json!({"values":{"K":false},"inherit":[]})).unwrap_err(),
+        "unit environment differs from registered literal values"
+    );
+    assert_eq!(
+        check(json!({"values":{"K":"value"},"inherit":[null]})).unwrap_err(),
+        "unit environment contains unregistered inherited input"
+    );
+    check(json!({"values":{"K":"value"},"inherit":["PATH"]})).unwrap();
+    check(json!({"values":{"K":"value"}})).unwrap();
+    check(json!({"values":{"K":"value"},"inherit":false})).unwrap();
+    let ids = ["run", "lint", "run", "probe"];
+    assert_eq!(unique_declaration(ids.len(), |i| ids[i] == "lint"), Some(1));
+    assert_eq!(unique_declaration(ids.len(), |i| ids[i] == "missing"), None);
+    assert_eq!(
+        unique_declaration(ids.len(), |i| {
+            assert!(i < 3);
+            ids[i] == "run"
+        }),
+        None
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn replay_stops_at_the_first_expansion_route_or_binding_error_before_coverage() {
+    use policy::unit_admission::{after_success, bind_receipt, expand_record, verify_in_order};
+    use std::cell::RefCell;
+    let unused = || -> Result<usize, String> { panic!("expanded invalid envelope") };
+    assert_eq!(
+        expand_record(true, false, unused).unwrap_err(),
+        "unit execution has duplicate process evidence"
+    );
+    assert_eq!(
+        expand_record(false, false, unused).unwrap_err(),
+        "unit execution process encoding required"
+    );
+    assert_eq!(
+        expand_record(true, true, unused).unwrap_err(),
+        "unit execution has duplicate process evidence"
+    );
+    assert_eq!(
+        after_success::<(), _, _>(Err("version"), || panic!("checked receipts")),
+        Err("version")
+    );
+    let rows = [
+        expand_record(false, true, || Ok(10)),
+        expand_record(false, true, || Ok(11)),
+        expand_record(false, true, || Err("expand".into())),
+    ];
+    let run = |count, route, binding| {
+        let calls = RefCell::new(vec![]);
+        let outcome = verify_in_order(count, |i| {
+            bind_receipt(
+                rows[i].as_ref().map_err(Clone::clone),
+                || {
+                    calls.borrow_mut().push(("route", i));
+                    (i == route).then(|| "route".into())
+                },
+                |receipt| {
+                    assert_eq!(*receipt, i + 10);
+                    calls.borrow_mut().push(("bind", i));
+                    if i == binding {
+                        Err("bind".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .err()
+        });
+        let result = after_success(outcome, || {
+            calls.borrow_mut().push(("coverage", count));
+            Ok(())
+        });
+        (result, calls.into_inner())
+    };
+    assert_eq!(run(3, 0, 0), (Err((0, "route".into())), vec![("route", 0)]));
+    assert_eq!(
+        run(3, 1, 0),
+        (Err((0, "bind".into())), vec![("route", 0), ("bind", 0)])
+    );
+    let prefix = vec![("route", 0), ("bind", 0), ("route", 1), ("bind", 1)];
+    assert_eq!(run(3, 2, 2), (Err((2, "expand".into())), prefix.clone()));
+    assert_eq!(
+        run(2, 2, 2),
+        (Ok(()), [prefix, vec![("coverage", 2)]].concat())
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1998,6 +2175,58 @@ fn unit_environment_identities_verify_the_producers_program_offline() {
     };
     validate(&record, false).unwrap();
     assert!(validate(&record, true).is_err());
+    let mut ambiguous = record.clone();
+    ambiguous["stdout"] = json!("different");
+    ambiguous
+        .as_object_mut()
+        .unwrap()
+        .remove("environment_representation");
+    assert_eq!(
+        validate(&ambiguous, false).unwrap_err(),
+        "unit environment representation missing"
+    );
+    ambiguous["environment_representation"] = json!(false);
+    assert_eq!(
+        validate(&ambiguous, false).unwrap_err(),
+        "unit environment representation must be a string"
+    );
+    ambiguous["environment_representation"] = json!("sha256");
+    assert_eq!(
+        validate(&ambiguous, true).unwrap_err(),
+        "unsupported unit environment representation"
+    );
+    assert_eq!(
+        validate(&ambiguous, false).unwrap_err(),
+        "unit original process bytes or identity mismatch"
+    );
+    let mut invalid = record.clone();
+    invalid["environment"]["PATH"] = json!("plaintext");
+    invalid["program_candidates_sha256"] = Value::Null;
+    invalid["unit_environment_digest"] = json!(
+        digest(&json!([
+            invalid["environment_digest"],
+            invalid["environment"],
+            null
+        ]))
+        .unwrap()
+    );
+    assert_eq!(
+        validate(&invalid, false).unwrap_err(),
+        "invalid unit environment identity"
+    );
+    invalid["environment"] = identities.clone();
+    invalid["unit_environment_digest"] = json!(
+        digest(&json!([
+            invalid["environment_digest"],
+            invalid["environment"],
+            null
+        ]))
+        .unwrap()
+    );
+    assert_eq!(
+        validate(&invalid, false).unwrap_err(),
+        "unit program candidate identities missing"
+    );
     for (field, bad_value) in [
         ("environment_representation", json!("unknown")),
         ("unit_environment_digest", json!("1".repeat(64))),
@@ -2025,4 +2254,99 @@ fn unit_environment_identities_verify_the_producers_program_offline() {
     record["environment"] = original_env;
     validate(&record, false).unwrap();
     validate(&record, true).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn collected_stdout_and_inline_response_bind_the_original_before_plan_replay() {
+    use chrono_judge_ci::{
+        codec::digest,
+        originals::ReportInput,
+        unit_originals,
+        wire::{CheckConfig, Request},
+    };
+    use policy::unit_admission::decode_unit_input;
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let hash = |bytes: &[u8]| -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let mut config: CheckConfig =
+        serde_json::from_str(include_str!("fixtures/unit-profile.json")).unwrap();
+    config.judge.program = "tools/judge".into();
+    let input = ReportInput {
+        unit: "unit-a".into(),
+        path: "unit.json".into(),
+        sha256: "a".repeat(64),
+        runner_sha256: "b".repeat(64),
+        judge_sha256: "c".repeat(64),
+        artifacts: None,
+    };
+    let request: Request = serde_json::from_value(json!({
+        "scope":{"kind":"unit","unit":"unit-a"},"protocol":"chrono-ci-judge/v2","request_id":"job",
+        "host_root":"/producer","config_path":"profile","config_sha256":"d".repeat(64),
+        "candidate":"e".repeat(40),"initial":true
+    }))
+    .unwrap();
+    let reply = json!({"protocol":"chrono-ci-judge/v2","request_id":"job","status":"passed",
+        "results":[{"id":"compile","status":"passed","cause":"ok","exit_code":0}],"evidence":{"unit":"unit-a"}});
+    let stdout = serde_json::to_vec(&reply).unwrap();
+    let env = json!({});
+    let report = json!({"schema":"chrono-check-report/v1","request":request,
+        "response":reply,"runner":{"sha256":input.runner_sha256},
+        "judge":{"argv":["/producer/tools/judge"],"executable":"/producer/tools/judge","cwd":"/producer",
+            "environment":env,"environment_digest":digest(&env).unwrap(),"environment_representation":"sha256",
+            "unit_environment_digest":digest(&json!([digest(&env).unwrap(),env,null])).unwrap(),
+            "stdin_sha256":hash(&serde_json::to_vec(&request).unwrap()),"stdout_bytes":stdout,
+            "stdout_sha256":hash(&stdout),"stdout":std::str::from_utf8(&stdout).unwrap(),
+            "stderr_bytes":[255],"stderr_sha256":hash(&[255]),"stderr":"\u{fffd}","exit_code":0,
+            "sha256":input.judge_sha256}});
+    let mut originals = unit_originals(
+        &request.host_root,
+        &config,
+        &input.unit,
+        &serde_json::to_vec(&report).unwrap(),
+        None,
+        |_, _| panic!("inline"),
+    )
+    .unwrap();
+    originals.validate_producer(&config).unwrap();
+    let decode = |unit: &chrono_judge_ci::UnitOriginals, retained| {
+        decode_unit_input(
+            &request,
+            &input,
+            &unit.report,
+            &unit.request,
+            &unit.producer,
+            retained,
+        )
+    };
+    assert_eq!(decode(&originals, false).unwrap().results[0].id, "compile");
+    originals.report["judge"]["program_candidates_sha256"] = json!(null);
+    assert_eq!(
+        originals.validate_producer(&config).unwrap_err(),
+        "unit judge command differs from profile"
+    );
+    originals.report["response"]["results"][0]["cause"] = json!("changed");
+    let mismatch = "unit endpoints/config/scope/executable/original response mismatch: unit-a";
+    assert_eq!(decode(&originals, false).unwrap_err(), mismatch);
+    assert_eq!(decode(&originals, true).unwrap().results[0].cause, "ok");
+    originals.producer.stdin_sha256 = "0".repeat(64);
+    assert_eq!(decode(&originals, true).unwrap_err(), mismatch);
+    originals.report["response"]["results"][0]["exit_code"] = json!(1);
+    assert_eq!(
+        decode(&originals, false).unwrap_err(),
+        "passed result has failing exit"
+    );
+    originals.producer.stdout_bytes.clear();
+    originals.request.observations = json!({"preparation":{"result":{
+        "schema":"binding","request_sha256":"a".repeat(64),"source":"source","profile":"another",
+        "candidate":request.candidate,"initial":true,"scope":request.scope,"evidence":{},"originals":[]}}});
+    assert_eq!(
+        decode(&originals, false).unwrap_err(),
+        "original preparation differs from collected unit"
+    );
 }
