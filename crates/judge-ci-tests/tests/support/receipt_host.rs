@@ -601,8 +601,7 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                     q["filemap"]["execution_scheduling"],
                     docs["map"]["execution_scheduling"]
                 );
-                bindings["test:host-bootstrap-native-tests"] =
-                    json!([{"operation":"test.host-bootstrap-native-tests","owner":"project:app"}]);
+                bindings["test:host-bootstrap-native-tests"] = json!([{"operation":"test.host-bootstrap-native-tests","owner":"project:bootstrap"}]);
             }
             json!({"bindings":bindings,
             "startup":f["startup"]["startup_execution"]})

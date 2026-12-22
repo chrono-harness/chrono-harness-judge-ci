@@ -183,12 +183,22 @@ mod publication {
             );
             self.data["documents"]["config"] = config;
             startup[".chrono-harness/ci/bootstrap-unit.json"]["projects"] = json!("projects");
+            // The closure reaches project:app only. Startup evidence must be
+            // selected by the changed core document, not by a shared owner.
             startup["startup_execution"]["methods"]["Ok"][RUN][0] =
-                json!({"owner":"project:app","tool":"compiler","argv":[RUN]});
-            startup["startup_execution"]["owners"]["Ok"][EVIDENCE] = json!(["project:app"]);
+                json!({"owner":"project:bootstrap","tool":"compiler","argv":[RUN]});
+            startup["startup_execution"]["owners"]["Ok"][EVIDENCE] = json!(["project:bootstrap"]);
             let mut method = json!({"operation":RUN,"tool":"compiler","argv":[RUN]});
-            self.data["documents"]["projects"]["projects"][0]["actions"][RUN] = method.clone();
-            method["owner"] = json!("project:app");
+            let projects = &mut self.data["documents"]["projects"];
+            projects["owners"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("bootstrap"));
+            projects["projects"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":"bootstrap","actions":{(RUN):method}}));
+            method["owner"] = json!("project:bootstrap");
             self.data["methods"][RUN] = json!([method]);
             let plan = json!({"operations":[RUN],"timeout_seconds":4,"output_limit_bytes":512});
             self.data["runner_order"] = json!({"selected":{(EVIDENCE):plan},

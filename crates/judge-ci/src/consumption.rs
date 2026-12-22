@@ -61,7 +61,7 @@ pub struct Evidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a9a64d2551b87e97b7561230650d783ff804a02c9ca5d21cc6090f3a08d34d8b Deserialize the host contract and index validated paths and chain IDs using contract_header, data_binding and evidence_id.
+// verus-boundary b7f1828aa46dfdfd0182bc54f900366b8abfb37a3e91544e74bbeb4dcbb52631 Decode the host contract and index chain IDs. Use contract_header, artifact_matches for host paths, data_binding and evidence_id for declarations.
 pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
@@ -86,7 +86,7 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
         }
         for path in [&chain.units, &chain.startup] {
             relative_path(path)?;
-            if !path.starts_with(".chrono-harness/") {
+            if !artifact_matches(b".chrono-harness/", path.as_bytes(), true) {
                 return Err("E_CONSUMPTION_SCHEMA: host path required".into());
             }
         }
@@ -97,7 +97,7 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
                 }
             }
             relative_path(&p.config)?;
-            if !p.config.starts_with(".chrono-harness/") {
+            if !artifact_matches(b".chrono-harness/", p.config.as_bytes(), true) {
                 return Err("E_CONSUMPTION_SCHEMA: host preparation path required".into());
             }
         }
@@ -333,7 +333,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d221eda057d220c487d942a78eea76392c54733714a40aae4dfb1d25fca7ea01 Decode native startup commands, claims and installed paths for installed_tool and canonical_runner, then check current_unit_tests against the plans before evidence_binding.
+// verus-boundary fd3d30ec5dfb693a5c3a557c58cc6eb11bceeb5fe10918a282adc22b469033ff Project commands, claims by operation and installed paths for producer_count, installed_tool and canonical_runner. Use current_unit_tests before evidence_binding.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -464,8 +464,20 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
             .as_array()
             .filter(|v| !v.is_empty())
             .ok_or("missing producing operations")?;
+        let mut claims = Vec::with_capacity(operations.len());
         for operation in operations {
-            method(nonempty(operation)?)?;
+            let id = nonempty(operation)?;
+            method(id)?;
+            let outputs = &s.filemap["execution_scheduling"]["claims"][id]["outputs"];
+            claims.push(
+                outputs
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::as_bytes)
+                    .collect::<Vec<_>>(),
+            );
         }
         for output in config["install"]
             .as_array()
@@ -491,19 +503,8 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
                 data_outputs.insert(destination.to_owned());
                 continue;
             }
-            let producers = operations
-                .iter()
-                .filter(|op| {
-                    s.filemap["execution_scheduling"]["claims"][op.as_str().unwrap()]["outputs"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .any(|p| p.ends_with('/') && source.starts_with(p))
-                })
-                .count();
             installed_tool(
-                producers,
+                producer_count(&claims, source.as_bytes()),
                 || {
                     [
                         &s.config["runner"]["path"],
@@ -717,9 +718,9 @@ pub fn check_scoped<'a>(
 }
 
 #[cfg(verus_keep_ghost)]
-use super::verified_text::equal_text;
+use super::verified_text::{artifact_match, artifact_matches, equal_text};
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_collection::verified_text::equal_text;
+use crate::verified_collection::verified_text::{artifact_matches, equal_text};
 use vstd::prelude::*;
 verus! {
 enum TestIssue<'a> { Missing, Name, Lookup(String), Dangling(&'a str) }
@@ -809,6 +810,41 @@ pub fn endpoint_profile<T,E,F:FnOnce()->Result<bool,E>>(
         Ok(doc) => Ok(Some(doc)),
         Err(e) => if missing_base_profile(oid,base,present)? { Ok(None) } else { Err(e) },
     }
+}
+
+spec fn claims_source(outputs: Seq<&[u8]>, source: Seq<u8>) -> bool {
+    exists|j:int| 0 <= j < outputs.len() && artifact_match((#[trigger] outputs[j])@,source,true)
+}
+
+fn covers_source(outputs:&[&[u8]], source:&[u8]) -> (matches:bool)
+    ensures matches == claims_source(outputs@,source@),
+{
+    for i in 0..outputs.len()
+        invariant forall|j:int| 0 <= j < i ==> !artifact_match((#[trigger] outputs@[j])@,source@,true),
+    {
+        if artifact_matches(outputs[i],source,true) { return true; }
+    }
+    false
+}
+
+/// Count operation rows, even if one row declares several matching directories.
+fn producer_count(claims:&[Vec<&[u8]>], source:&[u8]) -> (count:usize)
+    ensures count == claims@.filter(|row:Vec<&[u8]>| claims_source(row@,source@)).len(),
+{
+    let ghost covers = |row:Vec<&[u8]>| claims_source(row@,source@);
+    let mut count=0usize;
+    for i in 0..claims.len()
+        invariant covers == (|row:Vec<&[u8]>| claims_source(row@,source@)),
+            count <= i, count == claims@.take(i as int).filter(covers).len(),
+    {
+        proof {
+            assert(claims@.take(i+1) =~= claims@.take(i as int).push(claims@[i as int]));
+            claims@.take(i as int).lemma_filter_push(claims@[i as int],covers);
+        }
+        if covers_source(&claims[i],source) { count+=1; }
+    }
+    assert(claims@.take(claims.len() as int) =~= claims@);
+    count
 }
 
 pub enum ToolError { Claim, Unregistered }

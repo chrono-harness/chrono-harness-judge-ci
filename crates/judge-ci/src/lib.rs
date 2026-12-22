@@ -2919,6 +2919,10 @@ fn evaluate(
     Ok(response)
 }
 
+#[cfg(verus_keep_ghost)]
+pub use super::verified_text::{artifact_match, artifact_matches};
+#[cfg(not(verus_keep_ghost))]
+pub use crate::verified_collection::verified_text::artifact_matches;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
@@ -3733,34 +3737,6 @@ pub fn valid_id(bytes: &[u8]) -> (ok: bool)
         i += 1;
     }
     i != 0
-}
-
-pub open spec fn artifact_match(name: Seq<u8>, path: Seq<u8>, directory: bool) -> bool {
-    (!directory && name == path) || (0 < name.len() <= path.len() && name.last() == 47
-        && name == path.take(name.len() as int))
-}
-
-pub fn artifact_matches(name: &[u8], path: &[u8], directory: bool) -> (ok: bool)
-    ensures ok == artifact_match(name@, path@, directory),
-{
-    if name.len() > path.len() { return false; }
-    let exact = !directory && name.len() == path.len();
-    if !exact && (name.len() == 0 || name[name.len()-1] != b'/') { return false; }
-    let mut i = 0usize;
-    while i < name.len()
-        invariant i <= name.len() <= path.len(),
-            forall|j:int| 0 <= j < i ==> name@[j] == path@[j],
-        decreases name.len() - i,
-    {
-        if name[i] != path[i] {
-            assert(path@.take(name.len() as int)[i as int] == path@[i as int]);
-            return false;
-        }
-        i += 1;
-    }
-    assert(name@ =~= path@.take(name.len() as int));
-    if exact { assert(name@ =~= path@); }
-    true
 }
 
 pub open spec fn artifact_string(name: Seq<char>, path: &str, directory: bool) -> bool {
