@@ -102,6 +102,5 @@ required_check: check
 roadmap_actions_lock: true
 strict_host_adapters:
     verus_macro_crate: vstd
-tool_install_channels: pinned
-tool_versions:
-    chrono-worktree: v0.2.2
+tool_install_channels: stable
+tool_versions: {}

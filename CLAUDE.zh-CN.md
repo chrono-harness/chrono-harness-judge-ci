@@ -1,6 +1,6 @@
 # chrono-harness/chrono-harness-judge-ci 工作说明
 
-[English](CLAUDE.md) · [中文规则原文](https://github.com/chrono-harness/chrono-harness-instructions/blob/8ca5c8c09a47aeececce1a963678d4263520e0eb/rules.json)
+[English](CLAUDE.md) · [中文规则原文](https://github.com/chrono-harness/chrono-harness-instructions/blob/c614b7dd001c307d78724ae830887942d8ea1264/rules.json)
 
 组件的用途、开发仓库和示例见 [Chrono Harness 用户与开发者入口](https://github.com/chrono-harness/chrono-harness-main)。
 
@@ -24,7 +24,7 @@ mise run harness-setup
 
 本仓选装的工具为 `cache`、`ci`、`diagnostics`、`distribution`、`harness`、`host-bootstrap`、`host-release`、`inputs`、`instructions`、`judge-ci`、`judge-cost`、`judge-filemap`、`judge-mixed`、`judge-projects`、`registration`、`judge-routes`、`judge-workflow`、`pr`、`test-git`、`worktree`、`verus`。
 
-本仓安装选择保存在 `.chrono-harness/template-answers.yml`，版本和平台校验值保存在 `.config/mise/conf.d/chrono-harness.toml`。
+普通安装按[安装请求](.chrono-harness/installer/request.json)为每个 Chrono 命令选择最新公开正式版。[mise 配方](.config/mise/conf.d/chrono-harness.toml)保留回退版本及 Rust 与 Verus 配对。[CI 组件](.chrono-harness/ci/fixed-components/action.yml)独立固定版本。
 
 ## 基础指令
 
