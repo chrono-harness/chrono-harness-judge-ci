@@ -1,22 +1,61 @@
 //! Rust command double for the CI judge's registered process interfaces.
-//! The driver gets a private PATH. No Git, compiler, judge or runner is invoked.
+//! The driver gets a private PATH. Only the test double runs as an external command.
+#![allow(unexpected_cfgs)]
+use vstd::prelude::*;
+
+verus! {
+/// The second diagnostic must not obscure a failure of the first receipt.
+fn route_error(first:bool, expansion:bool, index:usize) -> (cause:Option<&'static str>)
+    ensures cause == if index == 0 && first { Some("original rejected") }
+        else if index == 1 && (first || expansion) { Some("later error") } else { None },
+{
+    if index == 0 && first { Some("original rejected") }
+    else if index == 1 && (first || expansion) { Some("later error") } else { None }
+}
+
+#[cfg(verus_keep_ghost)]
+pub fn first_receipt_error_wins() {
+    let check = |i: usize| -> (out: Option<&'static str>)
+        ensures out == if i == 0 { Some("original rejected") }
+            else if i == 1 { Some("later error") } else { None },
+    { route_error(true, false, i) };
+    let result = super::policy::unit_admission::verify_in_order(2, check);
+    assert(!check.ensures((0usize,), None));
+    match result {
+        Ok(()) => { assert(check.ensures((0usize,), None)); },
+        Err((i, e)) => {
+            if i > 0 { assert(check.ensures((0usize,), None)); }
+            assert(i == 0 && e == "original rejected");
+        },
+    }
+    assert(result == Err((0usize,"original rejected")));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 use chrono_judge_ci::{codec, originals::FullManifest, wire::Request};
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use sha2::{Digest, Sha256};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     env, fs,
     io::{self, BufRead, Read, Write},
     path::Path,
 };
 
+#[cfg(not(verus_keep_ghost))]
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn read(path: &str) -> Value {
     serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn log(name: &str) {
     let mut out = fs::OpenOptions::new()
         .create(true)
@@ -26,6 +65,7 @@ fn log(name: &str) {
     out.write_all(format!("{name}\n").as_bytes()).unwrap();
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn drive(root: &Path, input: Value) -> Result<Value, String> {
     match input["entry"].as_str().unwrap() {
         "query" => chrono_judge_ci::requirements::query(
@@ -54,6 +94,7 @@ fn drive(root: &Path, input: Value) -> Result<Value, String> {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn main() {
     let args: Vec<_> = env::args().skip(1).collect();
     let root = env::current_dir().unwrap();
@@ -156,6 +197,7 @@ fn main() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, String> {
     let base = &f["base"];
     let head = &f["head"];
@@ -268,6 +310,7 @@ fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, St
     })
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn observe(f: &Value, op: &str, q: &Value) -> Value {
     let docs = &f["documents"];
     let selected = json!(["test:app"]);
@@ -333,6 +376,7 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn process(tool: &Path, arg: &str) -> Value {
     let empty = hash(&[]);
     let environment = json!({"A":"local"});
@@ -343,6 +387,7 @@ fn process(tool: &Path, arg: &str) -> Value {
         "stdout_complete":true,"stderr_complete":true,"owned_work_joined":true})
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn single(f: &Value, op: &str, q: &Value) -> Value {
     let root = env::current_dir().unwrap();
     let tool = root.join("compiler");
@@ -429,8 +474,8 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                 assert_eq!(q["receipts"]["build"]["operation"], "build");
             }
             json!({"plan":"fixed","operations":{
-                "build":if fault=="route" {json!("original rejected")}else{Value::Null},
-                "check":if fault=="route" || fault=="expand" {json!("later error")}else{Value::Null}}})
+                "build":route_error(fault=="route",fault=="expand",0),
+                "check":route_error(fault=="route",fault=="expand",1)}})
         }
         _ => panic!("unexpected single command {op}"),
     }

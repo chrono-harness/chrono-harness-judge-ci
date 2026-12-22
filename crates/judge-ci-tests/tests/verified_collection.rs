@@ -1761,6 +1761,10 @@ fn prepared_directories_and_reader_limit_gate_the_original_write() {
 mod native_requirements;
 
 #[cfg(verus_keep_ghost)]
+#[path = "support/receipt_host.rs"]
+mod receipt_host;
+
+#[cfg(verus_keep_ghost)]
 #[path = "impact_query.rs"]
 mod impact_query;
 
