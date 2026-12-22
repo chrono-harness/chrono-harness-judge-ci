@@ -374,6 +374,12 @@ fn session(
                 tree[name] = json!({"kind":kind,"mode":mode,
                     "oid":if changed && q["endpoint"]=="candidate" {head} else {base}});
             }
+            if let Some(extra) = f["extra_tracked"][q["endpoint"].as_str().unwrap()].as_array() {
+                for path in extra {
+                    tree[path.as_str().unwrap()] =
+                        json!({"kind":"blob","mode":"100644","oid":base});
+                }
+            }
             tree
         }
         "registry-at" | "registry-snapshot" => {
@@ -456,7 +462,7 @@ fn session(
         }
         "checkout-excluding" => {
             json!({"head":head,"tracked":if fault=="post" && checkouts==2 {vec!["src.rs"]}else{vec![]},
-            "untracked":[],"index_flags":[]})
+            "untracked":f.get("untracked").cloned().unwrap_or_else(||json!([])),"index_flags":[]})
         }
         "observation" => f["facts"].clone(),
         "checkout-index-issue" | "validate-request" => Value::Null,
@@ -657,6 +663,17 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             );
             if f["fault"] == "affected" {
                 reached.push("file:effective");
+            }
+            if f["fault"] == "missing-closure" {
+                let graph = json!([{"from":"file:src.rs","kind":"test-execution","to":"test:app"}]);
+                assert_eq!(q["base"], graph);
+                assert_eq!(q["candidate"], graph);
+                log(if q["reachable_only"].as_bool().unwrap() {
+                    "reachable-only"
+                } else {
+                    "full-graph"
+                });
+                return json!({"selected_tests":selected,"reached":reached,"edges":q["candidate"]});
             }
             json!({"selected_tests":selected,"reached":reached,"edges":q["candidate"],"closure":{"selected":selected}})
         }
