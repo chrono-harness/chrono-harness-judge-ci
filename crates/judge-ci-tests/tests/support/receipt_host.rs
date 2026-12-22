@@ -218,6 +218,8 @@ fn mock() {
                         ])
                     } else if !fixture["history"].is_null() {
                         json!(["file:map", "file:profile", "file:src.rs", "project:app"])
+                    } else if !fixture["tree_modes"].is_null() {
+                        json!(["file:projects", "file:src.rs", "project:app"])
                     } else {
                         json!(["file:src.rs", "project:app"])
                     }
@@ -624,6 +626,9 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 vec!["file:.chrono-harness/ci/bootstrap-core.json", "file:src.rs"]
             } else if !f["history"].is_null() {
                 vec!["file:map", "file:profile", "file:src.rs"]
+            } else if !f["tree_modes"].is_null() {
+                // The executable bit on projects changed, even with the same OID.
+                vec!["file:projects", "file:src.rs"]
             } else {
                 vec!["file:src.rs"]
             };
