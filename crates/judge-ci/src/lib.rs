@@ -542,7 +542,7 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 38c5e96ebc243c63b3cd0a6f0870749a97e531a1dd36b37257ae345cbbffcc18 Project FILEMAP fields for file_declaration and read Git link targets. Pass the pinned tree, input list and registry paths to missing_required_file.
+// verus-boundary 84f7fb2a0b4b795e62e846fdaa9cd3605a0d68f473b753e1a6f8995521ee82c8 Project FILEMAP fields for file_declaration and provide Git bytes, UTF-8 decoding and tree lookups to verify_link. Pass the pinned tree, input list and registry paths to missing_required_file.
 fn read_file_rows(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
@@ -599,12 +599,15 @@ fn read_file_rows(
                 let target = declaration
                     .and_then(Value::as_str)
                     .ok_or("missing symlink target")?;
-                if String::from_utf8(at(reader, root, oid, path)?).map_err(|e| e.to_string())?
-                    != target
-                {
-                    return Err(format!("symlink target mismatch: {path}"));
-                }
-                check_tree_alias(tree, path, target)?;
+                verify_link(
+                    target,
+                    || String::from_utf8(at(reader, root, oid, path)?).map_err(|e| e.to_string()),
+                    |matched| check_tree_alias(tree, path, matched),
+                )
+                .map_err(|issue| match issue {
+                    LinkIssue::Observation(e) => e,
+                    LinkIssue::Mismatch => format!("symlink target mismatch: {path}"),
+                })?;
             }
             LinkAction::Missing => return Err(format!("undeclared symlink: {path}")),
             LinkAction::WrongMode => {
@@ -4029,6 +4032,36 @@ pub fn link_action(mode: &str, declaration: Option<bool>) -> (action: LinkAction
     if mode == "120000" {
         if declaration == Some(true) { LinkAction::Read } else { LinkAction::Missing }
     } else if declaration.is_some() { LinkAction::WrongMode } else { LinkAction::Plain }
+}
+
+enum LinkIssue { Observation(String), Mismatch }
+
+/// Preserve the pinned blob read/decoding error. Only a byte-exact target
+/// may proceed to the tree resolver, whose rejection must also propagate.
+fn verify_link<'a,R:FnOnce()->Result<String,String>,V:FnOnce(&'a str)->Result<(),String>>(
+    target:&'a str,read:R,validate:V) -> (out:Result<(),LinkIssue>)
+    requires read.requires(()),
+        (exists|actual:String| read.ensures((),Ok(actual)) && actual@ == target@) ==>
+            validate.requires((target,)),
+    ensures
+        (out matches Err(LinkIssue::Observation(e)) && read.ensures((),Err(e))) ||
+        (exists|actual:String| read.ensures((),Ok(actual)) && if actual@ != target@ {
+            out == Err(LinkIssue::Mismatch)
+        } else { match out {
+            Ok(())=>exists|v:()| validate.ensures((target,),Ok(v)),
+            Err(LinkIssue::Observation(e))=>validate.ensures((target,),Err(e)),
+            _=>false,
+        }}),
+{
+    let actual=match read() {
+        Ok(value)=>value,
+        Err(e)=>return Err(LinkIssue::Observation(e)),
+    };
+    if actual.as_str() != target {return Err(LinkIssue::Mismatch);}
+    match validate(target) {
+        Ok(value)=>{assert(validate.ensures((target,),Ok(value))); Ok(())},
+        Err(e)=>Err(LinkIssue::Observation(e)),
+    }
 }
 
 pub enum EdgeAction { Unsupported, WrongJudge, Trigger, Unresolved, Unbound, WrongTest, Insert }
