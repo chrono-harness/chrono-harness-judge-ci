@@ -53,95 +53,109 @@ pub fn retain_git_facts(root: &Path, directory: &str, text: String) -> Result<Or
 
 /// Encode only ancillary evidence. Keep native CI decisions directly comparable.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f02686b0515adecf1b805e955ca705168ec5b82b2b1728fa18c727d539e58bae Encode JSON using zstd and base64 for the sizes admitted by compact_candidate.
-fn compact_field(evidence: &mut Value, key: &str) -> Result<(), String> {
+// verus-boundary b0186f7ca55b46354749cf10293e1d79657c6f573928bce898dec8ac7630681a Supply JSON bytes, the zstd/base64 envelope and its measured size to smaller_evidence.
+fn compact_field(response: crate::Response, key: &'static str) -> Result<crate::Response, String> {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    let Some(value) = evidence.get_mut(key) else {
-        return Ok(());
-    };
-    let raw = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    if !compact_candidate(raw.len(), None) {
-        return Ok(());
-    }
-    let compressed = zstd::bulk::compress(&raw, 9).map_err(|e| e.to_string())?;
-    let encoded = json!({
-        "schema": "chrono-ci-evidence-zstd/v1",
-        "bytes": raw.len(),
-        "sha256": crate::files::sha256(&raw),
-        "base64": STANDARD.encode(compressed)
-    });
-    if compact_candidate(raw.len(), Some(encoded.to_string().len())) {
-        *value = encoded;
-    }
-    Ok(())
+    let raw = response
+        .evidence
+        .get(key)
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    smaller_evidence(
+        response,
+        raw,
+        |raw| {
+            let compressed = zstd::bulk::compress(&raw, 9).map_err(|e| e.to_string())?;
+            let encoded = json!({
+                "schema": "chrono-ci-evidence-zstd/v1",
+                "bytes": raw.len(),
+                "sha256": crate::files::sha256(&raw),
+                "base64": STANDARD.encode(compressed)
+            });
+            Ok((encoded.to_string().len(), encoded))
+        },
+        |mut response, encoded| {
+            response.evidence[key] = encoded;
+            response
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8b2c2e83b132ed029dd78151c977668ae0f1daf21e5d6a3ee7d77cecf62185b3 Measure the serialized response and replace its named ancillary JSON fields with digests on needs_original overflow.
+// verus-boundary 3f2d0d6d94ca6c3c47217d1cb38ae641a823e8b199a89716638bd58fe246974b Measure JSON and supply field removal, serialization and digest insertion to digest_requirements.
 pub fn compact_requirements(reply: &mut Value) -> Result<(), String> {
     let size = serde_json::to_vec(reply).map_err(|e| e.to_string())?.len();
-    if needs_original(size as u64, 8 * 1024 * 1024) {
-        for key in ["selection_explanation", "git_facts", "filemap_git_facts"] {
-            if let Some(value) = reply.as_object_mut().and_then(|fields| fields.remove(key)) {
-                let raw = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
-                reply["evidence_digests"][key] = json!({
-                    "bytes": raw.len(),
-                    "sha256": crate::files::sha256(&raw)
-                });
-            }
-        }
-    }
-    Ok(())
+    let (updated, result) = digest_requirements(
+        size,
+        reply.take(),
+        |mut doc, key| {
+            let field = doc.as_object_mut().and_then(|fields| fields.remove(key));
+            (doc, field)
+        },
+        |value| serde_json::to_vec(&value).map_err(|e| e.to_string()),
+        |mut doc, group, key, raw| {
+            doc[group][key] = json!({
+                "bytes": raw.len(),
+                "sha256": crate::files::sha256(&raw)
+            });
+            doc
+        },
+    );
+    *reply = updated;
+    result
 }
 
 /// Retain the exact Git observation only when the complete inline response would exceed stdout.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 44f9cd17a1e14f8b0fc0efae9f0dc9dfceaf2a23645d9e13e94fef6bc8a8361e Measure JSON and supply the retained text writer and saved_identity to retain_checked before considering compression.
+// verus-boundary ae090d10f963759eb3c9c0211bc64f6343dca3ef7135cb4f37f75e59f0c0f217 Project the JSON limit and presence into response_bytes and bind store_git to storage and saved_identity.
 pub fn encode_response(
     req: &crate::wire::Request,
-    mut response: crate::Response,
+    response: crate::Response,
     retain: impl FnOnce(&Path, &str, String) -> Result<Original, String>,
 ) -> Result<Vec<u8>, String> {
-    let mut bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-    if let Some(limit) = req.observations.get("git_facts_output_limit_bytes") {
-        let limit = limit.as_u64().ok_or("invalid judge stdout limit")?;
-        if retain_observation(
-            bytes.len() as u64,
-            limit,
-            response.evidence.get("git_facts").is_some(),
-        ) {
-            let directory = git_facts_directory(&req.observations)?;
-            drop(bytes);
-            let facts = response
-                .evidence
-                .as_object_mut()
-                .unwrap()
-                .remove("git_facts")
-                .unwrap();
-            let text = serde_json::to_string(&facts).map_err(|e| e.to_string())?;
-            let digest = crate::files::sha256(text.as_bytes());
-            let saved = retain_checked(
-                text.len() as u64,
-                || retain(&req.host_root, directory, text),
-                |saved| {
+    let limit = req
+        .observations
+        .get("git_facts_output_limit_bytes")
+        .map(Value::as_u64);
+    let present = response.evidence.get("git_facts").is_some();
+    response_bytes(
+        response,
+        limit,
+        present,
+        |value| serde_json::to_vec(value).map_err(|e| e.to_string()),
+        |response| {
+            store_git(
+                response,
+                || git_facts_directory(&req.observations),
+                |mut response, key| {
+                    let facts = response
+                        .evidence
+                        .as_object_mut()
+                        .unwrap()
+                        .remove(key)
+                        .unwrap();
+                    let text = serde_json::to_string(&facts).map_err(|e| e.to_string())?;
+                    let digest = crate::files::sha256(text.as_bytes());
+                    Ok((response, text, digest))
+                },
+                |directory, text| retain(&req.host_root, directory, text),
+                |saved, directory, digest| {
                     saved_identity(
                         &saved.sha256,
-                        &digest,
+                        digest,
                         &saved.path,
-                        &git_facts_path(directory, &digest),
+                        &git_facts_path(directory, digest),
                     )
                 },
-            )?;
-            response.evidence["git_facts_original"] = json!(saved);
-            bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-        }
-        if needs_original(bytes.len() as u64, limit) {
-            compact_field(&mut response.evidence, "selection_explanation")?;
-            bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-        }
-    }
-    bytes.push(b'\n');
-    Ok(bytes)
+                |mut response, key, saved| {
+                    response.evidence[key] = json!(saved);
+                    response
+                },
+            )
+        },
+        compact_field,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -370,6 +384,206 @@ pub fn directory_suffix(bytes: &[u8]) -> (ok: bool)
     ensures ok == (bytes.len() > 0 && bytes@.last() == 47),
 {
     bytes.len() > 0 && bytes[bytes.len()-1] == b'/'
+}
+
+/// Resolve the destination before extracting any data, and publish only a
+/// checked write of that exact serialized field under its reference key.
+fn store_git<'a,T,O,D:FnOnce()->Result<&'a str,String>,
+    A:FnOnce(T,&'static str)->Result<(T,String,String),String>,
+    W:FnOnce(&'a str,String)->Result<O,String>, I:FnOnce(&O,&'a str,&String)->bool,
+    P:FnOnce(T,&'static str,O)->T>(
+    response:T,directory:D,take:A,write:W,identity:I,put:P,
+) -> (out:Result<T,String>)
+    requires directory.requires(()),take.requires((response,"git_facts")),
+        forall|dir:&'a str,text:String| write.requires((dir,text)),
+        forall|v:&O,dir:&'a str,digest:&String| identity.requires((v,dir,digest)),
+        forall|r:T,o:O| put.requires((r,"git_facts_original",o)),
+    ensures (out matches Err(e) && directory.ensures((),Err(e))) ||
+        exists|dir:&'a str| #[trigger] directory.ensures((),Ok(dir)) && (
+            (out matches Err(e) && take.ensures((response,"git_facts"),Err(e))) ||
+            exists|r:T,text:String,digest:String| #[trigger] take.ensures((response,"git_facts"),Ok((r,text,digest))) &&
+                exists|raw:&str| #[trigger] raw@ == text@ &&
+                if raw.spec_bytes().len() > 67108864 {
+                    out matches Err(e) && e@ == "Git facts exceed the retained original reader's 64 MiB bound"@
+                } else {
+                    (out matches Err(e) && write.ensures((dir,text),Err(e))) ||
+                    exists|saved:O| #[trigger] write.ensures((dir,text),Ok(saved)) &&
+                        match out {
+                            Err(e) => identity.ensures((&saved,dir,&digest),false)
+                                && e@ == "retained Git facts identity mismatch"@,
+                            Ok(next) => identity.ensures((&saved,dir,&digest),true)
+                                && put.ensures((r,"git_facts_original",saved),next),
+                        }
+                }
+        ),
+{
+    let dir = directory()?;
+    let (r,text,digest) = take(response,"git_facts")?;
+    let raw = text.as_str();
+    let saved = retain_checked(raw.as_bytes().len() as u64,
+        || -> (result:Result<O,String>) ensures write.ensures((dir,text),result),
+            { write(dir,text) },
+        |v:&O| -> (valid:bool) ensures identity.ensures((v,dir,&digest),valid),
+            { identity(v,dir,&digest) })?;
+    Ok(put(r,"git_facts_original",saved))
+}
+
+/// Replace only a present field whose complete transport envelope is smaller.
+fn smaller_evidence<R,V,C:FnOnce(Vec<u8>)->Result<(usize,V),String>,P:FnOnce(R,V)->R>(
+    response:R, raw:Option<Vec<u8>>, compress:C, put:P,
+) -> (out:Result<R,String>)
+    requires forall|bytes:Vec<u8>| raw == Some(bytes) && bytes.len() >= 1024
+            ==> compress.requires((bytes,)),
+        forall|bytes:Vec<u8>,n:usize,v:V| raw == Some(bytes) && bytes.len() >= 1024
+            && n < bytes.len() && compress.ensures((bytes,),Ok((n,v))) ==> put.requires((response,v)),
+    ensures match raw {
+        None => out == Ok(response),
+        Some(bytes) => if bytes.len() < 1024 { out == Ok(response) }
+            else { (out matches Err(e) && compress.ensures((bytes,),Err(e))) ||
+                exists|n:usize,v:V| compress.ensures((bytes,),Ok((n,v))) &&
+                    if n < bytes.len() { out matches Ok(r) && put.ensures((response,v),r) }
+                    else { out == Ok(response) } },
+    },
+{
+    let Some(bytes) = raw else { return Ok(response); };
+    let size = bytes.len();
+    if !compact_candidate(size,None) { return Ok(response); }
+    let (n,encoded) = compress(bytes)?;
+    if compact_candidate(size,Some(n)) { Ok(put(response,encoded)) }
+    else { Ok(response) }
+}
+
+type DigestResult<T> = (T, Result<(),String>);
+
+/// A missing field changes nothing. A serialization error stops at the removed
+/// field and preserves earlier digests, just as the in-place JSON operation did.
+#[verifier::prophetic]
+spec fn digest_step<T,V,A:Fn(T,&'static str)->(T,Option<V>),S:Fn(V)->Result<Vec<u8>,String>,
+    P:Fn(T,&'static str,&'static str,Vec<u8>)->T>(
+    before:DigestResult<T>, key:&'static str, after:DigestResult<T>, take:A, serialize:S, put:P,
+) -> bool {
+    if before.1.is_err() { after == before } else {
+        exists|doc:T,field:Option<V>| take.ensures((before.0,key),(doc,field)) &&
+            match field {
+                None => after == (doc,Ok(())),
+                Some(value) => match after.1 {
+                    Err(e) => after.0 == doc && serialize.ensures((value,),Err(e)),
+                    Ok(()) => exists|raw:Vec<u8>| serialize.ensures((value,),Ok(raw))
+                        && put.ensures((doc,"evidence_digests",key,raw),after.0),
+                }
+            }
+    }
+}
+
+fn digest_one<T,V,A:Fn(T,&'static str)->(T,Option<V>),S:Fn(V)->Result<Vec<u8>,String>,
+    P:Fn(T,&'static str,&'static str,Vec<u8>)->T>(
+    before:DigestResult<T>,key:&'static str,take:&A,serialize:&S,put:&P,
+) -> (out:DigestResult<T>)
+    requires take.requires((before.0,key)),
+        forall|value:V| serialize.requires((value,)),
+        forall|doc:T,raw:Vec<u8>| put.requires((doc,"evidence_digests",key,raw)),
+    ensures digest_step(before,key,out,*take,*serialize,*put),
+{
+    if before.1.is_err() { return before; }
+    let (doc,field) = take(before.0,key);
+    let Some(value) = field else { return (doc,Ok(())); };
+    match serialize(value) {
+        Err(e) => (doc,Err(e)),
+        Ok(raw) => (put(doc,"evidence_digests",key,raw),Ok(())),
+    }
+}
+
+/// Only these three ancillary fields may leave a requirements reply. The
+/// original size includes the newline when compared against the wire limit.
+fn digest_requirements<T,V,A:Fn(T,&'static str)->(T,Option<V>),S:Fn(V)->Result<Vec<u8>,String>,
+    P:Fn(T,&'static str,&'static str,Vec<u8>)->T>(
+    size:usize, reply:T, take:A, serialize:S, put:P,
+) -> (out:DigestResult<T>)
+    requires forall|doc:T,k:&'static str| take.requires((doc,k)),
+        forall|value:V| serialize.requires((value,)),
+        forall|doc:T,k:&'static str,raw:Vec<u8>| put.requires((doc,"evidence_digests",k,raw)),
+    ensures if size as int + 1 <= 8388608 { out == (reply,Ok(())) }
+        else { exists|first:DigestResult<T>, second:DigestResult<T>|
+            digest_step((reply,Ok(())),"selection_explanation",first,take,serialize,put)
+            && digest_step(first,"git_facts",second,take,serialize,put)
+            && digest_step(second,"filemap_git_facts",out,take,serialize,put) },
+{
+    let initial = (reply,Ok(()));
+    if !needs_original(size as u64,8*1024*1024) { return initial; }
+    let first = digest_one(initial,"selection_explanation",&take,&serialize,&put);
+    let second = digest_one(first,"git_facts",&take,&serialize,&put);
+    digest_one(second,"filemap_git_facts",&take,&serialize,&put)
+}
+
+/// All successful responses include exactly the encoded body followed by LF.
+#[verifier::prophetic]
+spec fn wire_result<T,S:Fn(&T)->Result<Vec<u8>,String>>(
+    response:T, serialize:S, out:Result<Vec<u8>,String>,
+) -> bool {
+    match out {
+        Err(e) => serialize.ensures((&response,),Err(e)),
+        Ok(line) => exists|body:Vec<u8>| #[trigger] serialize.ensures((&response,),Ok(body))
+            && line@ == body@.push(10u8),
+    }
+}
+
+#[verifier::prophetic]
+spec fn final_encoding<T,S:Fn(&T)->Result<Vec<u8>,String>,
+    C:FnOnce(T,&'static str)->Result<T,String>>(
+    response:T,bytes:Vec<u8>,limit:u64,serialize:S,compact:C,out:Result<Vec<u8>,String>,
+) -> bool {
+    if bytes.len() as int + 1 <= limit {
+        out matches Ok(line) && line@ == bytes@.push(10u8)
+    } else {
+        (out matches Err(e) && compact.ensures((response,"selection_explanation"),Err(e))) ||
+        exists|small:T| #[trigger] compact.ensures((response,"selection_explanation"),Ok(small))
+            && wire_result(small,serialize,out)
+    }
+}
+
+/// Recheck the complete response after replacing Git facts with a reference.
+/// The bytes of the original inline response never decide the second step.
+fn response_bytes<T,S:Fn(&T)->Result<Vec<u8>,String>,
+    W:FnOnce(T)->Result<T,String>,
+    C:FnOnce(T,&'static str)->Result<T,String>>(
+    response:T,limit:Option<Option<u64>>,present:bool,serialize:S,retain:W,compact:C,
+) -> (out:Result<Vec<u8>,String>)
+    requires forall|r:&T| serialize.requires((r,)),
+        forall|n:u64,b:Vec<u8>| limit == Some(Some(n)) && present && b.len() >= n
+            && serialize.ensures((&response,),Ok(b)) ==>
+                retain.requires((response,)),
+        forall|r:T| compact.requires((r,"selection_explanation")),
+    ensures (out matches Err(e) && serialize.ensures((&response,),Err(e))) ||
+        exists|initial:Vec<u8>| serialize.ensures((&response,),Ok(initial)) &&
+            match limit {
+                None => out matches Ok(line) && line@ == initial@.push(10u8),
+                Some(None) => out matches Err(e) && e@ == "invalid judge stdout limit"@,
+                Some(Some(n)) => if present && initial.len() as int + 1 > n {
+                    (out matches Err(e) && retain.ensures((response,),Err(e))) ||
+                    exists|saved:T| #[trigger] retain.ensures((response,),Ok(saved)) &&
+                        ((out matches Err(e) && serialize.ensures((&saved,),Err(e))) ||
+                        exists|next:Vec<u8>| #[trigger] serialize.ensures((&saved,),Ok(next))
+                            && final_encoding(saved,next,n,serialize,compact,out))
+                } else { final_encoding(response,initial,n,serialize,compact,out) },
+            },
+{
+    let mut body = serialize(&response)?;
+    if let Some(declared) = limit {
+        let Some(n) = declared else { return Err("invalid judge stdout limit".to_string()); };
+        let current = if retain_observation(body.len() as u64,n,present) {
+            let _ = (body,); // Release the previous serialized buffer before transforming.
+            let saved = retain(response)?;
+            body = serialize(&saved)?;
+            saved
+        } else { response };
+        if needs_original(body.len() as u64,n) {
+            let _ = (body,); // Release the previous serialized buffer before transforming.
+            let small = compact(current,"selection_explanation")?;
+            body = serialize(&small)?;
+        }
+    }
+    body.push(b'\n');
+    Ok(body)
 }
 
 pub fn compact_candidate(raw: usize, encoded: Option<usize>) -> (ok: bool)

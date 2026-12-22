@@ -64,6 +64,83 @@ fn compact_requirements_preserve_decisions_at_the_stdout_boundary() {
         );
     }
     assert_eq!(large, reply);
+
+    // Missing earlier fields must not stop the final replacement or erase
+    // digests already present in a reply.
+    let mut sparse = json!({
+        "changed_paths":["p".repeat(limit)],
+        "evidence_digests":{"previous":42},
+        "filemap_git_facts":null
+    });
+    compact_requirements(&mut sparse).unwrap();
+    assert_eq!(sparse["changed_paths"][0].as_str().unwrap().len(), limit);
+    assert!(sparse.get("filemap_git_facts").is_none());
+    assert_eq!(
+        sparse["evidence_digests"],
+        json!({
+            "previous":42, "filemap_git_facts":{"bytes":4,"sha256":digest(b"null")}
+        })
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn stdout_limit_preserves_the_verdict_and_only_accepts_a_smaller_envelope() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use chrono_judge_ci::{originals::encode_response, wire::Request};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    let mut request: Request = serde_json::from_value(json!({
+        "protocol":"chrono-ci-judge/v1","request_id":"run","host_root":"/host",
+        "config_path":"profile","config_sha256":"sha","base":null,
+        "candidate":"candidate","initial":true
+    }))
+    .unwrap();
+    let encode = |req: &Request, evidence: Value| {
+        let response = serde_json::from_value(json!({
+            "protocol":"chrono-ci-judge/v1","request_id":"run","status":"failed",
+            "results":[],"evidence":evidence
+        }))
+        .unwrap();
+        encode_response(req, response, |_, _, _| panic!("unexpected write"))
+    };
+    let inline = json!({"git_facts":null,"selection_explanation":"a".repeat(1022)});
+    let original = encode(&request, inline.clone()).unwrap();
+    request.observations = json!({"git_facts_output_limit_bytes":original.len()});
+    assert_eq!(encode(&request, inline.clone()).unwrap(), original);
+    for invalid in [Value::Null, json!("4"), json!(-1)] {
+        request.observations["git_facts_output_limit_bytes"] = invalid;
+        assert_eq!(
+            encode(&request, inline.clone()).unwrap_err(),
+            "invalid judge stdout limit"
+        );
+    }
+    request.observations["git_facts_output_limit_bytes"] = json!(1);
+    assert_eq!(
+        encode(&request, inline).unwrap_err(),
+        "missing retained Git facts directory"
+    );
+
+    // Serialized JSON strings include both quotes. Even if the budget is
+    // unattainable, only a smaller complete envelope may replace the field.
+    let noise: Vec<u8> = (0..24u8).flat_map(|i| Sha256::digest([i])).collect();
+    for (text, smaller) in [
+        ("a".repeat(1021), false),
+        ("a".repeat(1022), true),
+        (STANDARD.encode(noise), false),
+    ] {
+        let bytes = encode(&request, json!({"selection_explanation":text})).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        let reply: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reply["status"], "failed");
+        let field = &reply["evidence"]["selection_explanation"];
+        if smaller {
+            assert!(field.to_string().len() < 1024);
+            assert_eq!(unpack(field), text);
+        } else {
+            assert_eq!(field, &json!(text));
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -79,7 +156,7 @@ fn large_unit_and_collector_explanations_remain_recoverable_after_git_retention(
         json!({"unit":"setup","kind":"unit"}),
         json!({"manifest":"manifest","kind":"collect"}),
     ] {
-        let request:Request=serde_json::from_value(json!({
+        let mut request:Request=serde_json::from_value(json!({
             "protocol":"chrono-ci-judge/v1","request_id":"run","host_root":"/host","config_path":"profile",
             "config_sha256":"sha","base":"previous","candidate":"candidate","initial":false,"scope":scope,
             "observations":{"git_facts_directory":directory,"git_facts_output_limit_bytes":1024,
@@ -114,6 +191,28 @@ fn large_unit_and_collector_explanations_remain_recoverable_after_git_retention(
             unpack(&wire["evidence"]["selection_explanation"]),
             explanation
         );
+        // The original body overflows, but replacing Git facts alone brings
+        // the response exactly to the limit, including its final newline.
+        let mut expected = wire;
+        expected["evidence"]["selection_explanation"] = explanation;
+        let limit = expected.to_string().len() + 1;
+        request.observations["git_facts_output_limit_bytes"] = json!(limit);
+        let bytes = encode_response(
+            &request,
+            serde_json::from_value(response).unwrap(),
+            |host, dir, text| {
+                assert_eq!(host, Path::new("/host"));
+                assert_eq!(dir, directory);
+                let sha256 = digest(text.as_bytes());
+                Ok(Original {
+                    path: format!("{dir}git-facts-{sha256}.json"),
+                    sha256,
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes.len(), limit);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
     }
 }
 
