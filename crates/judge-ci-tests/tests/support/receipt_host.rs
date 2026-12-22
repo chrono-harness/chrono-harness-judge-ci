@@ -47,7 +47,10 @@ use std::{
 
 #[cfg(not(verus_keep_ghost))]
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[cfg(not(verus_keep_ghost))]

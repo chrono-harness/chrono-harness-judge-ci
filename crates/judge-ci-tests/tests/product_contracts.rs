@@ -67,7 +67,10 @@ mod publication {
     const MANIFEST: &str = ".chrono-harness/state/manifest";
 
     fn hash(bytes: &[u8]) -> String {
-        format!("{:x}", Sha256::digest(bytes))
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     struct Fixture {
