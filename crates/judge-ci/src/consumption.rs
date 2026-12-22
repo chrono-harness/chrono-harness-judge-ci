@@ -1,7 +1,7 @@
 //! Opted-in internal consumption references. These checks establish consistency,
 //! not the engineering judgment that a need or an output is useful.
 #[cfg(not(verus_keep_ghost))]
-use crate::scheduling_git::Reader;
+use crate::scheduling_git::Connected;
 #[cfg(not(verus_keep_ghost))]
 use crate::{codec::json, files::relative_path};
 #[cfg(not(verus_keep_ghost))]
@@ -618,7 +618,7 @@ pub trait ScopedDocuments {
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl ScopedDocuments for (&Reader, &Path) {
+impl<I: std::io::Write, O: std::io::Read, C> ScopedDocuments for (&Connected<I, O, C>, &Path) {
     // verus-boundary c50c2f6f0fe103bee3cf04d6b8d8c0d83555df7300c7ff8e4696ec02c0a32f7b Read and decode a document from the fixed Git commit.
     fn read_json(&self, commit: &str, path: &str) -> Result<Value, String> {
         json(&self.0.blob(self.1, commit, path)?)

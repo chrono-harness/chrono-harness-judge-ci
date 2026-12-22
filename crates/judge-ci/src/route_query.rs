@@ -30,9 +30,9 @@ pub(super) struct Graph<'a> {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Ordered {
-    pub selected: BTreeMap<String, Plan>,
-    pub operations: Vec<Operation>,
+pub struct Ordered {
+    pub(super) selected: BTreeMap<String, Plan>,
+    pub(super) operations: Vec<Operation>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -104,14 +104,15 @@ impl Graph<'_> {
         })
     }
 
-    // verus-boundary 2955108f456df3a88458ccf6b344a3936d19e35b57f4b3a753d1241170fce716 Request scoped operations and return the reply through admit_ordered after checking selection.
+    // verus-boundary 0b931481b60511bbbd70035c6b18b2db92c1563c7b3487f0107b857011675195 Send the scoped graph and binding through the routes callback and pass the original reply through admit_ordered and check_selection.
     pub fn ordered(
         &self,
         root: &Path,
         program: &Path,
         binding: Option<&Value>,
+        request: impl FnOnce(&Path, &Path, &str, &Value) -> Result<Ordered, String>,
     ) -> Result<Ordered, String> {
-        let result: Result<Ordered, String> = read(
+        let result = request(
             root,
             program,
             "scoped-operations-v1",

@@ -75,7 +75,12 @@ impl Obligations {
 }
 
 #[cfg(not(verus_keep_ghost))]
+pub type Invoke<'a> =
+    dyn Fn(&Path, CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String> + 'a;
+
+#[cfg(not(verus_keep_ghost))]
 pub struct Query<'a> {
+    pub(crate) invoke: &'a Invoke<'a>,
     root: &'a Path,
     timeout: u64,
     limit: usize,
@@ -84,9 +89,10 @@ pub struct Query<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Query<'a> {
-    // verus-boundary 4bd79cf74dd2974da051053d27e18eba91d43737ddbd3dd549faacc06d79c7ee Bind policy time and output limits to the native search path.
+    // verus-boundary 547db6b7a99ff02d594ff0fa8eebc61999a99c41942c6ba302afe3bf28ae173e Bind policy time and output limits to the native search path.
     pub fn scoped(root: &'a Path, policy: &Policy) -> Result<Self, String> {
         Ok(Self {
+            invoke: &run_bound,
             root,
             timeout: policy.operation_timeout_seconds,
             limit: policy.operation_output_limit_bytes,
@@ -94,9 +100,10 @@ impl<'a> Query<'a> {
         })
     }
 
-    // verus-boundary 288f3ecfa6ca2ecde556a20b3a15b28c04849f50ac8cf9831a1c276c44c7f767 Decode protocol limits from JSON and capture the process search path.
+    // verus-boundary 2da180722a1c912fec2818046e1c5b1b679343b465855277cebd0239b5ab7a79 Decode protocol limits from JSON and capture the process search path.
     pub fn full(root: &'a Path, config: &Value) -> Result<Self, String> {
         Ok(Self {
+            invoke: &run_bound,
             root,
             env: search_path()?,
             timeout: config["protocol"]["timeout_seconds"]
@@ -131,7 +138,7 @@ impl<'a> Query<'a> {
         Ok(self)
     }
 
-    // verus-boundary 30e807e4201d5ae7a10401e46dd01afc6fc35af3951a5853ec6fbf1498301129 Supply run_bound as the native process callback to read_with.
+    // verus-boundary 9fa1b9debbec470a8ba897b6c2310aabb4e2632a05c84e22ef0956b622e49741 Pass the scoped process callback to read_with, using the same launch owner for registered full queries.
     pub fn read<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -139,7 +146,7 @@ impl<'a> Query<'a> {
         request: &Value,
     ) -> Result<T, String> {
         self.read_with(program, operation, request, |command, input| {
-            run_bound(self.root, command, input)
+            (self.invoke)(self.root, command, input)
         })
     }
 

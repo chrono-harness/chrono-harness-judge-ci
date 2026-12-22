@@ -16,7 +16,7 @@ pub(crate) struct Reply {
 /// The reader can continue after the query, including the final clean-tree check.
 #[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
-pub(crate) struct GitEvidence {
+pub struct GitEvidence {
     pub opening: Value,
     external: Vec<(usize, Vec<Value>)>,
 }
@@ -36,8 +36,8 @@ impl GitEvidence {
         final_facts(absent, self.opening, facts)
     }
 
-    // verus-boundary 711c5904ff1e41651853d771f71cca48b1b191ee5bdeb336066fd1e1b1659b3f Supply accept_source with previous endpoint equality, error decoding and the collector for the same reply.
-    pub fn admit(
+    // verus-boundary 6071487880513fcc87fa33c33e1d56e6203d9b98c8cf05b1af1fa42ed1f4fa45 Supply accept_source with previous endpoint equality, error decoding and the collector for the same reply.
+    pub(crate) fn admit(
         &mut self,
         previous: Option<&str>,
         candidate: &str,
