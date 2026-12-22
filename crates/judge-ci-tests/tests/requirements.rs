@@ -390,6 +390,206 @@ mod scheduling_git;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scoped_reader_binds_each_frame_to_the_requested_endpoint_and_root() {
+    use scheduling_git::{Connection, Reader};
+    use serde_json::{Value, json};
+    use std::{
+        cell::RefCell, io::BufReader, os::unix::process::ExitStatusExt, process::ExitStatus,
+    };
+    let root = Path::new("host");
+    let mut sent = Vec::new();
+    let replies = [
+        Value::Null,
+        json!("base-tree"),
+        json!({"values":{"cfg":{"id":"head"}},"effective_path":"cfg"}),
+        json!({"values":{"files":{"rows":[1]}}}),
+        json!([0, 255]),
+        json!({}),
+        json!({"input":{"kind":"blob","mode":"100644","oid":"blob"}}),
+        json!(["base-id"]),
+        json!({"clean":true}),
+        json!({"processes":["read"]}),
+    ]
+    .map(|v| format!("{}\n", json!({"Ok":v})))
+    .concat();
+    let mut waited = false;
+    let reader = Reader {
+        root: root.into(),
+        base: Some("base-id".into()),
+        candidate: "head-id".into(),
+        connection: Some(RefCell::new(Connection {
+            child: &mut waited,
+            wait: |flag| {
+                **flag = true;
+                Ok(ExitStatus::from_raw(0))
+            },
+            input: Some(&mut sent),
+            output: BufReader::new(replies.as_bytes()),
+        })),
+    };
+    assert_eq!(
+        reader
+            .verify_config(Path::new("other"), "head-id")
+            .unwrap_err(),
+        "E_GIT_FACTS: unexpected root"
+    );
+    for error in [
+        reader.verify_oid(root, "other").unwrap_err(),
+        reader.parents(root, "other").unwrap_err(),
+        reader.blob(root, "other", "f").unwrap_err(),
+    ] {
+        assert_eq!(error, "E_GIT_FACTS: unexpected commit");
+    }
+    reader.verify_config(root, "head-id").unwrap();
+    assert_eq!(reader.verify_oid(root, "base-id").unwrap(), "base-tree");
+    assert_eq!(
+        reader
+            .registry_snapshot(root, "head-id", "cfg")
+            .unwrap()
+            .values["cfg"]["id"],
+        "head"
+    );
+    assert_eq!(
+        reader.filemap_sources(root, "base-id", "custom").unwrap()["files"]["rows"],
+        json!([1])
+    );
+    assert_eq!(reader.blob(root, "head-id", "input").unwrap(), [0, 255]);
+    assert!(reader.tree(root, "base-id").unwrap().is_empty());
+    let tree = scheduling_git::inventory(reader.tree(root, "head-id").unwrap()).unwrap();
+    assert_eq!(tree["input"], ("100644".to_string(), "blob".to_string()));
+    assert_eq!(reader.parents(root, "head-id").unwrap(), ["base-id"]);
+    assert_eq!(
+        reader.checkout::<Value>(root, &["state/".into()]).unwrap(),
+        json!({"clean":true})
+    );
+    assert_eq!(reader.finish().unwrap(), json!({"processes":["read"]}));
+    assert!(waited);
+    let frames: Vec<Value> = String::from_utf8(sent)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        json!(frames),
+        json!([
+            {"op":"verify-config","candidate":"head-id"},
+            {"op":"verify-tree","endpoint":"base"},
+            {"op":"registry-at","endpoint":"candidate","config":"cfg"},
+            {"op":"filemap-at","endpoint":"base","path":"custom"},
+            {"op":"blob-bytes","commit":"head-id","path":"input"},
+            {"op":"tree-entries","endpoint":"base","retain_output_modes":false},
+            {"op":"tree-entries","endpoint":"candidate","retain_output_modes":true},
+            {"op":"parents","commit":"head-id"},
+            {"op":"checkout-excluding","artifacts":["state/"]},
+            {"op":"observation"}
+        ])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn reader_finish_prioritizes_wait_and_trailing_bytes_over_observation_errors() {
+    use scheduling_git::{Connection, Reader, collected_inputs, reader_program};
+    use std::{
+        cell::RefCell, io::BufReader, os::unix::process::ExitStatusExt, process::ExitStatus,
+    };
+    let empty: Reader = Reader::default();
+    assert_eq!(
+        empty.verify_oid(Path::new("elsewhere"), "").unwrap_err(),
+        "E_GIT_FACTS: unexpected root"
+    );
+    assert_eq!(
+        empty.verify_oid(Path::new(""), "").unwrap_err(),
+        "Git facts session not open"
+    );
+    assert!(empty.finish().unwrap().is_null());
+    let run = |body: &[u8], code: i32| {
+        let reader = Reader {
+            root: "host".into(),
+            base: None,
+            candidate: "head".into(),
+            connection: Some(RefCell::new(Connection {
+                child: code,
+                wait: |n| {
+                    if *n < 0 {
+                        Err(std::io::Error::other("wait"))
+                    } else {
+                        Ok(ExitStatus::from_raw(*n << 8))
+                    }
+                },
+                input: Some(Vec::new()),
+                output: BufReader::new(body),
+            })),
+        };
+        reader.finish().unwrap_err()
+    };
+    let extra = b"{\"Err\":\"observation\"}\nextra";
+    assert_eq!(run(extra, -1), "wait");
+    assert!(run(extra, 7).contains("exit status: 7"));
+    assert_eq!(run(extra, 0), "E_PROTOCOL: trailing Git facts reply");
+    assert_eq!(run(b"{\"Err\":\"observation\"}\n", 0), "observation");
+    assert_eq!(
+        run(b"{\"Ok\":null}", 0),
+        "E_PROTOCOL: incomplete Git facts response"
+    );
+    assert_eq!(
+        collected_inputs::<u8, _>(Err("read"), Err("wait")),
+        Err("wait")
+    );
+    assert_eq!(
+        collected_inputs::<u8, _>(Err("read"), Ok(Some("exit"))),
+        Err("read")
+    );
+    assert_eq!(collected_inputs(Ok(1), Ok(Some("exit"))), Err("exit"));
+    assert_eq!(collected_inputs(Ok(1), Ok(None::<&str>)), Ok(1));
+    assert_eq!(
+        reader_program(true, || Err::<u8, _>("canonical"), || panic!()),
+        Err("canonical")
+    );
+    assert_eq!(reader_program(false, || panic!(), || 3), Ok::<_, &str>(3));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scheduler_stops_before_observation_when_either_endpoint_or_recheck_fails() {
+    use serde_json::{Value, json};
+    let replies = [
+        json!({"bound":false}),
+        Value::Null,
+        json!("old"),
+        json!("new"),
+        json!({"effective_path":"cfg","values":{"cfg":{}}}),
+        json!({"effective_path":"cfg","values":{"cfg":{}}}),
+        Value::Null,
+        Value::Null,
+    ];
+    for index in 0..=replies.len() {
+        let mut sent = Vec::new();
+        let wire = replies
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let row = if i == index {
+                    json!({"Err":"stop"})
+                } else {
+                    json!({"Ok":v})
+                };
+                format!("{row}\n")
+            })
+            .collect::<String>();
+        let result =
+            scheduling_git::collect(&mut sent, wire.as_bytes(), "profile", "before", "after");
+        if index < replies.len() {
+            assert_eq!(result.err().unwrap(), "stop");
+            assert_eq!(sent.iter().filter(|&&b| b == b'\n').count(), index + 1);
+        } else {
+            assert!(result.unwrap().observation.is_null());
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scheduling_reads_fixed_snapshots_and_preserves_the_first_git_error() {
     use serde_json::{Value, json};
     let response = |value: Value| format!("{}\n", json!({"Ok":value}));

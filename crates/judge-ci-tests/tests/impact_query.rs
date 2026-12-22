@@ -39,6 +39,61 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
 mod source_observations;
 
 #[test]
+fn source_plan_errors_are_ordered_and_only_bound_batches_are_inserted() {
+    use source_observations::{GitEvidence, binding};
+    assert_eq!(binding(&Value::Null).unwrap(), (Value::Null, None));
+    assert_eq!(
+        binding(&json!({"processes":false})).unwrap_err(),
+        "E_GIT_FACTS: missing caller processes"
+    );
+    let prefix = json!({"config":"fixed","processes":["a"]});
+    let (bound, offset) = binding(&prefix).unwrap();
+    assert_eq!(bound, json!({"config":"fixed"}));
+    assert_eq!(offset, Some(1));
+    let mut evidence = GitEvidence::default();
+    evidence
+        .record(
+            &bound,
+            offset,
+            json!({"config":"fixed","processes":["x","y"]}),
+        )
+        .unwrap();
+    let reply = |previous: &str, error: Value, processes: Value| {
+        serde_json::from_value(
+            json!({"previous":previous, "candidate":"new", "error":error,
+            "git_facts":{"config":"fixed","processes":processes}}),
+        )
+        .unwrap()
+    };
+    let mut admit = |input| evidence.admit(Some("old"), "new", &bound, Some(2), input);
+    let rejected = admit(reply("wrong", json!(42), json!(false))).unwrap_err();
+    assert_eq!(
+        rejected,
+        "E_PLAN_BINDING: source plan returned different endpoints"
+    );
+    let malformed = admit(reply("old", json!(42), json!(false))).unwrap_err();
+    assert!(malformed.contains("invalid type"));
+    assert_eq!(
+        admit(reply("old", json!("remote"), json!(false))).unwrap_err(),
+        "E_GIT_FACTS: missing external Git processes"
+    );
+    admit(reply("old", Value::Null, json!(["z"]))).unwrap();
+    evidence.record(&bound, None, Value::Null).unwrap();
+    assert_eq!(
+        evidence.record(&bound, None, prefix.clone()).unwrap_err(),
+        "E_GIT_FACTS: unexpected bound external Git reader"
+    );
+    let end = json!({"config":"fixed","processes":["a","b","c"]});
+    assert_eq!(
+        evidence.finish(end),
+        json!({"config":"fixed","processes":["a","x","y","b","z","c"]})
+    );
+    let mut failed = GitEvidence::default();
+    failed.opening = prefix.clone();
+    assert_eq!(failed.finish(Value::Null), prefix);
+}
+
+#[test]
 fn source_rejection_retains_git_processes_between_the_two_caller_reads() {
     let binding = json!({"config_sha256":"fixed"});
     let reply = json!({"previous":null,"candidate":"commit","error":"原错误\0é",

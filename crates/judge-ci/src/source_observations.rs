@@ -23,9 +23,9 @@ pub(crate) struct GitEvidence {
 
 #[cfg(not(verus_keep_ghost))]
 impl GitEvidence {
-    // verus-boundary 533a37c9caace3e39a33f7d69d4a1518f1a8e2852bca02d8b1d94355601e340d Splice native JSON process arrays at the retained offsets in reverse order before final_facts.
-    pub fn finish(self, mut facts: Value) -> Value {
-        for (at, rows) in self.external.into_iter().rev() {
+    // verus-boundary c5cdfb4c4efcff715bec5630719e13e44fbf8890baf13ebb2cc77da113e55297 Splice JSON process arrays in next_insertion order before final_facts, assuming an append-only bound reader.
+    pub fn finish(mut self, mut facts: Value) -> Value {
+        while let Some((at, rows)) = next_insertion(&mut self.external) {
             // One append-only caller reader is used from inventory to publication.
             facts["processes"]
                 .as_array_mut()
@@ -36,7 +36,7 @@ impl GitEvidence {
         final_facts(absent, self.opening, facts)
     }
 
-    // verus-boundary 378e14d9a6cef2bcc5b4c9d3214e69cce572608ea633117bff9a360c51612698 Compare the previous JSON endpoint and use matching_endpoints before recording the decoded facts and propagating the remote error.
+    // verus-boundary 711c5904ff1e41651853d771f71cca48b1b191ee5bdeb336066fd1e1b1659b3f Supply accept_source with previous endpoint equality, error decoding and the collector for the same reply.
     pub fn admit(
         &mut self,
         previous: Option<&str>,
@@ -45,38 +45,32 @@ impl GitEvidence {
         offset: Option<usize>,
         reply: Reply,
     ) -> Result<(), String> {
-        if !matching_endpoints(
+        accept_source(
             reply.previous == json!(previous),
             &reply.candidate,
             candidate,
-        ) {
-            return Err("E_PLAN_BINDING: source plan returned different endpoints".into());
-        }
-        let error: Option<String> =
-            serde_json::from_value(reply.error).map_err(|error| error.to_string())?;
-        self.record(binding, offset, reply.git_facts)?;
-        error.map_or(Ok(()), Err)
+            || serde_json::from_value(reply.error).map_err(|error| error.to_string()),
+            || self.record(binding, offset, reply.git_facts),
+        )
     }
 
-    // verus-boundary 45590ace38983ad8976575490d5e89bc2296b3b3399c1a87d4d40c7cd73f00dd Remove processes from the JSON binding and store the offset and rows admitted by external_rows.
+    // verus-boundary aa12024cbb3588851564591d1103146fa784ddec6165f35870d1f08db5cf02bb Extract native process arrays and pass their binding and offset to record_external.
     pub fn record(
         &mut self,
         binding: &Value,
         offset: Option<usize>,
         mut extra: Value,
     ) -> Result<(), String> {
-        if !extra.is_null() {
-            let more = extra
-                .as_object_mut()
-                .and_then(|binding| binding.remove("processes"));
-            let rows = match more {
-                Some(Value::Array(rows)) => Some(rows),
-                _ => None,
-            };
-            let (offset, rows) = external_rows(rows, &extra == binding, offset)?;
-            self.external.push((offset, rows));
-        }
-        Ok(())
+        let absent = extra.is_null();
+        let rows = match extra
+            .as_object_mut()
+            .and_then(|fields| fields.remove("processes"))
+        {
+            Some(Value::Array(rows)) => Some(rows),
+            _ => None,
+        };
+        record_external(&mut self.external, absent, rows, &extra == binding, offset)
+            .map_err(String::from)
     }
 }
 
@@ -104,6 +98,59 @@ pub(crate) fn binding(facts: &Value) -> Result<(Value, Option<usize>), String> {
 
 use vstd::prelude::*;
 verus! {
+/// A remote rejection is authoritative only after its coordinates and facts are accepted.
+pub fn accept_source<D:FnOnce()->Result<Option<String>,String>,R:FnOnce()->Result<(),String>>(
+    previous:bool, actual:&str, expected:&str, decode:D, record:R,
+) -> (out:Result<(),String>)
+    requires previous && actual@ == expected@ ==> decode.requires(()),
+        forall|e:Option<String>| previous && actual@ == expected@ && decode.ensures((),Ok(e))
+            ==> record.requires(()),
+    ensures if !previous || actual@ != expected@ {
+        out matches Err(e) && e@ == "E_PLAN_BINDING: source plan returned different endpoints"@
+    } else {
+        (out matches Err(e) && decode.ensures((),Err(e))) ||
+        (exists|remote:Option<String>| decode.ensures((),Ok(remote)) &&
+            ((out matches Err(e) && record.ensures((),Err(e))) ||
+             (record.ensures((),Ok(())) && out == match remote {
+                 Some(message) => Err(message), None => Ok(()),
+             })))
+    },
+{
+    if !matching_endpoints(previous, actual, expected) {
+        return Err("E_PLAN_BINDING: source plan returned different endpoints".to_string());
+    }
+    let remote = decode()?;
+    record()?;
+    match remote { Some(message) => Err(message), None => Ok(()) }
+}
+
+pub fn record_external<T>(pending:&mut Vec<(usize,T)>, absent:bool,
+    rows:Option<T>, same:bool, offset:Option<usize>) -> (out:Result<(),&'static str>)
+    ensures if absent { out == Ok(()) && final(pending)@ == old(pending)@ }
+    else { match out {
+        Ok(()) => same && (rows matches Some(values) && offset matches Some(at)
+            && final(pending)@ == old(pending)@.push((at,values))),
+        Err(e) => final(pending)@ == old(pending)@ &&
+            if rows.is_none() { e == "E_GIT_FACTS: missing external Git processes" }
+            else if !same { e == "E_GIT_FACTS: external command observed a different Git binding" }
+            else { offset.is_none() && e == "E_GIT_FACTS: unexpected bound external Git reader" },
+    } },
+{
+    if !absent { pending.push(external_rows(rows,same,offset)?); }
+    Ok(())
+}
+
+/// Insert the latest batch first so earlier entries keep their original offsets.
+pub fn next_insertion<T>(pending:&mut Vec<(usize,T)>) -> (row:Option<(usize,T)>)
+    ensures if old(pending)@.len() == 0 {
+        row.is_none() && final(pending)@.len() == 0
+    } else {
+        row == Some(old(pending)@.last()) && final(pending)@ == old(pending)@.drop_last()
+    },
+{
+    pending.pop()
+}
+
 pub fn binding_offset(bound: bool, count: Option<usize>) -> (offset: Result<Option<usize>, &'static str>)
     ensures offset == if !bound { Ok(None) } else if count.is_some() { Ok(count) }
         else { Err("E_GIT_FACTS: missing caller processes") },
