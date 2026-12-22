@@ -542,7 +542,7 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6897e93cf7040ee76396cb1cc712dc4eab6b11bd02c0fe287a92e439b79d934e Project raw FILEMAP fields and supply file_declaration with the endpoint owner set and row insertion. Read Git modes and targets for tracked_issue and link_action.
+// verus-boundary 38c5e96ebc243c63b3cd0a6f0870749a97e531a1dd36b37257ae345cbbffcc18 Project FILEMAP fields for file_declaration and read Git link targets. Pass the pinned tree, input list and registry paths to missing_required_file.
 fn read_file_rows(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
@@ -615,13 +615,9 @@ fn read_file_rows(
             LinkAction::Plain => {}
         }
     }
-    for required in p.required_inputs.iter().chain([&p.filemap, &p.projects]) {
-        if !tree
-            .get(required)
-            .is_some_and(|(mode, _)| regular_blob_mode(mode))
-        {
-            return Err(format!("required regular input absent: {required}"));
-        }
+    if let Some(required) = missing_required_file(tree, &p.required_inputs, &p.filemap, &p.projects)
+    {
+        return Err(format!("required regular input absent: {required}"));
     }
 
     Ok(files)
@@ -2914,6 +2910,8 @@ fn evaluate(
 }
 
 #[cfg(verus_keep_ghost)]
+use super::git_terminal::regular_blob_mode;
+#[cfg(verus_keep_ghost)]
 pub use super::verified_text::{artifact_match, artifact_matches};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::verified_collection::verified_text::artifact_matches;
@@ -3926,6 +3924,49 @@ pub fn bound_operation(known: bool, first: bool) -> (ok: bool)
     ensures ok == (known && first),
 {
     known && first
+}
+
+#[cfg(verus_keep_ghost)]
+type InventoryTree = std::collections::BTreeMap<String,(String,String)>;
+
+spec fn regular_at(tree:&InventoryTree,path:&String) -> bool {
+    tree.deep_view().contains_key(path@) && (
+        tree.deep_view()[path@].0 == "100644"@ || tree.deep_view()[path@].0 == "100755"@)
+}
+
+fn has_regular_file(tree:&InventoryTree,path:&String) -> (ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tree),
+    ensures ok == regular_at(tree,path),
+{
+    match tree.get(path) {
+        Some((mode,_))=>regular_blob_mode(mode),
+        None=>false,
+    }
+}
+
+/// Preserve the declared order, followed by FILEMAP then the project registry.
+fn missing_required_file<'a>(tree:&InventoryTree,inputs:&'a [String],filemap:&'a String,projects:&'a String)
+    -> (bad:Option<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tree),
+    ensures
+        (exists|i:int| 0 <= i < inputs.len() && bad == Some(&inputs@[i]) &&
+            !regular_at(tree,&inputs@[i]) && forall|j:int| 0 <= j < i ==> regular_at(tree,&inputs@[j])) ||
+        ((forall|i:int| 0 <= i < inputs.len() ==> regular_at(tree,&inputs@[i])) &&
+            bad == if !regular_at(tree,filemap) {Some(filemap)}
+                else if !regular_at(tree,projects) {Some(projects)} else {None}),
+{
+    for i in 0..inputs.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(tree),
+            forall|j:int| 0 <= j < i ==> regular_at(tree,&inputs@[j]),
+    {
+        if !has_regular_file(tree,&inputs[i]) {return Some(&inputs[i]);}
+    }
+    if !has_regular_file(tree,filemap) {return Some(filemap);}
+    if !has_regular_file(tree,projects) {return Some(projects);}
+    None
 }
 
 enum FileIssue { Owner, Surface, Field(String), Duplicate }

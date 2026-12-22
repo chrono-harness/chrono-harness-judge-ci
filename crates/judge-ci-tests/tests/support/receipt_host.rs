@@ -366,7 +366,10 @@ fn session(
                 let changed = name == "src.rs"
                     || name == ".chrono-harness/ci/bootstrap-core.json"
                     || (!f["history"].is_null() && matches!(name, "map" | "profile"));
-                tree[name] = json!({"kind":"blob","mode":"100644",
+                let side = q["endpoint"].as_str().unwrap();
+                let mode = f["tree_modes"][side][name].as_str().unwrap_or("100644");
+                let kind = if mode == "160000" { "commit" } else { "blob" };
+                tree[name] = json!({"kind":kind,"mode":mode,
                     "oid":if changed && q["endpoint"]=="candidate" {head} else {base}});
             }
             tree

@@ -794,6 +794,42 @@ mod publication {
     }
 
     #[test]
+    fn required_paths_keep_policy_order_then_filemap_and_projects_on_each_tree() {
+        let mut f = Fixture::new("required-modes");
+        let reject = |f: &Fixture, path: &str| {
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"]
+                    .to_string()
+                    .contains(&format!("required regular input absent: {path}")),
+                "{failed}"
+            );
+            for name in ["closure-v1", "source-plan-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, name), 0, "{calls:?}");
+            }
+        };
+        f.policy("required_inputs", json!(["z-missing", "a-missing"]));
+        reject(&f, "z-missing");
+        f.policy("required_inputs", json!(["profile", "src.rs"]));
+        f.data["tree_modes"]["candidate"] =
+            json!({"src.rs":"160000","map":"160000","projects":"160000"});
+        reject(&f, "src.rs");
+        f.data["tree_modes"]["candidate"]["src.rs"] = json!("100755");
+        reject(&f, "map");
+        f.data["tree_modes"]["candidate"]["map"] = json!("100644");
+        reject(&f, "projects");
+        f.data["tree_modes"]["candidate"]["projects"] = json!("100755");
+        f.data["tree_modes"]["base"]["src.rs"] = json!("160000");
+        reject(&f, "src.rs");
+        f.data["tree_modes"]["base"]["src.rs"] = json!("100755");
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
     fn file_row_rejects_ownership_before_surface_cost_and_duplicate_path() {
         let mut f = Fixture::new("row-priority");
         let extra = json!({"path":"src.rs","owner":false});
