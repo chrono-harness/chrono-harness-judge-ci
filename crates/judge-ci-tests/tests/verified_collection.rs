@@ -2811,7 +2811,6 @@ fn cli_routes_requests_and_reports_flush_failures_after_a_failed_verdict() {
 #[test]
 fn observed_reader_binds_actual_stream_bytes_and_rejects_trailing_frames() {
     use chrono_judge_ci::observed::receive;
-    use sha2::{Digest, Sha256};
     let frame = |tag: u8, bytes: &[u8]| {
         let mut data = vec![tag];
         data.extend((bytes.len() as u64).to_be_bytes());
@@ -2821,8 +2820,8 @@ fn observed_reader_binds_actual_stream_bytes_and_rejects_trailing_frames() {
     let payload = [frame(b'O', b"a"), frame(b'E', b"xy"), frame(b'O', b"b")].concat();
     let mut terminal = serde_json::json!({
         "sha256":"program","exit_code":9,"stdout_size":2,"stderr_size":2,
-        "stdout_sha256":format!("{:x}",Sha256::digest(b"ab")),
-        "stderr_sha256":format!("{:x}",Sha256::digest(b"xy"))
+        "stdout_sha256":"fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603",
+        "stderr_sha256":"769a4e6d0003189c7e96c5d9b7e810a0d11c3a12832527ec94b0f86d277f51ca"
     });
     let stream = |terminal: &serde_json::Value| {
         [
