@@ -259,6 +259,69 @@ fn retained_session_reuses_live_handles_and_closes_only_the_last_owner() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn migration_uses_one_ordered_manifest_and_refuses_a_second_request() {
+    use policy::registration_reply::{Outcome, finish_migration};
+    use std::collections::BTreeSet;
+    let run = |first: Outcome<u8>, reply: Option<Result<_, String>>| {
+        finish_migration(
+            first,
+            Vec::new(),
+            |units| units.iter().collect::<BTreeSet<_>>().len(),
+            |units| {
+                assert_eq!(units, ["z", "a"]);
+                Ok((reply.expect("unexpected original read")?, units))
+            },
+        )
+    };
+    assert_eq!(run(Outcome::Ready(3), None), Ok((3, vec![])));
+    assert_eq!(run(Outcome::Error("first".into()), None).unwrap_err(), "first");
+    for units in [vec![], vec!["a".into(), "a".into()]] {
+        assert_eq!(
+            run(Outcome::Needed(units), None).unwrap_err(),
+            "E_COLLECTION_INPUT: invalid migration unit selection"
+        );
+    }
+    let needed = || Outcome::Needed(vec!["z".into(), "a".into()]);
+    assert_eq!(
+        run(needed(), Some(Ok(Outcome::Ready(7)))),
+        Ok((7, vec!["z".into(), "a".into()]))
+    );
+    assert_eq!(run(needed(), Some(Err("read".into()))).unwrap_err(), "read");
+    assert_eq!(
+        run(needed(), Some(Ok(Outcome::Error("reply".into())))).unwrap_err(),
+        "reply"
+    );
+    assert_eq!(
+        run(needed(), Some(Ok(needed()))).unwrap_err(),
+        "E_COLLECTION_INPUT: repeated migration request"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn blocked_selection_precedes_missing_registration_and_unit_assignment() {
+    let select = |blocked: &[String], units: Option<i32>| {
+        policy::required_selection(
+            blocked,
+            units,
+            "missing",
+            |count| {
+                assert!(blocked.is_empty());
+                if count == 0 { Err("assignment".into()) } else { Ok(count) }
+            },
+            || blocked[0].clone(),
+        )
+    };
+    let blocked = ["blocked".to_owned()];
+    assert_eq!(select(&blocked, None).unwrap_err(), "blocked");
+    assert_eq!(select(&blocked, Some(2)).unwrap_err(), "blocked");
+    assert_eq!(select(&[], None).unwrap_err(), "missing");
+    assert_eq!(select(&[], Some(0)).unwrap_err(), "assignment");
+    assert_eq!(select(&[], Some(2)), Ok(2));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn inherited_descriptors_precede_live_sessions_and_runner_failures_precede_decode() {
     use policy::retained_session::descriptor_carrier;
     use policy::session_result::one_reply;

@@ -333,7 +333,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 19e4b632ec7602455dc1431db9a5528bf0f5bad70f23f192b3c07a32249da337 Project registered JSON profiles, native paths and ordered tool maps into startup_schema, startup_commands, matches_preparation, verification_command, unique_output and evidence_binding.
+// verus-boundary 1cf454d4f65ff5de499a02a5b67790501f2dc95ab8a2190b68e5042996121b99 Pass native JSON fields, owner claim counts and installation lookups to installed_tool and canonical_runner after checking startup and preparation commands.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -502,27 +502,32 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
                         .any(|p| p.ends_with('/') && source.starts_with(p))
                 })
                 .count();
-            if producers != 1 {
-                return Err(format!("output {source} lacks one declared producer claim"));
-            }
-            if ![
-                &s.config["runner"]["path"],
-                &units["collection"]["generator"],
-                &check["judge"]["program"],
-                &units["persistent_cache"]["program"],
-            ]
-            .iter()
-            .any(|p| p.as_str() == Some(destination))
-                && !s.config["tools"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|t| t["program"] == destination)
-            {
-                return Err(format!(
-                    "output {destination} is not a current registered tool"
-                ));
-            }
+            installed_tool(
+                producers,
+                || {
+                    [
+                        &s.config["runner"]["path"],
+                        &units["collection"]["generator"],
+                        &check["judge"]["program"],
+                        &units["persistent_cache"]["program"],
+                    ]
+                    .iter()
+                    .any(|p| p.as_str() == Some(destination))
+                },
+                || {
+                    s.config["tools"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|t| t["program"] == destination)
+                },
+            )
+            .map_err(|error| match error {
+                ToolError::Claim => format!("output {source} lacks one declared producer claim"),
+                ToolError::Unregistered => {
+                    format!("output {destination} is not a current registered tool")
+                }
+            })?;
         }
     }
     if data_outputs != c.data_outputs.keys().cloned().collect() {
@@ -549,10 +554,12 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     if !installed.contains(nonempty(&tool["program"])?) {
         return Err("missing installed canonical participation tool".into());
     }
-    if !installed.contains(runner)
-        || units["collection"]["runner"] != runner
-        || argv(&s.config["canonical_check"]["argv"])? != [runner, "check"]
-    {
+    if !canonical_runner(
+        installed.contains(runner),
+        units["collection"]["runner"] == runner,
+        runner,
+        || argv(&s.config["canonical_check"]["argv"]),
+    )? {
         return Err("installed runner/current canonical check mismatch".into());
     }
     if s.config["canonical_check"]["profile"] != check_path {
@@ -636,7 +643,7 @@ impl ScopedDocuments for (&Reader, &Path) {
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 16cf3d6943d0a193527ecfdbbe945a29d3384d6f347c270a2c0773e7de8e8700 Read the endpoint documents from Git under missing_base_profile and scoped_profile and pass the decoded maps to validate_delta.
+// verus-boundary 60c95f764e29a15d466560eee86f780302d72e365d423b08ab98a960e80f9f01 Read Git endpoint documents through endpoint_profile and scoped_profile, then supply the decoded maps to validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -652,18 +659,8 @@ pub fn check_scoped<'a>(
             relative_path(p)?;
             source.read_json(oid, p)
         };
-        let check = match read(profile) {
-            Ok(value) => value,
-            Err(error) => {
-                // Scoped inventory has already admitted an exact adoption_base
-                // when the historical check profile did not yet exist.
-                if missing_base_profile(oid, base, || source.contains(oid, profile))? {
-                    Value::Null
-                } else {
-                    return Err(error);
-                }
-            }
-        };
+        let check = endpoint_profile(read(profile), oid, base, || source.contains(oid, profile))?
+            .unwrap_or(Value::Null);
         if !scoped_profile(
             check["policy"].get("causal_consumption").is_some(),
             check["schema"].as_str(),
@@ -724,6 +721,58 @@ use super::verified_text::equal_text;
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 verus! {
+/// Only a confirmed absence at the admitted base can stand for no profile.
+pub fn endpoint_profile<T,E,F:FnOnce()->Result<bool,E>>(
+    read:Result<T,E>, oid:&str, base:Option<&str>, present:F,
+) -> (out:Result<Option<T>,E>)
+    requires read is Err && (base matches Some(b) && oid@ == b@) ==> present.requires(()),
+    ensures match read {
+        Ok(doc) => out == Ok(Some(doc)),
+        Err(e) => if base matches Some(b) && oid@ == b@ {
+            (present.ensures((),Ok(true)) && out == Err(e)) ||
+            (present.ensures((),Ok(false)) && out == Ok(None)) ||
+            (out matches Err(cause) && present.ensures((),Err(cause)))
+        } else { out == Err(e) },
+    },
+{
+    match read {
+        Ok(doc) => Ok(Some(doc)),
+        Err(e) => if missing_base_profile(oid,base,present)? { Ok(None) } else { Err(e) },
+    }
+}
+
+pub enum ToolError { Claim, Unregistered }
+
+pub fn installed_tool<R:FnOnce()->bool,T:FnOnce()->bool>(
+    producers:usize, role:R, registered:T,
+) -> (out:Result<(),ToolError>)
+    requires producers == 1 ==> role.requires(()),
+        producers == 1 && role.ensures((),false) ==> registered.requires(()),
+    ensures if producers != 1 { out == Err(ToolError::Claim) } else {
+        (role.ensures((),true) && out == Ok(())) ||
+        (role.ensures((),false) && ((registered.ensures((),true) && out == Ok(())) ||
+            (registered.ensures((),false) && out == Err(ToolError::Unregistered))))
+    },
+{
+    if producers != 1 { return Err(ToolError::Claim); }
+    if role() || registered() { Ok(()) } else { Err(ToolError::Unregistered) }
+}
+
+pub fn canonical_runner<F:FnOnce()->Result<Vec<String>,String>>(
+    installed:bool, matches:bool, runner:&str, argv:F,
+) -> (out:Result<bool,String>)
+    requires installed && matches ==> argv.requires(()),
+    ensures if !installed || !matches { out == Ok(false) } else {
+        (out matches Err(e) && argv.ensures((),Err(e))) ||
+        (exists|a:Vec<String>| argv.ensures((),Ok(a)) &&
+            out == Ok(a.len() == 2 && a@[0]@ == runner@ && a@[1]@ == "check"@))
+    },
+{
+    if !installed || !matches { return Ok(false); }
+    let a = argv()?;
+    Ok(a.len() == 2 && a[0].as_str() == runner && a[1].as_str() == "check")
+}
+
 pub fn affected_chain<F: FnOnce() -> bool>(path: bool, owner: F, evidence: bool) -> (selected: bool)
     requires !path ==> owner.requires(()),
     ensures if path || evidence { selected } else { owner.ensures((), selected) },

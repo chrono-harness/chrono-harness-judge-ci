@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9e36d6a2ba118b19544a94f9a1a1c1ef1096bc0d3e1c5535ff05b32827024a08 Encode native owner sets for check-pairs-v1 and translate pair_response and process stderr into the caller's error type.
+// verus-boundary b98fd123c43377ad04441a8b64473079b66c998e26f5fa7bcfbd631461e07d7d Use registered_program to bind the native command, encode owner sets and map pair_response and native stderr to diagnostics.
 pub fn check(
     registry: &Value,
     owners: &BTreeSet<String>,
@@ -16,13 +16,11 @@ pub fn check(
     output_limit_bytes: usize,
     invoke: impl FnOnce(&CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String>,
 ) -> Result<(), String> {
-    let program = match installed {
-        Some(tool) => tool["program"]
-            .as_str()
-            .filter(|program| !program.is_empty())
-            .ok_or("invalid registered chrono-judge-projects program")?,
-        None => "chrono-judge-projects",
-    };
+    let program = crate::route_query::registered_program(
+        "chrono-judge-projects",
+        installed.map(|tool| tool["program"].as_str()),
+    )
+    .ok_or("invalid registered chrono-judge-projects program")?;
     let command = CommandSpec {
         program: program.into(),
         args: vec!["check-pairs-v1".into()],

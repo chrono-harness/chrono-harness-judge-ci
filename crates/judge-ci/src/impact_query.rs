@@ -180,7 +180,7 @@ fn search_path() -> Result<BTreeMap<String, String>, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 355b609e80fffefb27cdbbb089e40fc21c13bd00559a37d7c7a3466685464d9d Resolve and hash the executable and return observed process streams or its original launch failure.
+// verus-boundary 6e10d62acd729c19dc3f5e5d3e42682bc4b5bed869b91ec3780d0b33de5582cf Resolve and hash the executable, run the installed observer and send its failure and child output to process_streams.
 pub(crate) fn run_bound(
     root: &Path,
     mut command: CommandSpec,
@@ -198,14 +198,21 @@ pub(crate) fn run_bound(
         &digest,
         std::time::Duration::from_secs(command.timeout_seconds),
     )?;
-    if let Some(failure) = output.failure {
-        return Err(failure);
-    }
-    Ok((output.exit_code, output.stdout_bytes, output.stderr_bytes))
+    process_streams(
+        output.failure,
+        (output.exit_code, output.stdout_bytes, output.stderr_bytes),
+    )
 }
 
 use vstd::prelude::*;
 verus! {
+/// A runner failure takes precedence even when the child produced decodable bytes.
+pub fn process_streams<T>(failure:Option<String>, streams:T) -> (out:Result<T,String>)
+    ensures out == match failure { Some(error) => Err(error), None => Ok(streams) },
+{
+    match failure { Some(error) => Err(error), None => Ok(streams) }
+}
+
 /// Tree projections, impact closures and source plans can cover every path.
 pub fn output_limit(operation: &str, configured: usize) -> (limit: usize)
     ensures limit == if operation@ == "filemap-tree-view-v1"@ || operation@ == "closure-v1"@

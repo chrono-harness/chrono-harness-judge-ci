@@ -124,8 +124,8 @@ pub mod registration_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod registration_reply {
     pub use crate::full_registration::{
-        Outcome, collection_runner_binding, collection_scope, endpoints_match, final_projection,
-        projection_matches,
+        Outcome, collection_inputs, collection_runner_binding, collection_scope, endpoints_match,
+        final_projection, finish_migration, projection_matches,
     };
 }
 #[cfg(verus_keep_ghost)]
@@ -257,6 +257,23 @@ pub fn can_validate_selected_plan(blocked: &[String]) -> (ready: bool)
     ensures ready == (blocked.len() == 0),
 {
     blocked.is_empty()
+}
+
+/// Both scoped consumers reject blocked obligations before consulting the unit registry.
+pub fn required_selection<U,T,F:FnOnce(U)->Result<T,String>,B:FnOnce()->String>(
+    blocked:&[String], units:Option<U>, missing:&str, select:F, explain:B,
+) -> (out:Result<T,String>)
+    requires blocked.len() > 0 ==> explain.requires(()),
+        forall|u:U| blocked.len() == 0 && units == Some(u) ==> select.requires((u,)),
+    ensures if blocked.len() > 0 {
+        out matches Err(e) && explain.ensures((),e)
+    } else { match units {
+        None => out matches Err(e) && e@ == missing@,
+        Some(u) => select.ensures((u,),out),
+    } },
+{
+    if !can_validate_selected_plan(blocked) { return Err(explain()); }
+    match units { Some(u) => select(u), None => Err(missing.to_string()) }
 }
 
 /// Registered hosts admit action references only from their full configuration.
