@@ -26,6 +26,72 @@ pub enum Reply<T> {
 
 pub enum Setup<T, E> { Ready, Failed(Vec<T>), Protocol(Option<E>) }
 
+pub enum Step<T> { Write(String), Flush, Return(Reply<T>) }
+
+pub fn reply_step<T>(frame:Reply<T>) -> (step:Step<T>)
+    ensures step == match frame {
+        Reply::Write(text) => Step::Write(text),
+        Reply::Flush => Step::Flush,
+        other => Step::Return(other),
+    },
+{
+    match frame {
+        Reply::Write(text) => Step::Write(text),
+        Reply::Flush => Step::Flush,
+        other => Step::Return(other),
+    }
+}
+
+/// Only a nonempty error report can terminate an event before the finish request.
+pub fn event_reply<T>(reply:Reply<T>) -> (out:Result<Option<Vec<T>>,&'static str>)
+    ensures out == match reply {
+        Reply::Accepted => Ok(None),
+        Reply::Finished(rows) if rows.len() > 0 => Ok(Some(rows)),
+        _ => Err("missing tracing event acknowledgment"),
+    },
+{
+    match reply {
+        Reply::Accepted => Ok(None),
+        Reply::Finished(rows) if diagnostic_exit(rows.len()) != 0 => Ok(Some(rows)),
+        _ => Err("missing tracing event acknowledgment"),
+    }
+}
+
+pub fn terminal_reply<T>(reply:Reply<T>) -> (out:Result<Vec<T>,&'static str>)
+    ensures out == match reply {
+        Reply::Finished(rows) => Ok(rows),
+        _ => Err("missing diagnostics terminal reply"),
+    },
+{
+    match reply {
+        Reply::Finished(rows) => Ok(rows),
+        _ => Err("missing diagnostics terminal reply"),
+    }
+}
+
+/// Once a terminal record or a transport error arrives no further frames are due.
+pub fn advance<T,E,F:FnOnce()->Result<Option<T>,E>>(
+    prior:Result<Option<T>,E>, send:F,
+) -> (out:Result<Option<T>,E>)
+    requires prior == Ok(None) ==> send.requires(()),
+    ensures if prior == Ok(None) { send.ensures((),out) } else { out == prior },
+{
+    match prior { Ok(None) => send(), stopped => stopped }
+}
+
+pub fn finish_session<T,E,F:FnOnce()->Result<T,E>>(
+    prior:Result<Option<T>,E>, finish:F,
+) -> (out:Result<T,E>)
+    requires prior == Ok(None) ==> finish.requires(()),
+    ensures match prior {
+        Err(e) => out == Err(e),
+        Ok(Some(records)) => out == Ok(records),
+        Ok(None) => finish.ensures((),out),
+    },
+{
+    match prior { Err(e) => Err(e), Ok(Some(records)) => Ok(records), Ok(None) => finish() }
+}
+
 pub fn setup<T,E>(reply: Result<Reply<T>,E>) -> (state: Setup<T,E>)
     ensures state == match reply {
         Ok(Reply::Ready) => Setup::Ready,
@@ -68,7 +134,7 @@ impl<I: Write, O: BufRead, W: Write> Channel<I, O, W> {
         self.input.flush()
     }
 
-    // verus-boundary eeb4f943964f35f12a391aa98f80da0be64514492a42357bf6cd75a4703449dd Decode complete_line frames on the child pipe and acknowledge the native sink's writes and flushes.
+    // verus-boundary c0f1c53af9f88ca7a0ab246ac81bf44e4d56fd24426767b35d09ecea81350a8c Decode complete lines, apply reply_step and acknowledge the sink's write or flush with its native error.
     fn reply(&mut self) -> io::Result<Reply<Value>> {
         let mut line = String::new();
         loop {
@@ -80,10 +146,10 @@ impl<I: Write, O: BufRead, W: Write> Channel<I, O, W> {
                     "diagnostics closed stdout before its reply",
                 ));
             }
-            let result = match serde_json::from_str(&line)? {
-                Reply::Write(record) => self.sink.write_all(record.as_bytes()),
-                Reply::Flush => self.sink.flush(),
-                reply => return Ok(reply),
+            let result = match reply_step(serde_json::from_str(&line)?) {
+                Step::Write(record) => self.sink.write_all(record.as_bytes()),
+                Step::Flush => self.sink.flush(),
+                Step::Return(reply) => return Ok(reply),
             };
             let ack = match result {
                 Ok(()) => json!("ok"),
@@ -97,7 +163,7 @@ impl<I: Write, O: BufRead, W: Write> Channel<I, O, W> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9931307cbd90e66b97e9f56cc93d20b8ec2b1eff941b303e873e796e9d638af7 Spawn and reap the trace process, join its stderr reader, and report terminal_matches mismatches.
+// verus-boundary 8f3ccb4cdf48818580d37504575f2a8854a8d396ad27a80d44ab83051e2d49f2 Spawn and reap the trace process, join its stderr reader, and report terminal_matches mismatches.
 pub(super) fn run<T>(
     root: &Path,
     program: &str,
@@ -122,16 +188,13 @@ pub(super) fn run<T>(
     };
     let mut child =
         start().inspect_err(|message| errors.push(failure("E_LOG_PROTOCOL", message)))?;
-    let channel = Channel {
-        input: BufWriter::new(child.stdin.take().unwrap()),
-        output: BufReader::new(child.stdout.take().unwrap()),
-        sink,
-    };
+    let input = BufWriter::new(child.stdin.take().unwrap());
+    let output = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
     std::thread::scope(|scope| {
         let diagnostic = scope.spawn(|| io::read_to_string(stderr));
         let evaluation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            session(channel, errors, work)
+            session(input, output, sink, errors, work)
         }));
         let status = child.wait();
         let diagnostic = diagnostic.join().expect("diagnostics stderr reader");
@@ -153,9 +216,11 @@ pub(super) fn run<T>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary edc4dbe057d2e49f37e2fe4001a6d27e2964b78084827cdf03b4c163239a12f3 Drive the tracing subscriber and pipe acknowledgments using setup for the handshake and diagnostic_exit for terminal records.
-fn session<I, O, W, T>(
-    mut channel: Channel<I, O, W>,
+// verus-boundary 0bf18125a9fef543339394e0e6fc1daf4e806e518f06b1dcbd767cc0b7be8b10 Connect native tracing and pipe IO to setup, advance, event_reply and finish_session while keeping the original work result.
+pub fn session<I, O, W, T>(
+    input: I,
+    output: O,
+    sink: W,
     errors: &mut Vec<Value>,
     work: impl FnOnce() -> Result<T, String>,
 ) -> (Result<T, String>, Option<i32>)
@@ -164,6 +229,11 @@ where
     O: BufRead + Send + 'static,
     W: Write + Send + 'static,
 {
+    let mut channel = Channel {
+        input,
+        output,
+        sink,
+    };
     match setup(channel.reply()) {
         Setup::Ready => (),
         Setup::Failed(records) => {
@@ -188,30 +258,17 @@ where
     let subscriber = Source::new(move |event| {
         let mut state = writer.lock().unwrap();
         let (channel, sent) = &mut *state;
-        if matches!(sent, Ok(None)) {
-            *sent = channel
-                .send(json!({"event":event}))
-                .and_then(|()| match channel.reply()? {
-                    Reply::Accepted => Ok(None),
-                    Reply::Finished(records) if diagnostic_exit(records.len()) != 0 => {
-                        Ok(Some(records))
-                    }
-                    _ => Err(io::Error::other("missing tracing event acknowledgment")),
-                });
-        }
+        *sent = advance(std::mem::replace(sent, Ok(None)), || {
+            channel.send(json!({"event":event}))?;
+            event_reply(channel.reply()?).map_err(io::Error::other)
+        });
     });
     let result = tracing::subscriber::with_default(subscriber, work);
     let mut state = state.lock().unwrap();
     let (channel, sent) = &mut *state;
-    let finished = std::mem::replace(sent, Ok(None)).and_then(|terminal| {
-        if let Some(records) = terminal {
-            return Ok(records);
-        }
+    let finished = finish_session(std::mem::replace(sent, Ok(None)), || {
         channel.send("finish")?;
-        match channel.reply()? {
-            Reply::Finished(records) => Ok(records),
-            _ => Err(io::Error::other("missing diagnostics terminal reply")),
-        }
+        terminal_reply(channel.reply()?).map_err(io::Error::other)
     });
     let status = match finished {
         Ok(records) => {
@@ -229,21 +286,20 @@ where
 
 /// Forward lifecycle and trace events to the diagnostics executable selected by the host.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8e7f5c18aaa8046d9b385bf4df6505b8f1188ba7220245fd3e9550ce5b2448d7 Resolve the working directory, run the native CLI logger and print its transport error.
+// verus-boundary d54b88a40fdff7c383e3bf4c22ba22d03b96c067db9b765bcb0be58536b24d24 Resolve the working directory, run the native CLI logger and print its transport error.
 pub fn cli(run: impl FnOnce() -> u8) -> u8 {
-    // verus-boundary deea217481b7ddaab83fe53276eb3a9ba1e639cb6b9591b3f8cbd0aef01fb5d6 Resolve optional host logging, forward trace events and panic state through the child and compare terminal_matches.
+    // verus-boundary 55957e36f0a9d65e70e56351d59ad1e7c5856854fab5d887e2fec4c69199aa79 Apply logging_enabled and local_program to the observed host, forward lifecycle frames through after_success and check terminal_matches.
     fn logged(root: &Path, run: impl FnOnce() -> u8) -> Result<u8, String> {
-        match std::fs::symlink_metadata(root.join(".chrono-harness/logging.json")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(run()),
-            Err(e) => return Err(e.to_string()),
-            Ok(_) => {}
+        let config = std::fs::symlink_metadata(root.join(".chrono-harness/logging.json"))
+            .map(|_| ())
+            .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e));
+        if !logging_enabled(config).map_err(|e| e.to_string())? {
+            return Ok(run());
         }
         let local = root.join(".chrono-harness/bin/chrono-diagnostics");
-        let program = if local.is_file() {
-            local
-        } else {
-            crate::files::resolve_program(root, "chrono-diagnostics", None)?
-        };
+        let program = crate::observed::local_program(local.is_file(), local, || {
+            crate::files::resolve_program(root, "chrono-diagnostics", None)
+        })?;
         let operation = std::env::args_os().nth(1).unwrap_or_default();
         let mut command = if std::env::var_os("CHRONO_PROCESS_FDS").is_some() {
             crate::storage::command(&crate::observed::installed(root)?, &program)?
@@ -285,14 +341,17 @@ pub fn cli(run: impl FnOnce() -> u8) -> u8 {
                 let events = shared.clone();
                 let subscriber = Source::new(move |event| {
                     let mut state = events.lock().unwrap();
-                    if state.1.is_ok() {
-                        state.1 = send(&mut state.0, &json!({"event":event}));
-                    }
+                    let prior = std::mem::replace(&mut state.1, Ok(()));
+                    state.1 = crate::collect::after_success(prior, || {
+                        send(&mut state.0, &json!({"event":event}))
+                    });
                 });
                 let code = tracing::subscriber::with_default(subscriber, run);
                 let mut state = shared.lock().unwrap();
-                std::mem::replace(&mut state.1, Ok(()))?;
-                send(&mut state.0, &json!({"exit_code":code}))?;
+                let prior = std::mem::replace(&mut state.1, Ok(()));
+                crate::collect::after_success(prior, || {
+                    send(&mut state.0, &json!({"exit_code":code}))
+                })?;
                 Ok(code)
             }));
         let status = child.wait().map_err(|e| e.to_string())?;
@@ -334,6 +393,18 @@ impl Write for Stderr {
 
 use vstd::prelude::*;
 verus! {
+/// Only NotFound permits an unlogged run. Other lookup errors remain fatal.
+pub fn logging_enabled<E>(config:Result<(),(bool,E)>) -> (out:Result<bool,E>)
+    ensures out == match config {
+        Ok(()) => Ok(true), Err((true,_)) => Ok(false), Err((false,e)) => Err(e),
+    },
+{
+    match config {
+        Ok(()) => Ok(true),
+        Err((missing,e)) => if missing { Ok(false) } else { Err(e) },
+    }
+}
+
 pub fn diagnostic_exit(records: usize) -> (code: i32)
     ensures code == if records == 0 { 0i32 } else { 2i32 },
 {

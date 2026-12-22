@@ -156,7 +156,11 @@ pub mod session_frame {
 pub mod diagnostic_status;
 #[cfg(not(verus_keep_ghost))]
 pub mod diagnostic_status {
-    pub use crate::diagnostic_session::{Reply, Setup, diagnostic_exit, setup, terminal_matches};
+    #[doc(hidden)]
+    pub use crate::diagnostic_session::session;
+    pub use crate::diagnostic_session::{
+        Reply, Setup, diagnostic_exit, logging_enabled, setup, terminal_matches,
+    };
 }
 #[cfg(verus_keep_ghost)]
 #[path = "scheduling_git.rs"]

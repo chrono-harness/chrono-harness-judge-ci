@@ -1486,6 +1486,10 @@ mod native_requirements;
 #[path = "impact_query.rs"]
 mod impact_query;
 
+#[cfg(verus_keep_ghost)]
+#[path = "trace_source.rs"]
+mod diagnostic_events;
+
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
@@ -2723,6 +2727,154 @@ fn routing_requires_all_blockers_to_be_cleared() {
 #[allow(dead_code, unexpected_cfgs)]
 #[path = "../../judge-ci/src/main.rs"]
 mod cli;
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn cli_routes_requests_and_reports_flush_failures_after_a_failed_verdict() {
+    use serde_json::{Value, json};
+    use std::io::{self, Write};
+    let request = serde_json::to_vec(&json!({
+        "protocol":"invalid", "request_id":"cli-check", "host_root":".", "config_path":"profile",
+        "config_sha256":"0", "candidate":"head", "initial":true
+    }))
+    .unwrap();
+    let run = |args: &[&str], input: &[u8]| {
+        let mut bytes = Vec::new();
+        let mut errors = Vec::new();
+        let args = args
+            .iter()
+            .map(|s| std::ffi::OsString::from(s))
+            .collect::<Vec<_>>();
+        let code = cli::run(&args, input, || &mut bytes, || &mut errors);
+        (code, bytes, String::from_utf8(errors).unwrap())
+    };
+    let (code, bytes, errors) = run(&[], &request);
+    assert_eq!(code, 1);
+    assert!(errors.is_empty());
+    assert!(bytes.ends_with(b"\n"));
+    let response: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["request_id"], "cli-check");
+    assert_eq!(response["status"], "failed");
+    for args in [
+        &["requirements-v1"][..],
+        &["requirements-v1", "--full-evidence"],
+    ] {
+        let (code, bytes, error) = run(args, br#"{"operation":"unknown"}"#);
+        assert_eq!(code, 2);
+        assert!(bytes.is_empty());
+        assert!(error.starts_with("E_REQUIREMENTS: "), "{error}");
+    }
+    let excess = vec![0; 1048577];
+    assert_eq!(
+        run(&["requirements-v1"], &excess).2,
+        "E_REQUIREMENTS: request too large\n"
+    );
+    assert_eq!(
+        run(&["requirements-v1", "--bad"], &excess).2,
+        "E_REQUEST: request too large\n"
+    );
+    assert_eq!(run(&["--version"], &excess).0, 0);
+    assert_eq!(run(&["--help"], &excess).0, 0);
+    struct FlushFail(Vec<u8>);
+    impl Write for FlushFail {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush failure"))
+        }
+    }
+    let mut output = FlushFail(Vec::new());
+    let mut errors = Vec::new();
+    let code = cli::run(&[], request.as_slice(), || &mut output, || &mut errors);
+    assert_eq!(code, 2);
+    assert_eq!(output.0, bytes);
+    assert_eq!(errors, b"E_REQUEST: flush failure\n");
+    let mut output = FlushFail(Vec::new());
+    assert_eq!(
+        cli::write_response(&mut output, &json!([1])).unwrap_err(),
+        "flush failure"
+    );
+    assert_eq!(output.0, b"[1]\n");
+    assert_eq!(
+        cli::query_payload(true, 3, |_| -> Result<_, ()> { panic!("detailed") }),
+        Ok(3)
+    );
+    assert_eq!(
+        cli::query_payload(false, 3, |_| Err("compact")),
+        Err("compact")
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn observed_reader_binds_actual_stream_bytes_and_rejects_trailing_frames() {
+    use chrono_judge_ci::observed::receive;
+    let frame = |tag: u8, bytes: &[u8]| {
+        let mut data = vec![tag];
+        data.extend((bytes.len() as u64).to_be_bytes());
+        data.extend_from_slice(bytes);
+        data
+    };
+    let payload = [frame(b'O', b"a"), frame(b'E', b"xy"), frame(b'O', b"b")].concat();
+    let mut terminal = serde_json::json!({
+        "sha256":"program","exit_code":9,"stdout_size":2,"stderr_size":2,
+        "stdout_sha256":"fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603",
+        "stderr_sha256":"769a4e6d0003189c7e96c5d9b7e810a0d11c3a12832527ec94b0f86d277f51ca"
+    });
+    let stream = |terminal: &serde_json::Value| {
+        [
+            payload.clone(),
+            frame(b'T', &serde_json::to_vec(terminal).unwrap()),
+        ]
+        .concat()
+    };
+    let mut bytes = stream(&terminal);
+    let observed = receive(bytes.as_slice(), 2).unwrap();
+    assert_eq!(observed.stdout_bytes, b"ab");
+    assert_eq!(observed.stderr_bytes, b"xy");
+    assert_eq!(observed.exit_code, 9);
+    assert_eq!(
+        receive(bytes.as_slice(), 1).err().unwrap(),
+        "observed output exceeds command bound"
+    );
+    assert!(receive(&bytes[..bytes.len() - 1], 2).is_err());
+    bytes.push(0);
+    assert_eq!(
+        receive(bytes.as_slice(), 2).err().unwrap(),
+        "observed command stream identity differs"
+    );
+    terminal["stderr_sha256"] = serde_json::json!("wrong");
+    assert_eq!(
+        receive(stream(&terminal).as_slice(), 2).err().unwrap(),
+        "observed command stream identity differs"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn missing_logging_is_optional_but_other_failures_and_lookup_errors_survive() {
+    use policy::{diagnostic_status::logging_enabled, observation::local_program};
+    assert_eq!(logging_enabled(Ok::<_, (bool, &str)>(())), Ok(true));
+    assert_eq!(logging_enabled(Err((true, "absent"))), Ok(false));
+    assert_eq!(
+        logging_enabled(Err((false, "permission"))),
+        Err("permission")
+    );
+    assert_eq!(
+        local_program(true, "host", || -> Result<_, ()> { panic!("PATH") }),
+        Ok("host")
+    );
+    assert_eq!(
+        local_program(false, "host", || Ok::<_, ()>("path")),
+        Ok("path")
+    );
+    assert_eq!(
+        local_program(false, "host", || Err("missing")),
+        Err("missing")
+    );
+}
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
