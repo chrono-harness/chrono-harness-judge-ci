@@ -13,12 +13,11 @@ use std::{
 };
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[cfg(not(verus_keep_ghost))]
-pub(crate) struct Edge {
-    pub from: String,
-    pub kind: String,
-    pub to: String,
+#[derive(Serialize)]
+pub(crate) struct Edge<'a> {
+    pub from: &'a str,
+    pub kind: &'a str,
+    pub to: &'a str,
 }
 
 #[cfg(not(verus_keep_ghost))]

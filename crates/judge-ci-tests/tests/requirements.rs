@@ -1334,8 +1334,14 @@ mod scoped_chain {
         ActionArgs,
         MultipleActions,
         MovedAction,
+        Rebound,
+        Edges,
+        MissingTarget,
         NewSchema,
         Environment,
+        Inherited,
+        MissingBaseIdentity,
+        WrongRetirement,
         Blocked,
         ScheduleError,
         BadInvocation,
@@ -1348,6 +1354,11 @@ mod scoped_chain {
         FirstInvalid,
         FirstRemoved,
         FirstRemovedAndMissing,
+        FirstProjects,
+        FirstBadProjects,
+        HistoricEdges,
+        HistoricProjectsOnly,
+        WrongAdoption,
     }
 
     // Use original Git frames and command inputs. Only the process replies are supplied here.
@@ -1362,16 +1373,32 @@ mod scoped_chain {
                 | FirstInvalid
                 | FirstRemoved
                 | FirstRemovedAndMissing
+                | FirstProjects
+                | FirstBadProjects
         );
         let read_canonical = matches!(case, FirstProfile | FirstInvalid);
         let transition = matches!(
             case,
-            ChangedTools | ToolsAndEnvironment | Blocked | ScheduleError
+            ChangedTools | ToolsAndEnvironment | Blocked | ScheduleError | WrongRetirement
         );
         let execute = case != ChangedTools;
         let action = matches!(case, ActionArgs | MultipleActions | MovedAction | NewSchema);
-        let repair = !first && !transition && case != Environment && !action;
-        let invalid_base = matches!(case, DuplicateTool | BadAction);
+        let repair = matches!(
+            case,
+            Repair
+                | EditedFile
+                | EditedShard
+                | DuplicateEdge
+                | DuplicateTool
+                | BadAction
+                | BadInvocation
+                | OrderDrift
+                | SourceError
+        );
+        let local = case == Inherited;
+        let projects_blob = matches!(case, FirstProjects | FirstBadProjects);
+        let historical = matches!(case, HistoricEdges | HistoricProjectsOnly | WrongAdoption);
+        let invalid_base = matches!(case, DuplicateTool | BadAction) || historical;
         let base = "a".repeat(40);
         let head = "b".repeat(40);
         let root = std::env::temp_dir().join(format!("judge-ci-{:?}-{}", case, std::process::id()));
@@ -1389,8 +1416,27 @@ mod scoped_chain {
                 "units":{"ci":{"tests":[TEST,"test:tool","test:stable"],"report_path":".chrono-harness/state/ci"}},
                 "shared_operations":{}}
         });
-        if first {
+        if first || historical {
             profile["policy"]["adoption_base"] = json!(base);
+        }
+        if historical {
+            profile["policy"]["required_inputs"] = json!([PROFILE, FILE]);
+            if case == WrongAdoption {
+                profile["policy"]["adoption_base"] = json!("c".repeat(40));
+            }
+        }
+        let local_tools = |value: &mut Value| {
+            value["policy"]
+                .as_object_mut()
+                .unwrap()
+                .remove("registration_config");
+            value["policy"]["tools"] = json!({
+                "chrono-judge-registration":"./registration","chrono-judge-routes":"./routes",
+                "chrono-judge-filemap":"filemap","rust":"compiler","fmt":"fmt-new","text":"docs"
+            });
+        };
+        if local {
+            local_tools(&mut profile);
         }
         let bytes = serde_json::to_vec(&profile).unwrap();
         let mut old_profile = profile.clone();
@@ -1402,6 +1448,12 @@ mod scoped_chain {
         }
         if matches!(case, Environment | ToolsAndEnvironment) {
             old_profile["policy"]["environment"]["A"] = json!("previous");
+        }
+        if local {
+            // Inherited inputs live in the policy only for a non-registry profile.
+            old_profile["policy"]["inherit_environment"] = json!(["OLD_INPUT"]);
+        } else if case == MissingBaseIdentity {
+            local_tools(&mut old_profile);
         }
         let old_bytes = serde_json::to_vec(&old_profile).unwrap();
         fs::write(root.join(PROFILE), &bytes).unwrap();
@@ -1475,8 +1527,35 @@ mod scoped_chain {
             shard.clone()
         };
         let mut old_map = map.clone();
+        if case == HistoricEdges {
+            old_map["files"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|row| row["path"] != PROFILE);
+            old_map["project_edges"] =
+                json!([{"from":"project:app","kind":"compile","to":"tool:historic"}]);
+        }
         if case == MovedAction {
             old_map["execution_plans"]["test:tool"]["operations"] = json!(["lint", "build"]);
+        }
+        if case == Rebound {
+            old_map["execution_plans"][TEST] = plan("old");
+        }
+        if case == Edges {
+            old_map["project_edges"] = json!([
+                {"from":"file:projects","kind":"test-execution","to":"test:tool"},
+                {"from":"project:app","kind":"runtime-input","to":"tool:fmt"},
+                {"from":"tool:text","kind":"build-input","to":"environment:B"}
+            ]);
+            map["project_edges"] = json!([
+                {"from":"project:app","kind":"compile","to":"tool:rust"},
+                {"from":"tool:text","kind":"compile","to":"environment:B"}
+            ]);
+        } else if case == MissingTarget {
+            map["project_edges"] = json!([
+                {"from":"project:app","kind":"compile","to":"tool:missing"},
+                {"from":"project:app","kind":"invalid","to":"tool:rust"}
+            ]);
         }
         if transition {
             old_map["execution_plans"]["test:old"] = plan("old");
@@ -1508,16 +1587,30 @@ mod scoped_chain {
         };
         let mut before = docs(&old_config, &old_map, &old_shard);
         before[PROJECTS] = old_projects.clone();
-        let after = docs(&config, &map, &shard);
+        if case == HistoricProjectsOnly {
+            before = json!({(PROJECTS):old_projects});
+        }
+        let mut after = docs(&config, &map, &shard);
+        if projects_blob {
+            after.as_object_mut().unwrap().remove(PROJECTS);
+            after[PROFILE] = json!({"stale":true});
+        }
         let tree = |candidate: bool| {
             let mut tree = json!({});
             for &path in &files {
                 if first && !candidate && path != FILE {
                     continue;
                 }
+                if !candidate
+                    && historical
+                    && (path == PROFILE || (case == HistoricProjectsOnly && path != PROJECTS))
+                {
+                    continue;
+                }
                 let touched = (repair && path == SHARD)
                     || (action && path == PROJECTS)
-                    || (case == MovedAction && path == MAP)
+                    || (matches!(case, MovedAction | Edges | MissingTarget | Rebound)
+                        && path == MAP)
                     || (case == EditedFile && path == FILE)
                     || (path == PROFILE && old_profile != profile)
                     || (transition && matches!(path, MAP | CONFIG));
@@ -1561,24 +1654,44 @@ mod scoped_chain {
                 json!({"head":head,"tracked":[],"untracked":[".chrono-harness/state/report"],"index_flags":["index"]}),
             );
         }
-        frame(
-            registry("candidate"),
-            json!({"effective_path":CONFIG,"values":after}),
-        );
+        let filemap = |endpoint: &str| json!({"op":"filemap-at","endpoint":endpoint,"path":MAP});
+        if !local {
+            frame(
+                registry("candidate"),
+                json!({"effective_path":CONFIG,"values":after}),
+            );
+        }
         frame(
             json!({"op":"verify-tree","endpoint":"base"}),
             json!("base-tree"),
         );
         frame(view("base"), tree(false));
-        if !first {
-            frame(blob(&base, PROFILE), json!(old_bytes));
-            frame(
-                registry("base"),
-                json!({"effective_path":CONFIG,"values":before}),
-            );
+        if !first && case != WrongAdoption {
+            if !historical {
+                frame(blob(&base, PROFILE), json!(old_bytes));
+            }
+            if local || case == MissingBaseIdentity {
+                frame(filemap("base"), json!({"values":before}));
+            } else {
+                frame(
+                    registry("base"),
+                    json!({"effective_path":CONFIG,"values":before}),
+                );
+            }
         }
         if !invalid_base {
             frame(view("candidate"), tree(true));
+        }
+        if local {
+            frame(filemap("candidate"), json!({"values":after}));
+        }
+        if projects_blob {
+            let bytes = if case == FirstBadProjects {
+                b"{".to_vec()
+            } else {
+                serde_json::to_vec(&projects).unwrap()
+            };
+            frame(blob(&head, PROJECTS), json!(bytes));
         }
         if read_canonical {
             let doc = if case == FirstInvalid {
@@ -1601,7 +1714,13 @@ mod scoped_chain {
         let reached_assignments = !invalid_base
             && !matches!(
                 case,
-                EditedFile | EditedShard | DuplicateEdge | FirstInvalid | FirstRemovedAndMissing
+                EditedFile
+                    | EditedShard
+                    | DuplicateEdge
+                    | FirstInvalid
+                    | FirstRemovedAndMissing
+                    | FirstBadProjects
+                    | MissingTarget
             );
         let reached_closure = reached_assignments && case != ScheduleError;
         let reached_selection = reached_closure && case != FirstRemoved;
@@ -1610,11 +1729,14 @@ mod scoped_chain {
                 frame(blob(&base, PROFILE), json!(old_bytes));
             }
             frame(blob(&head, PROFILE), json!(bytes));
-            if !first && case != BadInvocation {
+            if !first && !local && !matches!(case, BadInvocation | MissingBaseIdentity) {
                 frame(verify, Value::Null);
                 frame(json!({"op":"observation"}), facts.clone());
             }
-            if !matches!(case, BadInvocation | Blocked | OrderDrift) {
+            if !matches!(
+                case,
+                BadInvocation | Blocked | OrderDrift | MissingBaseIdentity | WrongRetirement
+            ) {
                 frame(json!({"op":"observation"}), facts.clone());
             }
         }
@@ -1628,7 +1750,7 @@ mod scoped_chain {
         } else {
             json!(["file:src/app.rs", "project:app"])
         };
-        let selected = if first || matches!(case, Environment | ToolsAndEnvironment) {
+        let selected = if first || matches!(case, Environment | ToolsAndEnvironment | Inherited) {
             vec![TEST, "test:stable", "test:tool"]
         } else if transition || matches!(case, MovedAction | MultipleActions) {
             vec![TEST, "test:tool"]
@@ -1694,7 +1816,6 @@ mod scoped_chain {
                         assert!(cmd.program.ends_with("/registration"));
                         assert_eq!(input["path"], MAP);
                         assert_eq!(input["projects_path"], PROJECTS);
-                        assert_eq!(input["config_path"], PROFILE);
                         let docs = &input["documents"];
                         let before = !first
                             && calls
@@ -1704,7 +1825,17 @@ mod scoped_chain {
                                 .filter(|s| *s == "filemap-view-v1")
                                 .count()
                                 == 1;
-                        assert_eq!(&docs[PROFILE], if before { &old_profile } else { &profile });
+                        if historical {
+                            assert!(before);
+                            assert!(input.get("config_path").is_none());
+                            assert!(docs.get(PROFILE).is_none());
+                        } else {
+                            assert_eq!(input["config_path"], PROFILE);
+                            assert_eq!(
+                                &docs[PROFILE],
+                                if before { &old_profile } else { &profile }
+                            );
+                        }
                         assert_eq!(
                             &docs[PROJECTS],
                             if before { &old_projects } else { &projects }
@@ -1743,7 +1874,18 @@ mod scoped_chain {
                             input["execution_units"]["units"],
                             endpoint["policy"]["units"]
                         );
-                        assert_eq!(input["plans"][TEST], plan("build"));
+                        let prior_binding = case == Rebound
+                            && calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|s| *s == "check-unit-assignments-v1")
+                                .count()
+                                == 1;
+                        assert_eq!(
+                            input["plans"][TEST],
+                            plan(if prior_binding { "old" } else { "build" })
+                        );
                         Value::Null
                     }
                     "scheduling-tests-v1" => {
@@ -1782,9 +1924,33 @@ mod scoped_chain {
                                 ]
                             );
                             assert_eq!(input["base"], input["candidate"]);
-                        } else if case == Environment {
+                        } else if matches!(case, Environment | Inherited | MissingBaseIdentity) {
                             assert_eq!(seeds, ["file:profile"]);
                             assert_eq!(input["base"], input["candidate"]);
+                        } else if case == Edges {
+                            assert_eq!(
+                                seeds,
+                                [
+                                    "environment:B",
+                                    "file:.chrono-harness/FILEMAP.json",
+                                    "file:projects",
+                                    "project:app",
+                                    "tool:fmt",
+                                    "tool:rust",
+                                    "tool:text"
+                                ]
+                            );
+                            assert_eq!(
+                                input["base"],
+                                json!([
+                                    {"from":"file:projects","kind":"test-execution","to":"test:tool"},
+                                    {"from":"file:src/app.rs","kind":"test-execution","to":TEST},
+                                    {"from":"project:app","kind":"runtime-input","to":"tool:fmt"},
+                                    {"from":"tool:text","kind":"build-input","to":"environment:B"}
+                                ])
+                            );
+                        } else if case == Rebound {
+                            assert_eq!(seeds, ["file:.chrono-harness/FILEMAP.json"]);
                         } else if matches!(case, ActionArgs | MultipleActions) {
                             assert_eq!(seeds, ["file:projects", "project:app"]);
                         } else if case == MovedAction {
@@ -1810,14 +1976,21 @@ mod scoped_chain {
                         } else {
                             assert_eq!(seeds.len(), files.len());
                         }
-                        assert_eq!(
-                            input["candidate"],
-                            json!([{"from":"file:src/app.rs","kind":"test-execution","to":TEST}])
-                        );
+                        let mut expected_edges = vec![
+                            json!({"from":"file:src/app.rs","kind":"test-execution","to":TEST}),
+                        ];
+                        expected_edges
+                            .extend(map["project_edges"].as_array().unwrap().iter().cloned());
+                        assert_eq!(input["candidate"], json!(expected_edges));
                         let hits = if transition
                             || matches!(
                                 case,
-                                Environment | ActionArgs | MultipleActions | MovedAction
+                                Environment
+                                    | Inherited
+                                    | ActionArgs
+                                    | MultipleActions
+                                    | MovedAction
+                                    | Rebound
                             ) {
                             json!([])
                         } else if first {
@@ -1836,6 +2009,9 @@ mod scoped_chain {
                         assert_eq!(input["entry"], CONFIG);
                         assert_eq!(input["documents"][SHARD], shard);
                         assert_eq!(input["documents"][PROFILE], profile);
+                        if projects_blob {
+                            assert!(input["documents"].get(PROJECTS).is_none());
+                        }
                         if case == FirstProfile {
                             assert_eq!(input["documents"][CANONICAL], canonical_doc);
                         } else {
@@ -1866,7 +2042,12 @@ mod scoped_chain {
                         let mut retired = json!({});
                         if transition {
                             assert_eq!(input["retired"], json!(["test:old"]));
-                            retired["test:old"] = json!({"replacement":if case==Blocked {"test:absent"} else {TEST},"context":"retired"});
+                            let id = if case == WrongRetirement {
+                                "test:stable"
+                            } else {
+                                "test:old"
+                            };
+                            retired[id] = json!({"replacement":if case==Blocked {"test:absent"} else {TEST},"context":"retired"});
                         } else {
                             assert_eq!(input["retired"], json!([]));
                         }
@@ -1969,9 +2150,12 @@ mod scoped_chain {
         if execute {
             anticipated.push("index");
         }
-        let snapshots = if case == DuplicateTool {
+        let snapshots = if matches!(
+            case,
+            DuplicateTool | FirstBadProjects | HistoricProjectsOnly | WrongAdoption
+        ) {
             0
-        } else if first || case == BadAction {
+        } else if first || matches!(case, BadAction | HistoricEdges) {
             1
         } else {
             2
@@ -1990,17 +2174,16 @@ mod scoped_chain {
             anticipated.push("closure-v1");
         }
         if reached_selection {
-            anticipated.extend([
-                "check-pairs-v1",
-                "check-documents-v1",
-                "check-invocation-v1",
-            ]);
-            if case != BadInvocation {
-                if !first {
+            anticipated.push("check-pairs-v1");
+            if !local && case != MissingBaseIdentity {
+                anticipated.extend(["check-documents-v1", "check-invocation-v1"]);
+            }
+            if !matches!(case, BadInvocation | MissingBaseIdentity) {
+                if !first && !local {
                     anticipated.push("ci-transition-v1");
                     history.push("transition");
                 }
-                if case != Blocked {
+                if !matches!(case, Blocked | WrongRetirement) {
                     anticipated.push("scoped-operations-v1");
                     if case != OrderDrift {
                         anticipated.push("source-plan-v1");
@@ -2107,6 +2290,68 @@ mod scoped_chain {
     }
 
     #[test]
+    fn adopting_a_profile_preserves_historical_registration_failures() {
+        for (case, expected) in [
+            (
+                Case::WrongAdoption,
+                "base profile absent; explicit exact adoption_base required",
+            ),
+            (
+                Case::HistoricProjectsOnly,
+                "missing effective registration config",
+            ),
+            (
+                Case::HistoricEdges,
+                "unresolved edge project:app -> tool:historic",
+            ),
+        ] {
+            assert_eq!(run(case).err().unwrap(), expected, "{case:?}");
+        }
+    }
+
+    #[test]
+    fn changed_edges_seed_only_unmatched_sources_and_non_test_targets() {
+        let result = run(Case::Edges).unwrap();
+        assert_eq!(json!(result.paths), json!([MAP]));
+        assert_eq!(result.selection_explanation["extra_selections"], json!({}));
+        let error = run(Case::MissingTarget).err().unwrap();
+        assert_eq!(error, "unresolved edge project:app -> tool:missing");
+    }
+
+    #[test]
+    fn rebinding_without_action_edits_preserves_both_reasons() {
+        let result = run(Case::Rebound).unwrap();
+        assert_eq!(json!(result.global_selected), json!([TEST]));
+        assert_eq!(
+            result.selection_explanation["extra_selections"],
+            json!({(TEST):["changed binding","changed test action binding"]})
+        );
+    }
+
+    #[test]
+    fn missing_projects_read_the_pinned_blob_before_overlay_and_projection() {
+        let result = run(Case::FirstProjects).unwrap();
+        assert_eq!(result.global_selected.len(), 3);
+        let error = run(Case::FirstBadProjects).err().unwrap();
+        assert!(error.contains("EOF while parsing an object"), "{error}");
+    }
+
+    #[test]
+    fn removing_inheritance_selects_every_local_binding_without_a_registry_transition() {
+        let result = run(Case::Inherited).unwrap();
+        assert_eq!(json!(result.paths), json!([PROFILE]));
+        assert_eq!(json!(result.environment), json!({"A":"local"}));
+        let tests = [TEST, "test:stable", "test:tool"];
+        assert_eq!(json!(result.global_selected), json!(tests));
+        for test in tests {
+            assert_eq!(
+                result.selection_explanation["extra_selections"][test],
+                json!(["changed environment"])
+            );
+        }
+    }
+
+    #[test]
     fn multiple_changed_actions_reach_only_their_own_bound_tests() {
         let result = run(Case::MultipleActions).unwrap();
         assert_eq!(json!(result.global_selected), json!([TEST, "test:tool"]));
@@ -2170,6 +2415,11 @@ mod scoped_chain {
             ),
             (ScheduleError, "scheduling returned an unregistered test"),
             (BadInvocation, "invalid invocation"),
+            (MissingBaseIdentity, "missing base registration"),
+            (
+                WrongRetirement,
+                "E_PLAN_BINDING: registration returned different retired tests",
+            ),
             (OrderDrift, "E_PLAN_BINDING"),
             (SourceError, "source rejected"),
         ] {
