@@ -533,6 +533,10 @@ mod publication {
             ("base-read", "historical profile unreadable"),
             ("no-effective", "missing effective config"),
             (
+                "wrong-admission",
+                "registration admitted a different effective configuration",
+            ),
+            (
                 "affected",
                 "E_CONSUMPTION: runner-startup: unregistered input .chrono-harness/ci/units.json",
             ),
@@ -545,7 +549,12 @@ mod publication {
             );
             assert_eq!(
                 count(&calls, "startup-candidate"),
-                usize::from(fault == "affected")
+                usize::from(matches!(fault, "affected" | "wrong-admission"))
+            );
+            assert_eq!(count(&calls, "check-invocation-v1"), 0);
+            assert_eq!(
+                count(&calls, "check-documents-v1"),
+                usize::from(fault == "wrong-admission")
             );
             assert_eq!(
                 count(&calls, "base-tree-recheck"),

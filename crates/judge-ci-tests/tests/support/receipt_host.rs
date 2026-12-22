@@ -539,7 +539,15 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             }
             json!({"selected_tests":selected,"reached":reached,"edges":q["candidate"],"closure":{"selected":selected}})
         }
-        "check-documents-v1" => json!("config"),
+        "check-documents-v1" => {
+            assert_eq!(q["entry"], "config");
+            if f["startup"].is_null() || f["fault"] == "wrong-admission" {
+                json!("config")
+            } else {
+                assert_eq!(q["documents"]["effective"], docs["config"]);
+                json!("effective")
+            }
+        }
         "ci-transition-v1" => {
             let result = if q["mode"] == "full-schedule" {
                 planning
