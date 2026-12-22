@@ -286,6 +286,208 @@ fn environment_literals_precede_inherited_inputs_and_declarations_must_be_unique
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scoped_plan_inputs_and_publication_keep_the_original_coordinates() {
+    use chrono_judge_ci::wire::{Request, Unit};
+    use policy::judge_request::{admitted_plan, scoped_binding, selected_report};
+    use policy::unit_protocol::{decorate, scope_protocol};
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut req: Request = serde_json::from_value(json!({
+        "scope":{"kind":"unit","unit":"lint"},"protocol":"chrono-ci-judge/v2","request_id":"run",
+        "host_root":"/repo","config_path":"profile","config_sha256":"hash","candidate":"head",
+        "base":"base","initial":false,"observations":{"entry":"local","ignored":1}
+    }))
+    .unwrap();
+    assert_eq!(
+        scoped_binding(&req),
+        json!({"base":"base","candidate":"head","config":"hash","run":"run","entry":"local"})
+    );
+    assert_eq!(scope_protocol(&req), "chrono-ci-judge/v2");
+    let path = || selected_report(req.scope.as_ref(), "global", |_| Err("scope".into()));
+    assert_eq!(admitted_plan(true, path), Some(Err("scope".into())));
+    assert_eq!(
+        admitted_plan::<(), (), _>(false, || panic!("prepared blocked plan")),
+        None
+    );
+    let units = BTreeMap::from([(
+        "lint".into(),
+        Unit {
+            tests: vec!["a".into()],
+            report_path: "lint.json".into(),
+        },
+    )]);
+    let selected = BTreeSet::from(["a".to_string(), "b".to_string(), "c".to_string()]);
+    let mut evidence = json!({"selected":["b"]});
+    decorate(
+        &req,
+        Some(&units),
+        &selected,
+        &mut evidence,
+        |root, registered, ids| {
+            assert_eq!(root, req.host_root);
+            assert_eq!(registered, &units);
+            assert_eq!(ids, &selected);
+            Ok(vec!["lint".into(), "build".into()])
+        },
+    )
+    .unwrap();
+    assert_eq!(evidence["required_units"], json!(["lint", "build"]));
+    assert_eq!(evidence["assigned_elsewhere"], json!(["a", "c"]));
+    assert_eq!(evidence["execution_scope"], json!(req.scope));
+    assert_eq!(
+        evidence["acceptance"],
+        "unit-only; global completion requires collection"
+    );
+    req.scope = None;
+    assert_eq!(scope_protocol(&req), "chrono-ci-judge/v1");
+    assert_eq!(
+        selected_report(req.scope.as_ref(), "global", |_| panic!(
+            "queried unscoped path"
+        ))
+        .unwrap(),
+        "global"
+    );
+    let mut untouched = json!({});
+    decorate(&req, None, &selected, &mut untouched, |_, _, _| {
+        panic!("queried without units")
+    })
+    .unwrap();
+    assert_eq!(untouched, json!({}));
+    let error = decorate(&req, Some(&units), &selected, &mut untouched, |_, _, _| {
+        Err("units".into())
+    });
+    assert_eq!(error.unwrap_err(), "units");
+    assert!(untouched.get("acceptance").is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn publication_uses_one_receipt_sink_and_preserves_its_error() {
+    use policy::judge_request::publish_receipt;
+    use policy::reply_validation::retained_matches;
+    let unused = |_: u8| -> Result<u8, String> { panic!("wrong publication path") };
+    for retained in [true, false] {
+        assert_eq!(publish_receipt(None, retained, unused, unused), None);
+    }
+    assert_eq!(publish_receipt(Some(7), true, Ok, unused), Some(Ok(7)));
+    assert_eq!(publish_receipt(Some(8), false, unused, Ok), Some(Ok(8)));
+    assert_eq!(
+        publish_receipt(Some(7), true, |_| Err("read".into()), unused),
+        Some(Err("read".into()))
+    );
+    assert_eq!(
+        publish_receipt(Some(8), false, unused, |_| Err("compact".into())),
+        Some(Err("compact".into()))
+    );
+    let schema = Some("chrono-project-operation-result/v1");
+    let valid = |s, op, state, error| retained_matches(s, op, "build", state, "passed", error);
+    assert!(valid(schema, Some("build"), Some("passed"), true));
+    assert!(!valid(None, Some("build"), Some("passed"), true));
+    assert!(!valid(schema, Some("other"), Some("passed"), true));
+    assert!(!valid(schema, Some("build"), Some("failed"), true));
+    assert!(!valid(schema, Some("build"), Some("passed"), false));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn project_rows_consume_each_key_once_and_keep_the_first_proof_gap() {
+    use policy::reply_validation::{ReceiptGaps, ReplyGap, observe_receipt, reply_gap};
+    use std::collections::BTreeMap;
+    let mut pending = BTreeMap::from([
+        ("a", false),
+        ("b", true),
+        ("c", true),
+        ("d", false),
+        ("e", true),
+    ]);
+    let mut gaps = ReceiptGaps {
+        proof: None,
+        ordinary: None,
+    };
+    for id in ["a", "b", "c"] {
+        gaps = observe_receipt(&mut pending, gaps, id, "plan", "passed", None).unwrap();
+    }
+    gaps = observe_receipt(&mut pending, gaps, "d", "plan", "blocked", None).unwrap();
+    assert_eq!((gaps.ordinary, gaps.proof), (Some("a"), Some("b")));
+    assert_eq!(pending, BTreeMap::from([("e", true)]));
+    assert!(matches!(
+        reply_gap(gaps.proof, gaps.ordinary, true, true),
+        Some(ReplyGap::Receipt("b", true))
+    ));
+    assert!(
+        observe_receipt(
+            &mut pending,
+            gaps,
+            "b",
+            "plan",
+            "passed",
+            Some(("b", "plan"))
+        )
+        .is_none()
+    );
+    let empty = ReceiptGaps {
+        proof: None,
+        ordinary: None,
+    };
+    assert!(
+        observe_receipt(
+            &mut pending,
+            empty,
+            "e",
+            "plan",
+            "passed",
+            Some(("e", "other"))
+        )
+        .is_none()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn project_process_and_reply_failures_precede_executable_recheck() {
+    use policy::reply_validation::accept_projects;
+    let unused = || -> Result<u8, String> { panic!("examined reply") };
+    let no_stat = || -> Result<String, String> { panic!("rechecked executable") };
+    let reason = || panic!("reported failure for successful exit");
+    assert_eq!(
+        accept_projects(
+            false,
+            || "exit".into(),
+            || panic!("writer"),
+            unused,
+            "a",
+            no_stat
+        )
+        .unwrap_err(),
+        "exit"
+    );
+    assert_eq!(
+        accept_projects(true, reason, || Err("write".into()), unused, "a", no_stat).unwrap_err(),
+        "write"
+    );
+    assert_eq!(
+        accept_projects(
+            true,
+            reason,
+            || Ok(()),
+            || Err::<u8, _>("plan".into()),
+            "a",
+            no_stat
+        )
+        .unwrap_err(),
+        "plan"
+    );
+    let checked = |observed| accept_projects(true, reason, || Ok(()), || Ok(7), "a", || observed);
+    assert_eq!(checked(Err("missing".into())).unwrap_err(), "missing");
+    assert_eq!(
+        checked(Ok("b".into())).unwrap_err(),
+        "E_PLAN_BINDING: projects program or result plan changed"
+    );
+    assert_eq!(checked(Ok("a".into())), Ok(7));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn registered_routes_and_ordered_selection_reject_key_or_value_drift() {
     use policy::route_reply::{admit_ordered, registered_program, selection_rows};
     assert_eq!(registered_program("routes", None), Some("routes"));

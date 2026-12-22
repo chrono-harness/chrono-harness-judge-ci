@@ -58,8 +58,8 @@ pub fn selected_protocol<'a, T>(scope: &Option<T>, unscoped: &'a str) -> (protoc
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 54b6784c39af77d15ad40db8d5d256a84fc0a8a8545f5afb247164b5f31b4a1d Expose selected_protocol to the deserialized request adapter.
-pub(super) fn scope_protocol(req: &Request) -> &str {
+// verus-boundary 9a340e18d4b8418c884171b0525b83783595451449fcfcbd0b5eea34e089f995 Expose selected_protocol to the deserialized request adapter.
+pub fn scope_protocol(req: &Request) -> &str {
     selected_protocol(&req.scope, PROTOCOL)
 }
 
@@ -76,16 +76,16 @@ pub(super) fn artifact_path(path: &str) -> Result<(), String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 681371f6e9c5e5913a161b781261b767b502f4a8bbc32d8d9eede1cffeadeec8 Query the runner for the registered publication mode when a policy is present.
+// verus-boundary db113d6c1774a319c5e5cd57cdabdede0ddc80348f40c3b246e8736cadd5cb22 Use admitted_plan to query the registered publication mode only when supplied in the policy.
 pub(super) fn reference_publication(root: &Path, config: &CheckConfig) -> Result<bool, String> {
-    if config.policy.get("report_publication").is_none() {
-        return Ok(false);
-    }
-    Session::query(
-        root,
-        "judge-evidence-v1",
-        object!({"operation":"scoped-reference-publication","config":config}),
-    )
+    admitted_plan(config.policy.get("report_publication").is_some(), || {
+        Session::query(
+            root,
+            "judge-evidence-v1",
+            object!({"operation":"scoped-reference-publication","config":config}),
+        )
+    })
+    .unwrap_or(Ok(false))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -230,19 +230,27 @@ pub(super) fn required(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary afb542fbd456e053ee392c67701cff2f83967535c78dd30cbe09f4a89f3ae5a1 Serialize required units and ordered selection differences with the scope-specific acceptance label.
-pub(super) fn decorate(
+// verus-boundary 7b8f0b1a25151791215cb581a8f82c6baecfed00954ecffbaa74e740050a036b Request required units and serialize the global selection, outside projection and scope acceptance.
+pub fn decorate(
     req: &Request,
-    snapshot: &Snapshot,
+    units: Option<&BTreeMap<String, Unit>>,
     selected: &BTreeSet<String>,
     evidence: &mut Value,
+    lookup: impl FnOnce(
+        &Path,
+        &BTreeMap<String, Unit>,
+        &BTreeSet<String>,
+    ) -> Result<Vec<String>, String>,
 ) -> Result<(), String> {
-    if let Some(units) = &snapshot.policy.units {
+    if let Some(units) = units {
         evidence["global_selected"] = object!(selected);
-        evidence["required_units"] = object!(required(&req.host_root, units, selected)?);
+        evidence["required_units"] = object!(lookup(&req.host_root, units, selected)?);
         evidence["execution_scope"] = object!(req.scope);
         let own: BTreeSet<String> = serde_json::from_value(evidence["selected"].clone()).unwrap();
-        evidence["assigned_elsewhere"] = object!(selected.difference(&own).collect::<Vec<_>>());
+        evidence["assigned_elsewhere"] = object!(crate::collect::outside(
+            &selected.iter().collect::<Vec<_>>(),
+            &own
+        ));
         evidence["acceptance"] = object!(acceptance(matches!(req.scope, Some(Scope::Unit { .. }))));
     }
     Ok(())

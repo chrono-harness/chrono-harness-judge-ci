@@ -2127,7 +2127,7 @@ fn repaired_inventory(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e6bf9d49b7c1aadc0f13d335c144b7de905d04462e302e063403dc25274e1a71 Bind native compiler outputs, pass observed operations to operation_result_with_sources and coverage_result and store receipts according to compact_receipts and publication.
+// verus-boundary c628e414c869fdcdb12c484d0c6fcb4be268984a21bc250b648ed66b5068dee4 Bind native outputs and pass operations through operation_result_with_sources and coverage_result. Supply retained and compact writers to publish_receipt.
 fn replay_outputs(
     req: &Request,
     reader: &Reader,
@@ -2169,25 +2169,28 @@ fn replay_outputs(
             row,
             binding.requires_compiler_output(&result.operation),
         ));
-        match publication(result.receipt.as_ref(), retained_results) {
-            Publication::Absent => (),
-            Publication::Original(receipt) => {
+        if let Some(published) = publish_receipt(
+            result.receipt.as_ref(),
+            retained_results,
+            |receipt| {
                 let original = project_execution::retained_result(
                     &req.host_root,
                     result,
                     receipt,
                     report_limit,
                 )?;
-                executed.push(object!({"operation":result.operation,"result_original":original}));
-            }
-            Publication::Compact(receipt) => {
+                Ok(object!({"operation":result.operation,"result_original":original}))
+            },
+            |receipt| {
                 let mut original = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
                 original["process"] = compact
                     .as_ref()
                     .ok_or("missing original process session")?
                     .call(object!({"operation":"compact-process","process":original["process"]}))?;
-                executed.push(object!({"operation":result.operation,"receipt":original}));
-            }
+                Ok(object!({"operation":result.operation,"receipt":original}))
+            },
+        ) {
+            executed.push(published?);
         }
     }
     if let Some(storage) = compact {
@@ -2586,19 +2589,16 @@ fn inventory_profile(
     })
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 10c179b4b4a86c10e2f927779a01681d055d6d5cbb0c59d553b07a4ad35a1d52 Obtain the scoped report path from the registered runner or the global report path from the profile.
+// verus-boundary 21d03949fbdef7574a7b261bbdb37d8631bbf11da10e215b54524c30c625a45d Provide the native scope and runner lookup to selected_report while keeping the profile path for unscoped reports.
 fn report_path(root: &Path, req: &Request, config: &CheckConfig) -> Result<String, String> {
-    Ok(req
-        .scope
-        .as_ref()
-        .map(|scope| units::report_path(root, config, scope))
-        .transpose()?
-        .unwrap_or_else(|| config.report_path.clone()))
+    selected_report(req.scope.as_ref(), &config.report_path, |scope| {
+        units::report_path(root, config, scope)
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4dae0efd052496e1f1e2d727ff812bc313d5cf91060815f5a49ab89ed0b62bab Serialize the native scoped request coordinates for the route planner.
-fn scoped_binding(req: &Request) -> Value {
+// verus-boundary 9abeee100aa97079025618db2b112b5104facf741123fae4cb338beb8bad0c02 Serialize the native scoped request coordinates for the route planner.
+pub fn scoped_binding(req: &Request) -> Value {
     object!({"base":req.base,"candidate":req.candidate,"config":req.config_sha256,
         "run":req.request_id,"entry":req.observations["entry"]})
 }
@@ -2670,7 +2670,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eaecb2d90d865e5b501894de90bd101641fb9c8b6efec99dd98bfe259625b220 Dispatch native unit, collection and projects calls using evaluation and admitted_plan, then serialize replay_outputs, failed_replacement, post_snapshot and response_status results.
+// verus-boundary 78a93d8e0a6fde5a18bc9c75e34ec0f45c4e4f7a3fde087df225f3742f14102f Dispatch native collection or execution via evaluation and admitted_plan, then serialize replay_outputs, failed_replacement, outside, post_snapshot and response_status.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2805,16 +2805,13 @@ fn evaluate(
             }
         }
     }
-    let not_required: Vec<_> = new
-        .policy
-        .bindings
-        .keys()
-        .filter(|t| !global_selected.contains(*t))
-        .cloned()
-        .collect();
+    let not_required = collect::outside(
+        &new.policy.bindings.keys().collect::<Vec<_>>(),
+        &global_selected,
+    );
     for t in &not_required {
         results.push(CheckResult {
-            id: t.clone(),
+            id: (*t).to_string(),
             status: Status::NotRequired,
             cause: "outside explicit DELTA execution closure".into(),
             exit_code: None,
@@ -2835,7 +2832,13 @@ fn evaluate(
         results,
         evidence: object!({"scope":config.schema,"mode":if req.initial{"initial-inventory"}else{"delta"},"base":req.base,"candidate":req.candidate,"previous_enforcement":previous,"changed_paths":paths,"selection_explanation":selection_explanation,"selected":selected,"operations":operations,"plan":plan,"conversion":conversion,"removed":removed,"retirement_context":retirement_context,"execution_evidence_schema":"chrono-ci-executions/v2","executed":executed,"not_required":not_required,"blocked":blocked,"input_closure":"incomplete: ambient toolchain, SDK, environment and external inputs are not fully enumerated","parity":"unestablished"}),
     };
-    units::decorate(req, &new, &global_selected, &mut response.evidence)?;
+    units::decorate(
+        req,
+        new.policy.units.as_ref(),
+        &global_selected,
+        &mut response.evidence,
+        units::required,
+    )?;
     response.evidence["operation_state"] = object!(operation_state);
     if retained_results {
         response.evidence["execution_evidence_schema"] =
@@ -2910,6 +2913,36 @@ pub fn registration_checks(version: Option<u64>, transition: bool) -> (checks: (
 }
 
 pub enum Publication<T> { Absent, Original(T), Compact(T) }
+
+pub fn selected_report<T,F:FnOnce(T)->Result<String,String>>(scope:Option<T>, global:&str, query:F)
+    -> (out:Result<String,String>)
+    requires forall|s:T| scope == Some(s) ==> query.requires((s,)),
+    ensures match scope {
+        None => out matches Ok(path) && path@ == global@,
+        Some(s) => query.ensures((s,),out),
+    },
+{
+    match scope { Some(s) => query(s), None => Ok(global.to_string()) }
+}
+
+pub fn publish_receipt<T,V,O:FnOnce(T)->Result<V,String>,C:FnOnce(T)->Result<V,String>>(
+    receipt:Option<T>, retained:bool, original:O, compact:C,
+) -> (out:Option<Result<V,String>>)
+    requires forall|r:T| receipt == Some(r) && retained ==> original.requires((r,)),
+        forall|r:T| receipt == Some(r) && !retained ==> compact.requires((r,)),
+    ensures match (receipt,out) {
+        (None,None) => true,
+        (Some(r),Some(reply)) => if retained { original.ensures((r,),reply) }
+            else { compact.ensures((r,),reply) },
+        _ => false,
+    },
+{
+    match publication(receipt,retained) {
+        Publication::Absent => None,
+        Publication::Original(r) => Some(original(r)),
+        Publication::Compact(r) => Some(compact(r)),
+    }
+}
 
 pub fn publication<T>(receipt: Option<T>, retained: bool) -> (result: Publication<T>)
     ensures result == match receipt { None => Publication::Absent,

@@ -18,7 +18,8 @@ pub mod reply_validation;
 #[cfg(not(verus_keep_ghost))]
 pub mod reply_validation {
     pub use crate::project_execution::{
-        ReplyGap, needs_receipt, plan_selected, receipt_bound, reply_gap, retained_global,
+        ReceiptGaps, ReplyGap, accept_projects, needs_receipt, observe_receipt, plan_selected,
+        receipt_bound, reply_gap, retained_global, retained_matches,
     };
 }
 
@@ -66,7 +67,9 @@ pub mod unit_admission {
 pub mod unit_protocol;
 #[cfg(not(verus_keep_ghost))]
 pub mod unit_protocol {
-    pub use crate::units::{assignment_affected, unit_assignment, unit_schema, valid_limit};
+    pub use crate::units::{
+        assignment_affected, decorate, scope_protocol, unit_assignment, unit_schema, valid_limit,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -189,9 +192,10 @@ pub mod judge_request;
 #[cfg(not(verus_keep_ghost))]
 pub mod judge_request {
     pub use crate::{
-        EdgeAction, LinkAction, Publication, artifact_declared, compact_receipts, edge_action,
-        failed_replacement, inherited_key_allowed, link_action, operation_bounds, plan_change,
-        publication, valid_oid_bytes,
+        EdgeAction, LinkAction, Publication, admitted_plan, artifact_declared, compact_receipts,
+        edge_action, failed_replacement, inherited_key_allowed, link_action, operation_bounds,
+        plan_change, publication, publish_receipt, scoped_binding, selected_report,
+        valid_oid_bytes,
     };
 }
 #[cfg(verus_keep_ghost)]

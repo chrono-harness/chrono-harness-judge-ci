@@ -56,7 +56,7 @@ pub(super) struct Results {
 
 /// Publish the project's original result only after its process and receipt match the execution.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 53d2862bdd47f749c3ac269eb519507d3bcebf8a7e58fcf191e9ff0bcf330448 Read the retained JSON, check retained_matches, replay bounded streams through the runner and compare canonical receipt digests.
+// verus-boundary 55b98b508e9fbe1f4509cde4d4a7c890269b4815e0d47f7cc7e5f43a9ac71cb9 Read bounded native originals using retained_matches, remaining_limit and restore_stream, then compare canonical receipt digests.
 pub(super) fn retained_result(
     root: &Path,
     operation: &Operation,
@@ -90,15 +90,14 @@ pub(super) fn retained_result(
         ));
     }
     let mut saved = result["receipt"].clone();
-    let stream_limit = report_limit - raw.len() as u64;
+    let stream_limit = crate::collect::remaining_limit(report_limit, raw.len() as u64);
     let mut remaining = stream_limit;
     saved["process"] = with_originals(
         root,
         json!({"operation":"restore-scoped-process","process":saved["process"],"limit":stream_limit}),
         |original| {
-            let bytes = read_bounded(root, &original.path, remaining)?;
-            remaining -= bytes.len() as u64;
-            Ok(bytes)
+            let read = read_bounded(root, &original.path, remaining);
+            crate::collect::restore_stream(&mut remaining, read)
         },
     )?;
     let saved: Receipt = serde_json::from_value(saved).map_err(|error| error.to_string())?;
@@ -116,7 +115,7 @@ pub(super) fn retained_result(
 
 #[cfg(not(verus_keep_ghost))]
 impl Results {
-    // verus-boundary 5cee527e4a910730eb429195e18c32311243518625fc1e1abd897a8a17ce3894 Use native ordered key sets and receipt lookup to feed plan_selected, receipt_bound, needs_receipt and reply_gap.
+    // verus-boundary 78948ac39e5a50663ad455ea4640f4ebc6dc83e32c76d07662cfdd56a5fa52eb Project ordered execution and blocked rows into plan_selected, observe_receipt and reply_gap and render the matching coverage error.
     fn validate(&self, plan: &Execution) -> Result<(), String> {
         if !plan_selected(
             &self.plan,
@@ -138,35 +137,31 @@ impl Results {
                 )
             })
             .collect();
-        let mut proof_receipt = None;
-        let mut ordinary_receipt = None;
+        let mut gaps = ReceiptGaps {
+            proof: None,
+            ordinary: None,
+        };
         for row in self.executed.iter().chain(&self.blocked) {
-            let required = missing.remove(row.operation.as_str());
-            if !receipt_bound(
-                required,
+            let Some(next) = observe_receipt(
+                &mut missing,
+                gaps,
                 &row.operation,
                 &plan.identity,
+                &row.status,
                 row.receipt
                     .as_ref()
                     .map(|r| (r.operation.as_str(), r.plan.as_str())),
-            ) {
+            ) else {
                 return Err(format!(
                     "E_PLAN_BINDING: unexpected operation or receipt {}",
                     row.operation
                 ));
-            }
-            if needs_receipt(&row.status, row.receipt.is_some()) {
-                let gap = if required == Some(true) {
-                    &mut proof_receipt
-                } else {
-                    &mut ordinary_receipt
-                };
-                gap.get_or_insert(row.operation.as_str());
-            }
+            };
+            gaps = next;
         }
         let gap = reply_gap(
-            proof_receipt,
-            ordinary_receipt,
+            gaps.proof,
+            gaps.ordinary,
             !missing.is_empty(),
             missing.values().any(|required| *required),
         );
@@ -249,7 +244,7 @@ fn maintenance_notice(line: &[u8]) -> bool {
 /// remains under the original strict project-diagnostic contract.
 #[cfg(not(verus_keep_ghost))]
 #[doc(hidden)]
-// verus-boundary 416b73e96030e123325664cc5988623b30f407a5d8f2470303a01e2ef425d634 Read the tracing wire format from a native stream and forward recognized maintenance_notice lines to the notification sink.
+// verus-boundary 93dd2fdac1576297635e303112809e61445858c099a9629128017cb34c2596d2 Read native diagnostic lines through diagnostic_route, then forward maintenance notices or decode trace events.
 pub fn receive_project_diagnostics(
     reader: impl Read,
     mut notifications: impl Write,
@@ -265,20 +260,24 @@ pub fn receive_project_diagnostics(
         .map_err(|err| err.to_string())?
         > 0
     {
-        if let Some(bytes) = line.strip_prefix(b"chrono-trace-v1 ") {
-            let event =
-                serde_json::from_slice::<TracingEvent>(bytes).map_err(|error| error.to_string());
-            if let Err(error) =
-                event.and_then(|event| traces.try_receive(event).map_err(|e| e.to_string()))
-            {
-                errors.push(error);
+        match diagnostic_route(line.strip_prefix(b"chrono-trace-v1 "), || {
+            maintenance_notice(&line)
+        }) {
+            DiagnosticRoute::Trace(bytes) => {
+                let event = serde_json::from_slice::<TracingEvent>(bytes)
+                    .map_err(|error| error.to_string());
+                if let Err(error) =
+                    event.and_then(|event| traces.try_receive(event).map_err(|e| e.to_string()))
+                {
+                    errors.push(error);
+                }
             }
-        } else if maintenance_notice(&line) {
-            notifications
-                .write_all(&line)
-                .map_err(|error| error.to_string())?;
-        } else {
-            diagnostic.extend_from_slice(&line);
+            DiagnosticRoute::Notice => {
+                notifications
+                    .write_all(&line)
+                    .map_err(|error| error.to_string())?;
+            }
+            DiagnosticRoute::Other => diagnostic.extend_from_slice(&line),
         }
         line.clear();
     }
@@ -286,7 +285,7 @@ pub fn receive_project_diagnostics(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2da32820a1322c56066088ec818f4e71bd100d127773b89e5dfb1e62689767ca Own the projects child, join pipe workers and bind Results::validate to the observed executable digest.
+// verus-boundary b04f9c5a5f5f97721cf0c8b926fd84d7ec8b89859d077416215e22d470f4f42a Join the projects process and its stream workers and provide their outcomes to accept_projects and admit_ordered with Results::validate.
 pub(super) fn execute(
     root: &Path,
     plan: &Execution,
@@ -340,20 +339,26 @@ pub(super) fn execute(
         errors.push(error);
         Vec::new()
     });
-    if !status.success() {
-        return Err(format!(
-            "chrono-judge-projects execute-plan-v1 {status}: {}",
-            String::from_utf8_lossy(&diagnostic)
-        ));
-    }
-    sent.map_err(|_| "projects request writer panicked")??;
-    let reply = reply
-        .map_err(|_| "projects result reader panicked")?
-        .map_err(|e| format!("invalid projects result: {e}"))?;
-    reply.results.validate(plan)?;
-    if !equal_text(&crate::files::file_identity(&projects)?.0, &digest) {
-        return Err("E_PLAN_BINDING: projects program or result plan changed".into());
-    }
+    let reply = accept_projects(
+        status.success(),
+        || {
+            format!(
+                "chrono-judge-projects execute-plan-v1 {status}: {}",
+                String::from_utf8_lossy(&diagnostic)
+            )
+        },
+        || sent.map_err(|_| "projects request writer panicked".to_string())?,
+        || {
+            crate::route_query::admit_ordered(
+                reply
+                    .map_err(|_| "projects result reader panicked")?
+                    .map_err(|e| format!("invalid projects result: {e}")),
+                |result| result.results.validate(plan),
+            )
+        },
+        &digest,
+        || Ok(crate::files::file_identity(&projects)?.0),
+    )?;
     errors.extend(reply.diagnostic_error);
     if !diagnostic.is_empty() {
         errors.push(format!(
@@ -371,6 +376,52 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+pub enum DiagnosticRoute<T> { Trace(T), Notice, Other }
+
+pub fn diagnostic_route<T,F:FnOnce()->bool>(trace:Option<T>, notice:F) -> (out:DiagnosticRoute<T>)
+    requires trace is None ==> notice.requires(()),
+    ensures match out {
+        DiagnosticRoute::Trace(bytes) => trace == Some(bytes),
+        DiagnosticRoute::Notice => trace is None && notice.ensures((),true),
+        DiagnosticRoute::Other => trace is None && notice.ensures((),false),
+    },
+{
+    if let Some(bytes) = trace { DiagnosticRoute::Trace(bytes) }
+    else if notice() { DiagnosticRoute::Notice }
+    else { DiagnosticRoute::Other }
+}
+
+/// Projects validates the returned plan before re-reading the executable.
+pub fn accept_projects<T,F:FnOnce()->String,W:FnOnce()->Result<(),String>,
+    R:FnOnce()->Result<T,String>,I:FnOnce()->Result<String,String>>(
+    success:bool, reason:F, writer:W, read:R, digest:&str, observe:I,
+) -> (out:Result<T,String>)
+    requires !success ==> reason.requires(()), success ==> writer.requires(()),
+        success && writer.ensures((),Ok(())) ==> read.requires(()),
+        forall|t:T| success && writer.ensures((),Ok(())) && read.ensures((),Ok(t))
+            ==> observe.requires(()),
+    ensures if !success { out matches Err(e) && reason.ensures((),e) }
+        else {
+            let sent = writer.ensures((),Ok(()));
+            let valid = sent && (exists|t:T| read.ensures((),Ok(t)));
+            (out matches Err(e) && writer.ensures((),Err(e)))
+            || (sent && (out matches Err(e) && read.ensures((),Err(e))))
+            || (valid && (out matches Err(e) && observe.ensures((),Err(e))))
+            || (valid && (exists|s:String| observe.ensures((),Ok(s)) &&
+                if s@ == digest@ { out is Ok && read.ensures((),out) }
+                else { out matches Err(e) && e@ == "E_PLAN_BINDING: projects program or result plan changed"@ }))
+        },
+{
+    if !success { return Err(reason()); }
+    writer()?;
+    let result = read()?;
+    let actual = observe()?;
+    if !equal_text(actual.as_str(),digest) {
+        return Err("E_PLAN_BINDING: projects program or result plan changed".to_string());
+    }
+    Ok(result)
+}
+
 pub open spec fn field_matches(value: Option<&str>, expected: &str) -> bool {
     value matches Some(s) && s@ == expected@
 }
@@ -448,6 +499,49 @@ pub fn retained_global(selected: bool, scoped: bool) -> (retained: bool)
     ensures retained == (selected && !scoped),
 {
     selected && !scoped
+}
+
+pub struct ReceiptGaps<'a> {
+    pub proof: Option<&'a str>,
+    pub ordinary: Option<&'a str>,
+}
+
+/// Consume a planned operation once and keep the first absent receipt in each class.
+pub fn observe_receipt<'a>(pending: &mut std::collections::BTreeMap<&'a str,bool>,
+    gaps: ReceiptGaps<'a>, operation:&'a str, plan:&str, status:&str,
+    receipt:Option<(&str,&str)>) -> (out:Option<ReceiptGaps<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_map_inv(old(pending)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(pending)),
+        final(pending).deep_view() == old(pending).deep_view().remove(operation@),
+        ({
+            let before = old(pending).deep_view();
+            let bound = before.contains_key(operation@) && match receipt {
+                None => true,
+                Some((name,id)) => name@ == operation@ && id@ == plan@,
+            };
+            let missing = status@ == "passed"@ && receipt.is_none();
+            match out {
+                None => !bound,
+                Some(next) => bound &&
+                    next.proof == (if missing && before[operation@] && gaps.proof.is_none()
+                        { Some(operation) } else { gaps.proof }) &&
+                    next.ordinary == (if missing && !before[operation@] && gaps.ordinary.is_none()
+                        { Some(operation) } else { gaps.ordinary }),
+            }
+        }),
+{
+    let required = pending.remove(&operation);
+    if !receipt_bound(required,operation,plan,receipt) { return None; }
+    let mut next = gaps;
+    if needs_receipt(status,receipt.is_some()) {
+        if required == Some(true) {
+            if next.proof.is_none() { next.proof = Some(operation); }
+        } else if next.ordinary.is_none() {
+            next.ordinary = Some(operation);
+        }
+    }
+    Some(next)
 }
 
 pub enum ReplyGap<'a> {
