@@ -1482,17 +1482,15 @@ struct Inventory {
 /// Registration names the decoder test units; the collector reads DELTA-required
 /// reports separately after the shared selection owner returns its requirements.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2139b3dfcc1affc95ee8920aa2544964bb284bf0a414b5bbc55882e5f658bb78 Supply the prepared context and base to collection_inputs before converting the native path for full_collection_at.
+// verus-boundary d462c7bfd6132e9d5d31ef6f3f69422d0262b26e647c0cdb199e565fbe6834b8 Supply the prepared context and base to collection_inputs before converting the native path for full_collection_at.
 pub fn full_collection_requirements_with_inputs(
     root: &Path,
     profile: &str,
     prepared: &crate::originals::PreparedCheck,
     originals: &dyn Fn(&[String]) -> Result<crate::originals::FullManifest, String>,
 ) -> Result<Value, String> {
-    let (context, base) = full_registration::collection_inputs(
-        prepared.context.as_ref(),
-        prepared.base.as_deref(),
-    )?;
+    let (context, base) =
+        full_registration::collection_inputs(prepared.context.as_ref(), prepared.base.as_deref())?;
     full_collection_at(
         root,
         profile,
@@ -1715,7 +1713,7 @@ pub fn full_scheduling_requirements(
 /// Scheduling uses the same scoped inventory without requiring a materialized host checkout.
 /// Registry bytes are still bound to the fixed candidate; this grants no check admission.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ded91803536c8d69552a1cd9243accaaa1f9e7e53712dd8e28e5362e53fb5304 Load the scheduling profile, query inventory and encode the units selected through required_selection.
+// verus-boundary a03c9aedcb0042cf955e219668f0a34477b8255d762d6c917deaaa76482622a4 Load the scheduling profile, query inventory and encode the units selected through required_selection.
 pub fn scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1752,10 +1750,8 @@ pub fn scheduling_requirements(
         |units| units::required(root, units, &i.global_selected),
         || format!("blocked global obligations: {:?}", i.blocked),
     )?;
-    Ok(
-        object!({"required_units":required,
-        "global_selected":i.global_selected,"changed_paths":i.paths,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}),
-    )
+    Ok(object!({"required_units":required,
+        "global_selected":i.global_selected,"changed_paths":i.paths,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}))
 }
 
 #[cfg(not(verus_keep_ghost))]

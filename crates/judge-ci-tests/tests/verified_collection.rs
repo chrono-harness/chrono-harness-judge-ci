@@ -274,7 +274,10 @@ fn migration_uses_one_ordered_manifest_and_refuses_a_second_request() {
         )
     };
     assert_eq!(run(Outcome::Ready(3), None), Ok((3, vec![])));
-    assert_eq!(run(Outcome::Error("first".into()), None).unwrap_err(), "first");
+    assert_eq!(
+        run(Outcome::Error("first".into()), None).unwrap_err(),
+        "first"
+    );
     for units in [vec![], vec!["a".into(), "a".into()]] {
         assert_eq!(
             run(Outcome::Needed(units), None).unwrap_err(),
@@ -307,7 +310,11 @@ fn blocked_selection_precedes_missing_registration_and_unit_assignment() {
             "missing",
             |count| {
                 assert!(blocked.is_empty());
-                if count == 0 { Err("assignment".into()) } else { Ok(count) }
+                if count == 0 {
+                    Err("assignment".into())
+                } else {
+                    Ok(count)
+                }
             },
             || blocked[0].clone(),
         )

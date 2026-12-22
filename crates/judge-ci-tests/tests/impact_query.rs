@@ -60,18 +60,27 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
     assert_eq!(run(Err("timeout".into())).unwrap_err(), "timeout");
     let reply = || (0, b"[]".to_vec(), vec![]);
     assert_eq!(
-        run(chrono_judge_ci::impact_query::process_streams(Some("truncated".into()), reply()))
-            .unwrap_err(),
+        run(chrono_judge_ci::impact_query::process_streams(
+            Some("truncated".into()),
+            reply()
+        ))
+        .unwrap_err(),
         "truncated"
     );
     assert_eq!(
-        run(chrono_judge_ci::impact_query::process_streams(None, reply())).unwrap(),
+        run(chrono_judge_ci::impact_query::process_streams(
+            None,
+            reply()
+        ))
+        .unwrap(),
         json!([])
     );
-    assert!(Query::full(Path::new("."), &config)
-        .unwrap()
-        .with_git_environment(&json!({"environment":{"inherited":{"PATH":42}}}))
-        .is_err());
+    assert!(
+        Query::full(Path::new("."), &config)
+            .unwrap()
+            .with_git_environment(&json!({"environment":{"inherited":{"PATH":42}}}))
+            .is_err()
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
