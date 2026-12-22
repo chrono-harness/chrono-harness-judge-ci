@@ -757,7 +757,7 @@ fn read_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 715709972e053bab714e776cfb0eb97702d0021ef5d528bc33657def6f51c5a0 Enumerate endpoint changes, resolve owner nodes and store reasons using seed_projects, operation_delta and seed_edge.
+// verus-boundary 1159dbfd3951b4bf5bfabf46771803f9a3a0bf480853cb747dcb35e5239f1a6b Resolve endpoint owners and bindings for seed_projects and operation_deltas. Store operation_reason per returned consumer and forward changed edges to seed_edge.
 fn seed_changes(
     old: &Snapshot,
     new: &Snapshot,
@@ -785,18 +785,24 @@ fn seed_changes(
             .insert("changed test action binding".into());
     }
     let changed_ops = changed(&old.operations, &new.operations);
-    if !changed_ops.is_empty() {
-        let before = old.policy.bindings.iter().collect::<Vec<_>>();
-        let after = new.policy.bindings.iter().collect::<Vec<_>>();
-        for op in changed_ops {
-            let owners =
-                [old, new].map(|s| s.operations.get(&op).map(|row| &s.owner_nodes[&row.0]));
-            for test in operation_delta(seeds, &op, owners, &before, &after) {
-                extras
-                    .entry(test.clone())
-                    .or_default()
-                    .insert(format!("changed operation: {op}"));
-            }
+    let rows = changed_ops
+        .iter()
+        .map(|op| {
+            let owners = [old, new].map(|s| s.operations.get(op).map(|row| &s.owner_nodes[&row.0]));
+            (op.as_str(), owners)
+        })
+        .collect::<Vec<_>>();
+    for (op, tests) in operation_deltas(seeds, &rows, || {
+        (
+            old.policy.bindings.iter().collect(),
+            new.policy.bindings.iter().collect(),
+        )
+    }) {
+        for test in tests {
+            extras
+                .entry(test.clone())
+                .or_default()
+                .insert(operation_reason(op));
         }
     }
     for e in old.edges.symmetric_difference(&new.edges) {
@@ -870,7 +876,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 750a703d5fa3812d8beb5a26ca2b24ed23dd0364271129e6a692d24efad20454 Project the fixed registry pair, configuration edge declaration and mutable JSON array for configuration_edges and append_edges. Query startup or execution bindings before indexing.
+// verus-boundary b1823dace0635f039e0f7566718393ad0fa8fdd55d9aa78d1826d740952beaab Project the fixed registry pair, configuration edge declaration and mutable JSON array for configuration_edges and append_edges. Query startup or execution bindings and pass the canonical profile, Git tree and document table to load_profile.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -1059,14 +1065,12 @@ fn snapshot(
         if let Some((path, doc)) = profile {
             identity.values.insert(path.to_owned(), doc.clone());
         }
-        let canonical_profile =
-            identity.values[&identity.effective_path]["canonical_check"]["profile"]
-                .as_str()
-                .filter(|path| tree.contains_key(*path) && !identity.values.contains_key(*path));
-        if let Some(path) = canonical_profile {
-            let bytes = at(reader, root, oid, path)?;
-            identity.values.insert(path.to_owned(), json(&bytes)?);
-        }
+        let canonical = identity.values[&identity.effective_path]["canonical_check"]["profile"]
+            .as_str()
+            .map(str::to_owned);
+        load_profile(canonical.as_deref(), &tree, &mut identity.values, |path| {
+            json(&at(reader, root, oid, path)?)
+        })?;
         if let Some(reservations) = &reservations {
             reservations.project_registration(&p.filemap, identity);
         }
@@ -1289,7 +1293,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c8f7d7c598bfcf6ad0c9814a3f620a0cb405e945b9646735ebc658849f4ce924 Supply both endpoint binding tables, operations and environment comparisons to binding_changes. Render reasons, send the query_closure request and pass the reply to closure_record and owner projection.
+// verus-boundary 5d8cd478d33a64929c932874f971e2a00523a055cfcbea73e41d3b98db25567b Supply both endpoint binding tables, operations and environment comparisons to binding_changes. Store binding_reasons, send the query_closure request and pass the reply to closure_record and owner projection.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1328,12 +1332,7 @@ fn ci_impact(
         );
         for (test, tools) in changes {
             let reasons = extras.entry(test.clone()).or_default();
-            if environment {
-                reasons.insert("changed environment".into());
-            }
-            for tool in tools {
-                reasons.insert(format!("changed bound tool: {tool}"));
-            }
+            binding_reasons(reasons, environment, &tools.iter().collect::<Vec<_>>());
         }
     }
     let empty = BTreeSet::new();
@@ -2384,7 +2383,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0a5e984b2c6e42afb467eae35dba5f838b2aa4866efcdeb75f7563e305575fcc Pass Git, query and runner observations to candidate and inventory checks. Supply the schema and affected owners to check_before_registration before source planning.
+// verus-boundary 97ec8768449bfd8372c42706a51f5afb9728f0c7b83df4458c27fd5759f08f3f Pass Git, query and runner observations to candidate and inventory checks. Supply ordered keys to first_absent for adoption_issue and affected owners to check_before_registration before source planning.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2490,8 +2489,8 @@ fn inventory_profile<I: Write, O: Read, C>(
         // The candidate's file rows are being adopted for the first time.
         // Select the whole new inventory while reporting the actual Git delta.
         match adoption_issue(
-            base_tree.keys().find(|path| !new.tree.contains_key(*path)),
-            || new.tree.keys().find(|path| !new.files.contains_key(*path)),
+            first_absent(&base_tree.keys().collect::<Vec<_>>(), &new.tree),
+            || first_absent(&new.tree.keys().collect::<Vec<_>>(), &new.files),
         ) {
             Some(AdoptionIssue::Removed(path)) => {
                 return Err(format!(
@@ -3219,6 +3218,38 @@ fn configuration_edges<T,Q:FnOnce()->Result<Vec<T>,String>>(declaration:Option<&
     Ok(Some(read()?))
 }
 
+/// Use the fixed endpoint's blob only for a tracked profile not already
+/// supplied by registration or the scoped request. Preserve the first error.
+fn load_profile<'a,T,V,F:FnOnce(&'a str)->Result<T,String>>(
+    profile:Option<&'a str>,tree:&std::collections::BTreeMap<String,V>,
+    values:&mut std::collections::BTreeMap<String,T>,read:F) -> (out:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tree),
+        vstd::std_specs::btree::btree_map_inv(old(values)),
+        forall|p:&'a str| profile == Some(p) ==> read.requires((p,)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(values)),
+        match profile {
+            None=>out == Ok(()) && final(values)@ == old(values)@,
+            Some(p)=>if (exists|k:String| #[trigger] tree@.contains_key(k) && k@ == p@) &&
+                !(exists|k:String| #[trigger] old(values)@.contains_key(k) && k@ == p@) {
+                match out {
+                    Err(e)=>read.ensures((p,),Err(e)) && final(values)@ == old(values)@,
+                    Ok(())=>exists|key:String,v:T| key@ == p@ && read.ensures((p,),Ok(v)) &&
+                        final(values)@ == old(values)@.insert(key,v),
+                }
+            } else {out == Ok(()) && final(values)@ == old(values)@},
+        },
+{
+    if let Some(p)=profile {
+        let key=p.to_string();
+        if tree.contains_key(&key) && !values.contains_key(&key) {
+            let value=read(p)?;
+            values.insert(key,value);
+        }
+    }
+    Ok(())
+}
+
 fn append_edges<T>(edges:&mut Vec<T>,mut extra:Vec<T>)
     ensures final(edges)@ == old(edges)@ + extra@,
 {
@@ -3541,6 +3572,61 @@ fn operation_delta<'a>(seeds:&mut std::collections::BTreeSet<String>,op:&str,
     tests
 }
 
+type OperationChange<'a> = (&'a str,[Option<&'a String>;2]);
+type OperationHit<'a> = (&'a str,Vec<&'a String>);
+
+spec fn contributes(row:OperationChange, node:Seq<char>) -> bool {
+    (row.1@[0] matches Some(a) && a@ == node) || (row.1@[1] matches Some(b) && b@ == node)
+}
+
+/// Keep the endpoint tables lazy, but visit every changed operation, including
+/// operations that have an owner and no remaining test binding.
+fn operation_deltas<'a,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
+    seeds:&mut std::collections::BTreeSet<String>,rows:&[OperationChange<'a>],bindings:F)
+    -> (out:Vec<OperationHit<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(seeds)),
+        rows.len() != 0 ==> bindings.requires(()),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        out.len() == rows.len(),
+        forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+            old(seeds).deep_view().contains(n) ||
+            exists|j:int| 0 <= j < rows.len() && contributes(rows@[j],n),
+        rows.len() > 0 ==> exists|a:Vec<TestOps>,b:Vec<TestOps>| #[trigger] bindings.ensures((),(a,b)) &&
+            forall|j:int| 0 <= j < rows.len() ==>
+                out@[j].0 == rows@[j].0 &&
+                out@[j].1@ == consumers(a@,rows@[j].0) + consumers(b@,rows@[j].0),
+{
+    let mut out=Vec::new();
+    if rows.len() == 0 {return out;}
+    let (a,b)=bindings();
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(seeds),
+            out.len() == i,
+            forall|n:Seq<char>| #[trigger] seeds.deep_view().contains(n) <==>
+                old(seeds).deep_view().contains(n) ||
+                exists|j:int| 0 <= j < i && contributes(rows@[j],n),
+            forall|j:int| 0 <= j < i ==>
+                out@[j].0 == rows@[j].0 &&
+                out@[j].1@ == consumers(a@,rows@[j].0) + consumers(b@,rows@[j].0),
+    {
+        let (op,owners)=rows[i];
+        let tests=operation_delta(seeds,op,owners,&a,&b);
+        out.push((op,tests));
+    }
+    assert(bindings.ensures((),(a,b)));
+    out
+}
+
+fn operation_reason(op:&str) -> (reason:String)
+    ensures reason@ == "changed operation: "@ + op@,
+{
+    let mut reason="changed operation: ".to_string();
+    reason.push_str(op);
+    reason
+}
+
 type Variable<'a> = (&'a String,&'a str);
 type Environment = std::collections::BTreeMap<String,String>;
 
@@ -3653,6 +3739,28 @@ pub fn admit_candidate<C:FnOnce()->Result<(),String>,O:FnOnce()->Result<(),Strin
     if !profile()? { return Err("config does not match candidate/request".to_string()); }
     if check { checkout()?; }
     Ok(())
+}
+
+/// The registered path order determines the first error, including when
+/// several base files disappeared together.
+fn first_absent<'a,V>(paths:&[&'a String],known:&std::collections::BTreeMap<String,V>)
+    -> (out:Option<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(known),
+    ensures match out {
+        None=>forall|j:int| 0 <= j < paths.len() ==> plan_exists(known,paths@[j]),
+        Some(p)=>exists|i:int| 0 <= i < paths.len() && paths@[i] == p &&
+            !plan_exists(known,p) && forall|j:int| 0 <= j < i ==> plan_exists(known,paths@[j]),
+    },
+{
+    for i in 0..paths.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(known),
+            forall|j:int| 0 <= j < i ==> plan_exists(known,paths@[j]),
+    {
+        if !known.contains_key(paths[i]) {return Some(paths[i]);}
+    }
+    None
 }
 
 pub enum AdoptionIssue<T> { Removed(T), Missing(T) }
@@ -4136,6 +4244,30 @@ fn binding_changes<'a,T,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
         assert(read.ensures((),(a,b)));
     }
     (environment,out)
+}
+
+/// Merge into earlier plan and action reasons without dropping either
+/// endpoint. A tool-only change must not be reported as an environment edit.
+fn binding_reasons(reasons:&mut std::collections::BTreeSet<String>,environment:bool,tools:&[&String])
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(reasons)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(reasons)),
+        forall|r:Seq<char>| #[trigger] final(reasons).deep_view().contains(r) <==>
+            old(reasons).deep_view().contains(r) || (environment && r == "changed environment"@) ||
+            exists|j:int| 0 <= j < tools.len() && r == "changed bound tool: "@ + tools@[j]@,
+{
+    if environment {reasons.insert("changed environment".to_string());}
+    for i in 0..tools.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(reasons),
+            forall|r:Seq<char>| #[trigger] reasons.deep_view().contains(r) <==>
+                old(reasons).deep_view().contains(r) || (environment && r == "changed environment"@) ||
+                exists|j:int| 0 <= j < i && r == "changed bound tool: "@ + tools@[j]@,
+    {
+        let mut reason="changed bound tool: ".to_string();
+        reason.push_str(tools[i].as_str());
+        reasons.insert(reason);
+    }
 }
 
 pub fn extra_selection<F: FnOnce() -> bool>(environment: bool, changed_tool: F) -> (selected: bool)

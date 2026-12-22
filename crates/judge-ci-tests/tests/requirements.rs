@@ -1318,6 +1318,7 @@ mod scoped_chain {
     const FILE: &str = "src/app.rs";
     const PROJECTS: &str = "projects";
     const PROFILE: &str = "profile";
+    const CANONICAL: &str = "canonical.json";
     const TEST: &str = "test:check";
 
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -1331,6 +1332,7 @@ mod scoped_chain {
         ChangedTools,
         ToolsAndEnvironment,
         ActionArgs,
+        MultipleActions,
         MovedAction,
         NewSchema,
         Environment,
@@ -1340,18 +1342,34 @@ mod scoped_chain {
         OrderDrift,
         SourceError,
         First,
+        FirstProfile,
+        FirstCached,
+        FirstUntracked,
+        FirstInvalid,
+        FirstRemoved,
+        FirstRemovedAndMissing,
     }
 
     // Use original Git frames and command inputs. Only the process replies are supplied here.
     fn run(case: Case) -> Result<Inventory, String> {
         use Case::*;
-        let first = case == First;
+        let first = matches!(
+            case,
+            First
+                | FirstProfile
+                | FirstCached
+                | FirstUntracked
+                | FirstInvalid
+                | FirstRemoved
+                | FirstRemovedAndMissing
+        );
+        let read_canonical = matches!(case, FirstProfile | FirstInvalid);
         let transition = matches!(
             case,
             ChangedTools | ToolsAndEnvironment | Blocked | ScheduleError
         );
         let execute = case != ChangedTools;
-        let action = matches!(case, ActionArgs | MovedAction | NewSchema);
+        let action = matches!(case, ActionArgs | MultipleActions | MovedAction | NewSchema);
         let repair = !first && !transition && case != Environment && !action;
         let invalid_base = matches!(case, DuplicateTool | BadAction);
         let base = "a".repeat(40);
@@ -1410,6 +1428,12 @@ mod scoped_chain {
             ActionArgs => {
                 old_projects["projects"][0]["actions"]["check"]["argv"] = json!(["build", "old"])
             }
+            MultipleActions => {
+                // 'old' has an owner but no binding at either endpoint.
+                for name in ["check", "lint", "old"] {
+                    old_projects["projects"][0]["actions"][name]["argv"] = json!(["previous"]);
+                }
+            }
             MovedAction => {
                 let prior = old_projects["projects"][0]["actions"]
                     .as_object_mut()
@@ -1424,7 +1448,11 @@ mod scoped_chain {
         }
         let plan =
             |id: &str| json!({"operations":[id],"timeout_seconds":4,"output_limit_bytes":512});
-        let files = [MAP, SHARD, CONFIG, PROJECTS, PROFILE, "judges", FILE];
+        let mut files = vec![MAP, SHARD, CONFIG, PROJECTS, PROFILE, "judges"];
+        if read_canonical {
+            files.push(CANONICAL);
+        }
+        files.push(FILE);
         let mut map = json!({"schema_version":2,"project_edges":[],"files":[],
             "execution_plans":{(TEST):plan("build"),"test:tool":plan("lint"),"test:stable":plan("docs")}});
         for path in &files[..files.len() - 1] {
@@ -1454,13 +1482,19 @@ mod scoped_chain {
             old_map["execution_plans"]["test:old"] = plan("old");
             old_map["execution_scheduling"] = json!({"max_running":1,"resources":[],"claims":{}});
         }
-        let config = json!({"schema_version":5,"registries":{"filemap":MAP,"judges":"judges"},
+        let mut config = json!({"schema_version":5,"registries":{"filemap":MAP,"judges":"judges"},
             "tools":[{"id":"chrono-judge-registration","program":"./registration"},
                 {"id":"chrono-judge-routes","program":"./routes"},
                 {"id":"chrono-judge-filemap","program":"filemap"},
                 {"id":"rust","program":"compiler"},{"id":"fmt","program":"fmt-new"},{"id":"text","program":"docs"}],
             "artifacts":[{"path":".chrono-harness/state/"}],
             "environment":{"inputs":[],"inherit":[],"values":{"A":"registered","B":"fixed"}}});
+        let canonical_doc = json!({"schema":"canonical-test","entry":"retained"});
+        if read_canonical || case == FirstUntracked {
+            config["canonical_check"] = json!({"profile":CANONICAL});
+        } else if case == FirstCached {
+            config["canonical_check"] = json!({"profile":PROFILE});
+        }
         let mut old_config = config.clone();
         if transition {
             old_config["tools"][4]["program"] = json!("fmt-old");
@@ -1477,7 +1511,7 @@ mod scoped_chain {
         let after = docs(&config, &map, &shard);
         let tree = |candidate: bool| {
             let mut tree = json!({});
-            for path in files {
+            for &path in &files {
                 if first && !candidate && path != FILE {
                     continue;
                 }
@@ -1488,6 +1522,13 @@ mod scoped_chain {
                     || (path == PROFILE && old_profile != profile)
                     || (transition && matches!(path, MAP | CONFIG));
                 tree[path] = json!({"mode":"100644","kind":"blob","oid":if candidate && touched {&head} else {&base}});
+            }
+            if !candidate && matches!(case, FirstRemoved | FirstRemovedAndMissing) {
+                for path in ["z-last", "t-first"] {
+                    tree[path] = json!({"mode":"100644","kind":"blob","oid":base});
+                }
+            } else if candidate && case == FirstRemovedAndMissing {
+                tree["unregistered"] = json!({"mode":"100644","kind":"blob","oid":head});
             }
             tree
         };
@@ -1539,6 +1580,14 @@ mod scoped_chain {
         if !invalid_base {
             frame(view("candidate"), tree(true));
         }
+        if read_canonical {
+            let doc = if case == FirstInvalid {
+                b"{".to_vec()
+            } else {
+                serde_json::to_vec(&canonical_doc).unwrap()
+            };
+            frame(blob(&head, CANONICAL), json!(doc));
+        }
         if repair && !invalid_base && !matches!(case, EditedFile | DuplicateEdge) {
             frame(
                 blob(&base, SHARD),
@@ -1549,11 +1598,13 @@ mod scoped_chain {
                 json!(serde_json::to_vec(&shard).unwrap()),
             );
         }
-        let reached_selection = !invalid_base
+        let reached_assignments = !invalid_base
             && !matches!(
                 case,
-                EditedFile | EditedShard | DuplicateEdge | ScheduleError
+                EditedFile | EditedShard | DuplicateEdge | FirstInvalid | FirstRemovedAndMissing
             );
+        let reached_closure = reached_assignments && case != ScheduleError;
+        let reached_selection = reached_closure && case != FirstRemoved;
         if reached_selection {
             if !first {
                 frame(blob(&base, PROFILE), json!(old_bytes));
@@ -1579,7 +1630,7 @@ mod scoped_chain {
         };
         let selected = if first || matches!(case, Environment | ToolsAndEnvironment) {
             vec![TEST, "test:stable", "test:tool"]
-        } else if transition || case == MovedAction {
+        } else if transition || matches!(case, MovedAction | MultipleActions) {
             vec![TEST, "test:tool"]
         } else {
             vec![TEST]
@@ -1734,7 +1785,7 @@ mod scoped_chain {
                         } else if case == Environment {
                             assert_eq!(seeds, ["file:profile"]);
                             assert_eq!(input["base"], input["candidate"]);
-                        } else if case == ActionArgs {
+                        } else if matches!(case, ActionArgs | MultipleActions) {
                             assert_eq!(seeds, ["file:projects", "project:app"]);
                         } else if case == MovedAction {
                             assert_eq!(
@@ -1764,8 +1815,10 @@ mod scoped_chain {
                             json!([{"from":"file:src/app.rs","kind":"test-execution","to":TEST}])
                         );
                         let hits = if transition
-                            || matches!(case, Environment | ActionArgs | MovedAction)
-                        {
+                            || matches!(
+                                case,
+                                Environment | ActionArgs | MultipleActions | MovedAction
+                            ) {
                             json!([])
                         } else if first {
                             json!(selected)
@@ -1782,6 +1835,12 @@ mod scoped_chain {
                     "check-documents-v1" => {
                         assert_eq!(input["entry"], CONFIG);
                         assert_eq!(input["documents"][SHARD], shard);
+                        assert_eq!(input["documents"][PROFILE], profile);
+                        if case == FirstProfile {
+                            assert_eq!(input["documents"][CANONICAL], canonical_doc);
+                        } else {
+                            assert!(input["documents"].get(CANONICAL).is_none());
+                        }
                         json!(CONFIG)
                     }
                     "ci-transition-v1" => {
@@ -1920,16 +1979,18 @@ mod scoped_chain {
         for _ in 0..snapshots {
             anticipated.extend(["filemap-view-v1", "scoped-execution-v1"]);
         }
-        if !invalid_base && !matches!(case, EditedFile | EditedShard | DuplicateEdge) {
+        if reached_assignments {
             anticipated.extend(vec!["check-unit-assignments-v1"; if first { 1 } else { 2 }]);
             if transition {
                 anticipated.push("scheduling-tests-v1");
             }
         }
         let mut history = vec!["reader"];
+        if reached_closure {
+            anticipated.push("closure-v1");
+        }
         if reached_selection {
             anticipated.extend([
-                "closure-v1",
                 "check-pairs-v1",
                 "check-documents-v1",
                 "check-invocation-v1",
@@ -2043,6 +2104,44 @@ mod scoped_chain {
             );
         }
         assert_eq!(json!(i.environment), json!({"A":"local","B":"fixed"}));
+    }
+
+    #[test]
+    fn multiple_changed_actions_reach_only_their_own_bound_tests() {
+        let result = run(Case::MultipleActions).unwrap();
+        assert_eq!(json!(result.global_selected), json!([TEST, "test:tool"]));
+        assert_eq!(
+            result.selection_explanation["extra_selections"],
+            json!({(TEST):["changed operation: build"],"test:tool":["changed operation: lint"]})
+        );
+    }
+
+    #[test]
+    fn canonical_profile_reads_only_a_tracked_unsupplied_document_before_admission() {
+        for case in [Case::FirstProfile, Case::FirstCached, Case::FirstUntracked] {
+            let result = run(case).unwrap();
+            assert_eq!(result.paths.contains(CANONICAL), case == Case::FirstProfile);
+            assert_eq!(result.global_selected.len(), 3);
+        }
+        let error = run(Case::FirstInvalid).err().unwrap();
+        assert!(error.contains("EOF while parsing an object"), "{error}");
+    }
+
+    #[test]
+    fn first_registration_checks_candidate_rows_before_the_first_removed_base_path() {
+        let removed = run(Case::FirstRemoved).err().unwrap();
+        assert_eq!(
+            removed,
+            "adoption has no previous registration for removed path: t-first"
+        );
+        let missing = run(Case::FirstRemovedAndMissing).err().unwrap();
+        assert_eq!(
+            missing,
+            format!(
+                "unregistered tracked path at {}: unregistered",
+                "b".repeat(40)
+            )
+        );
     }
 
     #[test]
