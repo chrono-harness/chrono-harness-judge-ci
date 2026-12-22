@@ -61,7 +61,7 @@ pub struct Evidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b7f1828aa46dfdfd0182bc54f900366b8abfb37a3e91544e74bbeb4dcbb52631 Decode the host contract and index chain IDs. Use contract_header, artifact_matches for host paths, data_binding and evidence_id for declarations.
+// verus-boundary 1724755a58240aa891dc4c4dcb076d08a347d9602e9c3638f8f25567255696c1 Decode ordered chain declarations and validate their path and data fields. Pass each ID, value and evidence_id result to register_chain.
 pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
@@ -114,12 +114,8 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
                 );
             }
         }
-        if !evidence_id(chain.evidence.test.as_bytes()) {
-            return Err("E_CONSUMPTION_SCHEMA: evidence test identity".into());
-        }
-        if rows.insert(chain.id.clone(), chain).is_some() {
-            return Err("E_CONSUMPTION_SCHEMA: duplicate chain".into());
-        }
+        let evidence = evidence_id(chain.evidence.test.as_bytes());
+        register_chain(&mut rows, chain.id.clone(), chain, evidence)?;
     }
     Ok(rows)
 }
@@ -356,30 +352,28 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eea57fe821f552b454892563339493f2f752c68a8cff1b22fb7f19b78d272e18 Decode startup documents and commands. Use verification_profile, record_install, same_names and require_installed before canonical_runner, current_unit_tests and evidence_binding.
+// verus-boundary e35986bab4013939bbb13ef0432dbc437954961d39db06747f396b0fbbcedd76 Supply startup_unit with JSON fields, non-string equality and the unit lookup. Resolve commands, profiles and evidence declarations from native documents.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
-    if !startup_schema(
-        units["schema"].as_str(),
-        units["job_gating"]["startup"]["schema"].as_str(),
-        startup["schema"].as_str(),
-    ) {
-        return Err("unsupported startup/units schema".into());
-    }
-    let consumer = &units["job_gating"]["startup"]["consumers"][&c.consumer];
-    nonempty(&consumer["need"])?;
-    nonempty(&consumer["output_use"])?;
-    if startup["directory"] != units["job_gating"]["startup"]["directory"] {
-        return Err("startup output directory mismatch".into());
-    }
-    let unit = c
-        .consumer
-        .strip_prefix("unit_")
-        .ok_or("internal unit caller required")?;
-    if !units["units"][unit].is_object() {
-        return Err("dangling unit caller".into());
-    }
+    let shared = &units["job_gating"]["startup"];
+    let consumer = &shared["consumers"][&c.consumer];
+    let directory = &startup["directory"];
+    let expected = &shared["directory"];
+    let unit = startup_unit(
+        startup_schema(
+            units["schema"].as_str(),
+            shared["schema"].as_str(),
+            startup["schema"].as_str(),
+        ),
+        consumer["need"].as_str(),
+        consumer["output_use"].as_str(),
+        directory.as_str(),
+        expected.as_str(),
+        || directory == expected,
+        c.consumer.strip_prefix("unit_"),
+        |name| units["units"][name].is_object(),
+    )?;
     let declarations = s.declarations()?;
     let methods = declarations.methods.as_ref().map_err(Clone::clone)?;
     let method = |id: &str| -> Result<&StartupMethod, String> {
@@ -678,7 +672,7 @@ impl<I: std::io::Write, O: std::io::Read, C> ScopedDocuments for (&Connected<I, 
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fac61a83fce12d051ae89c58164f5178dbb0ee77753aa1cee9da1d97ae5282f1 Read fixed Git profiles and effective startup documents through endpoint_profile and load_endpoints, then pass both maps to validate_delta.
+// verus-boundary b4666b309c31139f14186fe7ea442d98aedb418e09ed48d677e8752db61f0030 Supply fixed Git views to load_endpoints and adopted_configuration. Iterate the initial and expanded document paths through cache_document before validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -714,35 +708,26 @@ pub fn check_scoped<'a>(
             unavailable: BTreeMap::new(),
         };
         let chains = contract(s.adoption.as_ref())?;
-        if chains.is_empty() {
+        let Some((cfg, (effective, config))) =
+            adopted_configuration(chains.len(), config, |path| source.configuration(oid, path))?
+        else {
             return Ok(s);
-        }
-        let cfg =
-            config.ok_or("E_CONSUMPTION: registration_config required for adopted contract")?;
-        let (effective, config) = source.configuration(oid, cfg)?;
+        };
         s.config = config;
         s.config_paths
             .extend([cfg.to_owned(), effective, profile.to_owned()]);
-        let mut paths: BTreeSet<_> = chains
+        let initial: BTreeSet<_> = chains
             .values()
             .flat_map(|c| [c.units.clone(), c.startup.clone()])
             .collect();
-        for _ in 0..2 {
-            for path in paths.clone() {
-                if s.documents.contains_key(&path) || s.unavailable.contains_key(&path) {
-                    continue;
-                }
-                match read(&path) {
-                    Ok(v) => {
-                        s.documents.insert(path, v);
-                    }
-                    Err(e) => {
-                        s.unavailable.insert(path, e);
-                    }
-                }
+        let load_paths = |s: &mut Endpoint, paths: BTreeSet<String>| {
+            for path in paths {
+                cache_document(&mut s.documents, &mut s.unavailable, &path, || read(&path));
             }
-            paths.extend(chains.values().flat_map(|c| s.paths(c)));
-        }
+        };
+        load_paths(&mut s, initial);
+        let referenced = chains.values().flat_map(|c| s.paths(c)).collect();
+        load_paths(&mut s, referenced);
         Ok(s)
     };
     let (old, new) = load_endpoints(base, candidate, load)?;
@@ -758,6 +743,124 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Names=std::collections::BTreeSet<String>;
+
+type Index<T> = std::collections::BTreeMap<String,T>;
+
+spec fn has_key<T>(entries:&Index<T>,name:&String) -> bool {
+    exists|key:String| #[trigger] entries@.contains_key(key) && key@ == name@
+}
+
+/// Schema errors on this row precede a duplicate ID. The caller discards
+/// the entire index on failure.
+fn register_chain<T>(entries:&mut Index<T>,id:String,chain:T,evidence:bool)
+    -> (result:Result<(),&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(entries)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(entries)),
+        if !evidence {
+            result == Err("E_CONSUMPTION_SCHEMA: evidence test identity") && final(entries)@ == old(entries)@
+        } else if has_key(old(entries),&id) {
+            result == Err("E_CONSUMPTION_SCHEMA: duplicate chain")
+        } else { result == Ok(()) && final(entries)@ == old(entries)@.insert(id,chain) },
+{
+    if !evidence {return Err("E_CONSUMPTION_SCHEMA: evidence test identity");}
+    if entries.insert(id,chain).is_some() {return Err("E_CONSUMPTION_SCHEMA: duplicate chain");}
+    Ok(())
+}
+
+/// An unadopted endpoint has no registration lookup. For an adopted endpoint
+/// return the requested path together with the actual resolver result.
+fn adopted_configuration<'a,T,F:FnOnce(&'a str)->Result<T,String>>(
+    count:usize,config:Option<&'a str>,resolve:F)
+    -> (out:Result<Option<(&'a str,T)>,String>)
+    requires count > 0 ==> (config matches Some(p) ==> resolve.requires((p,))),
+    ensures if count == 0 {out == Ok(None)} else {
+        match config {
+            None => out matches Err(e) && e@ == "E_CONSUMPTION: registration_config required for adopted contract"@,
+            Some(path) => match out {
+                Err(e) => resolve.ensures((path,),Err(e)),
+                Ok(Some((p,value))) => p == path && resolve.ensures((path,),Ok(value)),
+                Ok(None) => false,
+            },
+        }
+    },
+{
+    if count == 0 {return Ok(None);}
+    let Some(path) = config else {
+        return Err("E_CONSUMPTION: registration_config required for adopted contract".to_string());
+    };
+    Ok(Some((path,resolve(path)?)))
+}
+
+/// Keep the first observation across the two passes, including a failed read.
+fn cache_document<T,F:FnOnce()->Result<T,String>>(
+    documents:&mut Index<T>,unavailable:&mut Index<String>,path:&String,read:F)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(documents)),
+        vstd::std_specs::btree::btree_map_inv(old(unavailable)),
+        !has_key(old(documents),path) && !has_key(old(unavailable),path) ==> read.requires(()),
+    ensures vstd::std_specs::btree::btree_map_inv(final(documents)),
+        vstd::std_specs::btree::btree_map_inv(final(unavailable)),
+        if has_key(old(documents),path) || has_key(old(unavailable),path) {
+            final(documents)@ == old(documents)@ && final(unavailable)@ == old(unavailable)@
+        } else {
+            (exists|v:T| read.ensures((),Ok(v)) && final(documents)@ == old(documents)@.insert(*path,v)
+                && final(unavailable)@ == old(unavailable)@) ||
+            (exists|e:String| read.ensures((),Err(e)) && final(unavailable)@ == old(unavailable)@.insert(*path,e)
+                && final(documents)@ == old(documents)@)
+        },
+{
+    if documents.contains_key(path) || unavailable.contains_key(path) {return;}
+    match read() {
+        Ok(v)=>{documents.insert(path.clone(),v);}
+        Err(e)=>{unavailable.insert(path.clone(),e);}
+    }
+}
+
+#[verifier::prophetic]
+spec fn directory_match<D:FnOnce()->bool>(directory:Option<&str>,expected:Option<&str>,raw:D,same:bool)
+    -> bool {
+    match (directory,expected) {
+        (Some(a),Some(b))=>same == (a@ == b@),
+        (None,None)=>raw.ensures((),same),
+        _=>!same,
+    }
+}
+
+/// Only two non-string directory values require native JSON equality.
+/// A caller lookup only matters after the consumer declares both purposes.
+fn startup_unit<'a,D:FnOnce()->bool,U:FnOnce(&'a str)->bool>(
+    schema:bool,need:Option<&str>,usage:Option<&str>,directory:Option<&str>,expected:Option<&str>,
+    raw:D,unit:Option<&'a str>,present:U)
+    -> (out:Result<&'a str,&'static str>)
+    requires directory.is_none() && expected.is_none() ==> raw.requires(()),
+        unit matches Some(s) ==> present.requires((s,)),
+    ensures if !schema {out == Err("unsupported startup/units schema")}
+        else if !(need matches Some(n) && n@ != ""@) || !(usage matches Some(u) && u@ != ""@) {
+            out == Err("expected nonempty string")
+        } else {
+            (directory_match(directory,expected,raw,false) && out == Err("startup output directory mismatch")) ||
+            (directory_match(directory,expected,raw,true) && match unit {
+                None=>out == Err("internal unit caller required"),
+                Some(name)=>(present.ensures((name,),true) && out == Ok(name)) ||
+                    (present.ensures((name,),false) && out == Err("dangling unit caller")),
+            })
+        },
+{
+    if !schema {return Err("unsupported startup/units schema");}
+    if !matches!(need,Some(s) if s != "") || !matches!(usage,Some(s) if s != "") {
+        return Err("expected nonempty string");
+    }
+    let same = match (directory,expected) {
+        (Some(a),Some(b))=>equal_text(a,b),
+        (None,None)=>raw(),
+        _=>false,
+    };
+    if !same {return Err("startup output directory mismatch");}
+    let Some(name) = unit else {return Err("internal unit caller required");};
+    if !present(name) {return Err("dangling unit caller");}
+    Ok(name)
+}
 
 spec fn includes_name(rows:Seq<Option<&str>>,name:Seq<char>) -> bool {
     exists|i:int| 0 <= i < rows.len() && (#[trigger] rows[i] matches Some(s) && s@ == name)
