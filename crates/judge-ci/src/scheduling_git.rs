@@ -267,7 +267,7 @@ pub(crate) fn inventory(entries: BTreeMap<String, Entry>) -> Result<InventoryTre
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7ff943fde0eb66b5822fa7c777245bbd15504d9578eb284933c2c75f017f7a5d Spawn the Git facts subprocess and wait for its exit after consuming collect.
+// verus-boundary 00b3c59ee9d7bcc98ed855a5cb52f92b56d6a342304b77e9c56f07da1a21812e Supply the native request result and child wait status to collected_inputs.
 pub(crate) fn read(
     root: &Path,
     profile: &str,
@@ -284,16 +284,15 @@ pub(crate) fn read(
     let input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     let result = collect(input, BufReader::new(output), profile, base, candidate);
-    let status = child.wait().map_err(|e| e.to_string())?;
-    let inputs = result?;
-    if !status.success() {
-        return Err(format!("chrono-harness git-facts-v1 {status}"));
-    }
-    Ok(inputs)
+    let status = child
+        .wait()
+        .map_err(|e| e.to_string())
+        .map(|status| (!status.success()).then(|| format!("chrono-harness git-facts-v1 {status}")));
+    collected_inputs(result, status)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2488ed2f98a5171700e0d1b87b2c176116f2625c62cfbfc325e3cf0dd382f129 Exchange runner frames over paired streams using reservation_tree for conditional inventory reads and terminal_error to admit the final observation.
+// verus-boundary f48c5401733df2f6fbe8864f1a734d3843f6353accad709de4e7457704308f57 Exchange runner frames using both_endpoints for tree and snapshot order, read_if for reserved entries and terminal_error for the final observation.
 pub(crate) fn collect(
     mut input: impl Write,
     mut output: impl BufRead,
@@ -313,24 +312,28 @@ pub(crate) fn collect(
     )?;
     let verify = json!({"op":"verify-config","candidate":candidate});
     exchange::<()>(&mut input, &mut output, verify.clone())?;
-    for endpoint in ["base", "candidate"] {
+    let pipes = RefCell::new((&mut input, &mut output));
+    both_endpoints((), (), |endpoint, _| {
+        let (input, output) = &mut *pipes.borrow_mut();
         exchange::<String>(
-            &mut input,
-            &mut output,
+            *input,
+            *output,
             json!({"op":"verify-tree","endpoint":endpoint}),
-        )?;
-    }
-    let mut snapshot = |endpoint| {
+        )
+        .map(|_| ())
+    })?;
+    let (previous, candidate): (Snapshot, Snapshot) = both_endpoints((), (), |endpoint, _| {
+        let (input, output) = &mut *pipes.borrow_mut();
         exchange(
-            &mut input,
-            &mut output,
+            *input,
+            *output,
             json!({"op":"registry-snapshot","endpoint":endpoint}),
         )
-    };
-    let previous: Snapshot = snapshot("base")?;
-    let candidate: Snapshot = snapshot("candidate")?;
-    let mut reserved_tree =
-        |side: &str, snapshot: &Snapshot| -> Result<Option<InventoryTree>, String> {
+    })?;
+    let (previous_tree, candidate_tree) = both_endpoints(
+        &previous,
+        &candidate,
+        |side, snapshot| -> Result<Option<InventoryTree>, String> {
             let config = snapshot
                 .values
                 .get(&snapshot.effective_path)
@@ -339,17 +342,16 @@ pub(crate) fn collect(
                 .as_str()
                 .and_then(|path| snapshot.values.get(path))
                 .is_some_and(|root| root.get("reserved_files").is_some());
-            reservation_tree(reserved, || {
-        let entries: BTreeMap<String, Entry> = exchange(
-            &mut input,
-            &mut output,
-            json!({"op":"tree-entries","endpoint":side,"retain_output_modes":side == "candidate"}),
-        )?;
-        inventory(entries)
-        }).transpose()
-        };
-    let previous_tree = reserved_tree("base", &previous)?;
-    let candidate_tree = reserved_tree("candidate", &candidate)?;
+            read_if(reserved, || {
+                let (input, output) = &mut *pipes.borrow_mut();
+                let entries: BTreeMap<String, Entry> = exchange(
+                    *input, *output,
+                    json!({"op":"tree-entries","endpoint":side,"retain_output_modes":side == "candidate"}),
+                )?;
+                inventory(entries)
+            }).transpose()
+        },
+    )?;
     exchange::<()>(&mut input, &mut output, verify)?;
     let observation: Value = exchange(&mut input, &mut output, json!({"op":"observation"}))?;
     drop(input);
@@ -389,21 +391,22 @@ fn exchange<T: DeserializeOwned>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-struct Connection {
-    child: Child,
-    input: Option<ChildStdin>,
-    output: BufReader<ChildStdout>,
+pub(super) struct Connection<I = ChildStdin, O = ChildStdout, C = Child> {
+    pub(super) child: C,
+    pub(super) wait: fn(&mut C) -> std::io::Result<std::process::ExitStatus>,
+    pub(super) input: Option<I>,
+    pub(super) output: BufReader<O>,
 }
 #[cfg(not(verus_keep_ghost))]
-impl Connection {
-    // verus-boundary d17ba1a1a92e8b0e4df7c51d7ddfabae26cdda05d8315a511fec1c4be5dbfd1e Drain and wait for the Git child and translate close_error into its native process diagnostic.
+impl<I: Write, O: Read, C> Connection<I, O, C> {
+    // verus-boundary 1ee4d6fc19547dfd125698d2966dcba5c5ed40c52266f42bdb7b9d66bece84bc Drain and wait for the Git child and translate close_error into its native process diagnostic.
     fn close(&mut self) -> Result<(), String> {
         self.input.take();
         let mut trailing = Vec::new();
         self.output
             .read_to_end(&mut trailing)
             .map_err(|e| e.to_string())?;
-        let status = self.child.wait().map_err(|e| e.to_string())?;
+        let status = (self.wait)(&mut self.child).map_err(|e| e.to_string())?;
         match close_error(status.success(), trailing.len()) {
             Some(CloseError::Process) => Err(format!("chrono-harness git-facts-v1 {status}")),
             Some(CloseError::Trailing) => Err("E_PROTOCOL: trailing Git facts reply".into()),
@@ -420,25 +423,25 @@ impl Connection {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-impl Drop for Connection {
-    // verus-boundary 71f727d349baa2c82f22ecd80625818434b45ecb45234b494e3b56e0a08f16b4 Close child stdin and reap the OS process during drop.
+impl<I, O, C> Drop for Connection<I, O, C> {
+    // verus-boundary 9036b60f705090e56361677f9e8c292608e73f705a37fb2c14d241dd70188f40 Close child stdin and reap the OS process during drop.
     fn drop(&mut self) {
         self.input.take();
-        let _ = self.child.wait();
+        let _ = (self.wait)(&mut self.child);
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
-pub(crate) struct Reader {
-    root: PathBuf,
-    base: Option<String>,
-    candidate: String,
-    connection: Option<RefCell<Connection>>,
+pub(crate) struct Reader<S = Option<RefCell<Connection>>> {
+    pub(super) root: PathBuf,
+    pub(super) base: Option<String>,
+    pub(super) candidate: String,
+    pub(super) connection: S,
 }
 #[cfg(not(verus_keep_ghost))]
 impl Reader {
-    // verus-boundary 5c12cebb1ed19526d7161e6a151420229e1bcdf1e639b5c0b8ba943e7d09d93d Resolve the installed executable and transfer Git descriptors to the live child session.
+    // verus-boundary 84a4e54986b0eb78fa160b629ea157a115bacb206746e9923693d3b38c3a65a5 Supply local canonicalization and PATH lookup to reader_program and transfer Git descriptors to the child.
     pub fn open(
         root: &Path,
         base: Option<&str>,
@@ -446,13 +449,12 @@ impl Reader {
         header: Value,
     ) -> Result<(Self, Value), String> {
         let local = root.join(".chrono-harness/bin/chrono-harness");
-        let program = if local.is_file() {
-            // The runner seals its executable path into full collection requests.
-            // Launch the installed file so the path agrees with the later admission check.
-            local.canonicalize().map_err(|e| e.to_string())?
-        } else {
-            PathBuf::from("chrono-harness")
-        };
+        // The runner seals this path into the full collection request.
+        let program = reader_program(
+            local.is_file(),
+            || local.canonicalize().map_err(|e| e.to_string()),
+            || PathBuf::from("chrono-harness"),
+        )?;
         let mut command = Command::new(&program);
         command
             .arg("exec-with-descriptors-v1")
@@ -468,6 +470,7 @@ impl Reader {
         let output = BufReader::new(child.stdout.take().unwrap());
         let mut connection = Connection {
             child,
+            wait: Child::wait,
             input,
             output,
         };
@@ -482,14 +485,12 @@ impl Reader {
             header,
         ))
     }
-    // verus-boundary 3cbdf077444f95c6512aa0205333d312d0bc92d02791820b187d1296b011f247 Check the native root Path and borrow the connection for one typed Git exchange.
+}
+#[cfg(not(verus_keep_ghost))]
+impl<I: Write, O: Read, C> Reader<Option<RefCell<Connection<I, O, C>>>> {
+    // verus-boundary 6fac60b00c06ce46bcf3520bb9267d77094f62ad4f805f6eabb4a2bc0594f69c Compare the root path and borrow the connection admitted by session_for for one typed exchange.
     pub(crate) fn call<T: DeserializeOwned>(&self, root: &Path, frame: Value) -> Result<T, String> {
-        if self.root != root {
-            return Err("E_GIT_FACTS: unexpected root".into());
-        }
-        self.connection
-            .as_ref()
-            .ok_or("Git facts session not open")?
+        session_for(self.root == root, self.connection.as_ref())?
             .borrow_mut()
             .call(frame)
     }
@@ -566,25 +567,23 @@ impl Reader {
             json!({"op":"checkout-excluding","artifacts":artifacts}),
         )
     }
-    // verus-boundary 253917b1a12fd8b2fd8bfe2eab4564ed920ef3de1348d6961d4db034eb75df45 Read the live child observation or encode the disconnected JSON null sentinel.
+    // verus-boundary a3d8dc4264782a7c386f14b993cac6cb28b4d0cb744752df71e8396c5fd999a4 Use read_if to observe only an open Git session and encode absence as JSON null.
     pub fn observation(&self) -> Result<Value, String> {
-        match self.connection {
-            None => Ok(Value::Null),
-            Some(_) => self.call(&self.root, json!({"op":"observation"})),
-        }
+        read_if(self.connection.is_some(), || {
+            self.call(&self.root, json!({"op":"observation"}))
+        })
+        .unwrap_or(Ok(Value::Null))
     }
-    // verus-boundary ee1a922b28df70a5289bae66e885df7e0b409f61a0f3cc9b91a0c9212dff9aef Consume the optional RefCell and close the Git subprocess.
+    // verus-boundary ede20bbbb7820fddff2b5a6d58b448e553208681fbd2ddf993ac70d420442cf4 Pass the owned connection to close_session to drain and join its child.
     pub fn close(self) -> Result<(), String> {
-        if let Some(connection) = self.connection {
-            connection.into_inner().close()?;
-        }
-        Ok(())
+        close_session(self.connection, |connection| {
+            connection.into_inner().close()
+        })
     }
-    // verus-boundary db09e9c1e26d9fd292308fad532192fbe3935437833afd284600947c1bd0611f Read the final JSON observation before closing and reaping its connection.
+    // verus-boundary d1848b82f1f388dc9f6b86a8a383ce375bcf1a220fc8ae2ad3315858f6481d73 Observe then close the session and apply closed_observation to preserve shutdown errors.
     pub fn finish(self) -> Result<Value, String> {
         let facts = self.observation();
-        self.close()?;
-        facts
+        closed_observation(facts, self.close())
     }
 }
 
@@ -623,7 +622,74 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
-pub fn reservation_tree<T,E,F: FnOnce() -> Result<T,E>>(reserved: bool, read: F)
+/// Read the matching endpoint with its own inputs. A base failure stops this phase.
+pub fn both_endpoints<A,T,E,F:Fn(&'static str,A)->Result<T,E>>(base:A, candidate:A, read:F)
+    -> (out:Result<(T,T),E>)
+    requires read.requires(("base",base)), read.requires(("candidate",candidate)),
+    ensures match out {
+        Ok((before,after)) => read.ensures(("base",base),Ok(before))
+            && read.ensures(("candidate",candidate),Ok(after)),
+        Err(e) => read.ensures(("base",base),Err(e)) ||
+            ((exists|before:T| read.ensures(("base",base),Ok(before)))
+                && read.ensures(("candidate",candidate),Err(e))),
+    },
+{
+    let before = read("base",base)?;
+    let after = read("candidate",candidate)?;
+    Ok((before,after))
+}
+
+/// A failed wait is terminal. Otherwise keep a concrete exchange error over a bad exit.
+pub fn collected_inputs<T,E>(inputs:Result<T,E>, wait:Result<Option<E>,E>) -> (out:Result<T,E>)
+    ensures out == match wait {
+        Err(e) => Err(e),
+        Ok(status) => match inputs {
+            Err(e) => Err(e),
+            Ok(v) => match status { Some(e) => Err(e), None => Ok(v) },
+        },
+    },
+{
+    let failed = wait?;
+    let value = inputs?;
+    if let Some(e) = failed { return Err(e); }
+    Ok(value)
+}
+
+pub fn reader_program<T,E,L:FnOnce()->Result<T,E>,P:FnOnce()->T>(
+    installed:bool, local:L, search:P,
+) -> (out:Result<T,E>)
+    requires installed ==> local.requires(()), !installed ==> search.requires(()),
+    ensures if installed { local.ensures((),out) }
+        else { out matches Ok(p) && search.ensures((),p) },
+{
+    if installed { local() } else { Ok(search()) }
+}
+
+pub fn session_for<T>(same_root:bool, connection:Option<T>) -> (out:Result<T,&'static str>)
+    ensures out == if !same_root { Err("E_GIT_FACTS: unexpected root") }
+        else { match connection { None => Err("Git facts session not open"), Some(c) => Ok(c) } },
+{
+    if !same_root { return Err("E_GIT_FACTS: unexpected root"); }
+    match connection { Some(c) => Ok(c), None => Err("Git facts session not open") }
+}
+
+pub fn close_session<C,E,F:FnOnce(C)->Result<(),E>>(connection:Option<C>, close:F)
+    -> (out:Result<(),E>)
+    requires forall|c:C| connection == Some(c) ==> close.requires((c,)),
+    ensures match connection { Some(c) => close.ensures((c,),out), None => out == Ok(()) },
+{
+    if let Some(c) = connection { close(c)?; }
+    Ok(())
+}
+
+pub fn closed_observation<T,E>(facts:Result<T,E>, closed:Result<(),E>) -> (out:Result<T,E>)
+    ensures out == match closed { Ok(()) => facts, Err(e) => Err(e) },
+{
+    closed?;
+    facts
+}
+
+pub fn read_if<T,E,F: FnOnce() -> Result<T,E>>(reserved: bool, read: F)
     -> (tree: Option<Result<T,E>>)
     requires reserved ==> read.requires(()),
     ensures match tree { None => !reserved, Some(reply) => reserved && read.ensures((), reply) },

@@ -1281,6 +1281,10 @@ fn large_git_observations_keep_the_original_failed_verdict() {
 #[path = "requirements.rs"]
 mod native_requirements;
 
+#[cfg(verus_keep_ghost)]
+#[path = "impact_query.rs"]
+mod impact_query;
+
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]

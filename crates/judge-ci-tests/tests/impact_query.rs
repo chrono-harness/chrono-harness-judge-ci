@@ -1,7 +1,32 @@
+#![allow(unexpected_cfgs)]
+#[cfg(not(verus_keep_ghost))]
 use chrono_judge_ci::impact_query::Query;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
+#[cfg(not(verus_keep_ghost))]
 use std::path::Path;
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+verus! {
+pub fn rejected_batch_does_not_displace_prior_observations(at:usize, first:u8, second:u8) {
+    use super::policy::git_rows::{next_insertion, record_external};
+    let mut rows = Vec::new();
+    let accepted = record_external(&mut rows,false,Some(first),true,Some(at));
+    assert(accepted.is_ok());
+    let rejected = record_external(&mut rows,false,Some(second),false,Some(at));
+    assert(rejected.is_err());
+    let later = record_external(&mut rows,false,Some(second),true,Some(at));
+    assert(later.is_ok());
+    let right = next_insertion(&mut rows);
+    let left = next_insertion(&mut rows);
+    assert(right == Some((at,second)) && left == Some((at,first)));
+    assert(rows@.len() == 0);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_child_result() {
     let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":4096}});
@@ -35,9 +60,67 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
     assert_eq!(run(Err("timeout".into())).unwrap_err(), "timeout");
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[path = "../../judge-ci/src/source_observations.rs"]
 mod source_observations;
 
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn source_plan_errors_are_ordered_and_only_bound_batches_are_inserted() {
+    use source_observations::{GitEvidence, binding};
+    assert_eq!(binding(&Value::Null).unwrap(), (Value::Null, None));
+    assert_eq!(
+        binding(&json!({"processes":false})).unwrap_err(),
+        "E_GIT_FACTS: missing caller processes"
+    );
+    let prefix = json!({"config":"fixed","processes":["a"]});
+    let (bound, offset) = binding(&prefix).unwrap();
+    assert_eq!(bound, json!({"config":"fixed"}));
+    assert_eq!(offset, Some(1));
+    let mut evidence = GitEvidence::default();
+    evidence
+        .record(
+            &bound,
+            offset,
+            json!({"config":"fixed","processes":["x","y"]}),
+        )
+        .unwrap();
+    let reply = |previous: &str, error: Value, processes: Value| {
+        serde_json::from_value(
+            json!({"previous":previous, "candidate":"new", "error":error,
+            "git_facts":{"config":"fixed","processes":processes}}),
+        )
+        .unwrap()
+    };
+    let mut admit = |input| evidence.admit(Some("old"), "new", &bound, Some(2), input);
+    let rejected = admit(reply("wrong", json!(42), json!(false))).unwrap_err();
+    assert_eq!(
+        rejected,
+        "E_PLAN_BINDING: source plan returned different endpoints"
+    );
+    let malformed = admit(reply("old", json!(42), json!(false))).unwrap_err();
+    assert!(malformed.contains("invalid type"));
+    assert_eq!(
+        admit(reply("old", json!("remote"), json!(false))).unwrap_err(),
+        "E_GIT_FACTS: missing external Git processes"
+    );
+    admit(reply("old", Value::Null, json!(["z"]))).unwrap();
+    evidence.record(&bound, None, Value::Null).unwrap();
+    assert_eq!(
+        evidence.record(&bound, None, prefix.clone()).unwrap_err(),
+        "E_GIT_FACTS: unexpected bound external Git reader"
+    );
+    let end = json!({"config":"fixed","processes":["a","b","c"]});
+    assert_eq!(
+        evidence.finish(end),
+        json!({"config":"fixed","processes":["a","x","y","b","z","c"]})
+    );
+    let mut failed = GitEvidence::default();
+    failed.opening = prefix.clone();
+    assert_eq!(failed.finish(Value::Null), prefix);
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn source_rejection_retains_git_processes_between_the_two_caller_reads() {
     let binding = json!({"config_sha256":"fixed"});
@@ -78,6 +161,7 @@ fn source_rejection_retains_git_processes_between_the_two_caller_reads() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn separate_queries_at_the_same_position_keep_their_original_process_order() {
     let facts = json!({"config_sha256":"fixed","processes":["before"]});
