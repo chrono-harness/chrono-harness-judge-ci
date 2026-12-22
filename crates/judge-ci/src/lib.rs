@@ -871,7 +871,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e7dc2eab3a996fb8e6252383dd2b47722d1901f21be04a291ee48f525f26c9e9 Supply fixed Git and JSON observations to scoped_documents, configuration_edges, append_edges and load_profile. Query startup or execution bindings and project the resulting registry.
+// verus-boundary 9b3d7af7a95616fd0367d3e88a45cf6f8c6719bfff563c06a8f718bd7bf0db5e Read fixed Git and JSON observations for scoped_documents and load_profile. Decode action names from projects and scripts and retain bindings using historical_binding against the registration reply.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -986,11 +986,7 @@ fn snapshot(
             }
         }
         p.bindings.retain(|test, operations| {
-            adoption_binding(registered_tests.contains_key(test), || {
-                operations
-                    .iter()
-                    .all(|op| old_operations.contains(op.as_str()))
-            })
+            historical_binding(&registered_tests, test, operations, &old_operations)
         });
     }
     let plans = if filemap_plans(fm["schema_version"].as_u64(), p.bindings.len())? {
@@ -1285,7 +1281,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 328567e720fff51c089779ce0ea80f1d6066018236c5ffaec163e1d8b98cae3c Supply ordered environment entries, bindings and operations from both endpoints to binding_changes. Project ordered edge tuples to their named JSON fields. Store binding_reasons, send the query_closure request and pass the reply to closure_record and owner projection.
+// verus-boundary 3d4ff8584c7c198001fad04f6e2bb9c5057f28d672d61f2cbc2a510afb07ec0c Supply environment, bindings and operations to binding_changes. Serialize named edges to query_closure, store its evidence and pass the prior snapshot and selected tests to selected_owners.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1370,7 +1366,7 @@ fn ci_impact(
     let mut affected = closure.reached;
     selected_owners(
         &mut affected,
-        old.is_some(),
+        old,
         || new.owner_nodes.values().collect(),
         &selected.iter().collect::<Vec<_>>(),
         &new.test_owners,
@@ -2216,7 +2212,7 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5bd26a4ad68922b8e4387f72611d0345ffb1a4e101fb26de25b68548da7b70ec Feed both identities to registration_route. Submit admit_registration requests and transition documents, then apply retirement_binding to ordered identities before replacement.
+// verus-boundary 7ea638cb72b55ccd9e1fb6639dca33d0a4e9abb658df042cabb6be71d62f3595 Supply identities to registration_route. Serialize transition_mode with the effective environment and Git evidence. Check retirement_binding before replacement.
 fn registration_inputs(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2314,11 +2310,7 @@ fn registration_inputs(
             let facts = reader.observation()?;
             let (binding, offset) = source_observations::binding(&facts)?;
             let git = offset.map(|_| object!({"config":p.facts_config,"git_facts":binding}));
-            let mode = if verify_checkout {
-                object!({"execute":{"environment":environment}})
-            } else {
-                object!("schedule")
-            };
+            let mode = transition_mode(verify_checkout, &environment);
             let transition: TransitionReply<TransitionData> = query.read(
                 program,
                 "ci-transition-v1",
@@ -2354,7 +2346,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 30b307a58365a203edb1fc41f9ea57eafa0dec345c006e6c02928d90f3d6aff5 Pass Git, query and runner observations to candidate and inventory checks. Use first_absent for adoption, registered_endpoint for consumption, registration and source planning, and check_before_registration for owner admission.
+// verus-boundary 62f477e8af89fccf254ac8722fd17e5c419c2ed4ad8d06a053f9d632fac64bc6 Read Git snapshots and supply the candidate routing command to assign_endpoints. Pass registered_endpoint to consumption, registration and source planning after adoption checks.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2439,9 +2431,9 @@ fn inventory_profile<I: Write, O: Read, C>(
             &new.tree,
         )?;
     }
-    for endpoint in old.iter().chain(std::iter::once(&new)) {
-        units::assignments(root, &query, &new.tools, endpoint)?;
-    }
+    assign_endpoints(old.as_ref(), &new, |endpoint| {
+        units::assignments(root, &query, &new.tools, endpoint)
+    })?;
     let (mut paths, mut selected, mut selection_explanation, affected) =
         ci_impact(&query, program, root, old.as_ref(), &new)?;
     if !repaired_files.is_empty() {
@@ -3180,6 +3172,33 @@ pub fn adoption_binding<F: FnOnce() -> bool>(registered: bool, available: F) -> 
     registered && available()
 }
 
+/// Retain a historical binding only if the test and every operation existed.
+/// Empty bindings pass this filter and are still subject to normal plan validation.
+fn historical_binding<T>(tests:&std::collections::BTreeMap<String,T>,test:&String,
+    operations:&[String],available:&std::collections::BTreeSet<&str>) -> (keep:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tests),
+        vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_set_inv(available),
+    ensures keep == (plan_exists(tests,test) && forall|i:int| 0 <= i < operations.len()
+        ==> available.deep_view().contains(operations@[i]@)),
+{
+    let all = || -> (found:bool)
+        ensures found == (forall|j:int| 0 <= j < operations.len()
+            ==> available.deep_view().contains(operations@[j]@)),
+    {
+        for i in 0..operations.len()
+            invariant vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+                vstd::std_specs::btree::btree_set_inv(available),
+                forall|j:int| 0 <= j < i ==> available.deep_view().contains(operations@[j]@),
+        {
+            if !available.contains(&operations[i].as_str()) {return false;}
+        }
+        true
+    };
+    adoption_binding(tests.contains_key(test),all)
+}
+
 pub fn filemap_plans(version: Option<u64>, scoped: usize) -> (source: Result<bool,&'static str>)
     ensures source == if version != Some(2u64) { Ok(false) }
         else if scoped == 0 { Ok(true) }
@@ -3188,6 +3207,37 @@ pub fn filemap_plans(version: Option<u64>, scoped: usize) -> (source: Result<boo
     if version != Some(2u64) { return Ok(false); }
     if scoped > 0 { return Err("current FILEMAP v2 cannot duplicate plans in scoped bindings"); }
     Ok(true)
+}
+
+/// Serialize this decision directly as the mode field of ci-transition-v1.
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize), serde(rename_all = "lowercase"))]
+enum TransitionMode<T> {
+    Schedule,
+    Execute { environment: T },
+}
+
+fn transition_mode<T>(verify_checkout:bool,environment:T) -> (mode:TransitionMode<T>)
+    ensures mode == if verify_checkout {TransitionMode::Execute { environment }}
+        else {TransitionMode::Schedule},
+{
+    if verify_checkout {TransitionMode::Execute { environment }}
+    else {TransitionMode::Schedule}
+}
+
+/// The candidate may be checked only after any historical assignment succeeded.
+fn assign_endpoints<'a,T,F:Fn(&'a T)->Result<(),String>>(
+    previous:Option<&'a T>,candidate:&'a T,assign:F) -> (out:Result<(),String>)
+    requires previous matches Some(old) ==> assign.requires((old,)),
+        (previous.is_none() || (previous matches Some(old) && assign.ensures((old,),Ok(()))))
+            ==> assign.requires((candidate,)),
+    ensures match previous {
+        None => assign.ensures((candidate,),out),
+        Some(old) => (out.is_err() && assign.ensures((old,),out))
+            || (assign.ensures((old,),Ok(())) && assign.ensures((candidate,),out)),
+    },
+{
+    if let Some(old) = previous {assign(old)?;}
+    assign(candidate)
 }
 
 pub fn retirement_binding(same_keys: bool) -> (admitted: Result<(), &'static str>)
@@ -3535,14 +3585,14 @@ pub fn carry_owners(affected:&mut std::collections::BTreeSet<String>, keys:&[&St
 
 /// Only an initial inventory adds every project. Selected tests always
 /// contribute their candidate owners to the graph's reached nodes.
-fn selected_owners<'a,F:FnOnce()->Vec<&'a String>>(
-    affected:&mut std::collections::BTreeSet<String>,has_base:bool,all:F,
+fn selected_owners<'a,T,F:FnOnce()->Vec<&'a String>>(
+    affected:&mut std::collections::BTreeSet<String>,previous:Option<&T>,all:F,
     tests:&[&String],owners:&std::collections::BTreeMap<String,String>)
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(old(affected)),vstd::std_specs::btree::btree_map_inv(owners),
-        !has_base ==> all.requires(()),
+        previous.is_none() ==> all.requires(()),
     ensures vstd::std_specs::btree::btree_set_inv(final(affected)),
-        if has_base {
+        if previous.is_some() {
             forall|n:Seq<char>| #[trigger] final(affected).deep_view().contains(n) <==>
                 old(affected).deep_view().contains(n) ||
                 exists|i:int| 0 <= i < tests.len() && owners.deep_view().contains_pair(tests@[i]@,n)
@@ -3554,7 +3604,7 @@ fn selected_owners<'a,F:FnOnce()->Vec<&'a String>>(
                     (exists|i:int| 0 <= i < tests.len() && owners.deep_view().contains_pair(tests@[i]@,n))
         },
 {
-    if !has_base {include_nodes(affected,&all());}
+    if previous.is_none() {include_nodes(affected,&all());}
     carry_owners(affected,tests,owners);
 }
 
