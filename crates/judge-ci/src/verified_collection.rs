@@ -1,5 +1,7 @@
 //! 现役 CI 的执行结果转换、终态与离线结果集合合同。
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 #[path = "verified_text.rs"]
 pub mod verified_text;
 use self::verified_text::equal_text;
@@ -295,6 +297,39 @@ pub fn action_tool_allowed(
     ),
 {
     if registered { registration_contains } else { profile_contains }
+}
+
+pub enum ActionIssue { Tool, Argument }
+
+pub open spec fn contains_nul(value:Seq<char>) -> bool {
+    exists|s:&str| s@ == value && s.spec_bytes().contains(0u8)
+}
+
+/// An unknown tool takes precedence over any invalid argument.
+pub fn action_issue(registered:bool, configured:bool, local:bool, argv:&[String])
+    -> (issue:Option<ActionIssue>)
+    ensures issue == if !authoritative_tool_present(registered,configured,local) {
+        Some(ActionIssue::Tool)
+    } else if exists|i:int| 0 <= i < argv.len() && contains_nul((#[trigger] argv@[i])@) {
+        Some(ActionIssue::Argument)
+    } else { None },
+{
+    if !action_tool_allowed(registered,configured,local) { return Some(ActionIssue::Tool); }
+    let mut i = 0usize;
+    while i < argv.len()
+        invariant authoritative_tool_present(registered,configured,local),
+            i <= argv.len(), forall|j:int| 0 <= j < i ==> !contains_nul((#[trigger] argv@[j])@),
+        decreases argv.len() - i,
+    {
+        let arg = argv[i].as_str();
+        if arg.as_bytes().contains(&0u8) {
+            assert(contains_nul(argv@[i as int]@));
+            return Some(ActionIssue::Argument);
+        }
+        assert forall|s:&str| s@ == arg@ implies s.spec_bytes() == arg.spec_bytes() by {}
+        i += 1;
+    }
+    None
 }
 
 pub open spec fn operation_status(state: Seq<char>) -> Status {

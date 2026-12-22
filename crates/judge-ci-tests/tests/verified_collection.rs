@@ -302,6 +302,35 @@ fn migration_uses_one_ordered_manifest_and_refuses_a_second_request() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn snapshot_declarations_bind_one_action_and_check_tool_before_arguments() {
+    use chrono_judge_ci::{first_declaration, owner_namespace, sole_binding};
+    use policy::{ActionIssue, action_issue};
+    let mut declarations = std::collections::BTreeMap::new();
+    assert!(first_declaration(&mut declarations, "build".into(), 1));
+    assert!(first_declaration(&mut declarations, "build2".into(), 2));
+    assert_eq!(declarations["build"], 1);
+    assert!(!first_declaration(&mut declarations, "build".into(), 3));
+    assert_eq!(owner_namespace(true, "scripts"), "script");
+    assert_eq!(owner_namespace(true, "projects"), "project");
+    assert_eq!(owner_namespace(false, "scripts"), "project");
+    assert_eq!(sole_binding(Vec::<u8>::new()), None);
+    assert_eq!(sole_binding(vec![7]), Some(7));
+    assert_eq!(sole_binding(vec![7, 7]), None);
+    let args = ["é".to_owned(), "".to_owned(), "bad\0arg".to_owned()];
+    assert!(matches!(
+        action_issue(true, false, true, &args),
+        Some(ActionIssue::Tool)
+    ));
+    assert!(matches!(
+        action_issue(true, true, false, &args),
+        Some(ActionIssue::Argument)
+    ));
+    assert!(action_issue(false, false, true, &args[..2]).is_none());
+    assert!(action_issue(true, true, false, &[]).is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_edges_and_extra_tests_keep_only_the_relevant_endpoint_owners() {
     use chrono_judge_ci::{carry_owners, closure_record, include_nodes, seed_edge};
     use std::collections::{BTreeMap, BTreeSet};

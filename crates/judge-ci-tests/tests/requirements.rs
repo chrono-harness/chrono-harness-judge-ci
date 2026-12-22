@@ -1433,6 +1433,18 @@ fn forward_registration_admits_only_complete_inventory_repairs() {
     };
     let repaired = check(&after_tree, &after).unwrap();
     assert_eq!(
+        check(&after_tree, &json!({})).unwrap_err(),
+        "missing/array field files"
+    );
+    assert_eq!(
+        check(&after_tree, &json!({"files":[{"path":7}]})).unwrap_err(),
+        "missing/string field path"
+    );
+    assert_eq!(
+        check(&after_tree, &json!({"files":[row(path),row(path)]})).unwrap_err(),
+        format!("duplicate FILEMAP path {path}")
+    );
+    assert_eq!(
         repaired,
         ["missing.en.md".to_owned(), "missing.zh.md".to_owned()].into()
     );
@@ -1556,6 +1568,11 @@ fn repair_preserves_raw_reservations_and_file_ownership_in_each_document() {
     let mut repaired = root.clone();
     repaired["files"].as_array_mut().unwrap().push(missing);
     assert!(registration_document_additions(root.clone(), repaired.clone(), &paths).is_ok());
+    let duplicate = json!({"files":[existing,existing],"reserved_files":["changed"]});
+    assert_eq!(
+        registration_document_additions(root.clone(), duplicate, &paths).unwrap_err(),
+        "duplicate file row"
+    );
     let mut changed_reservations = repaired.clone();
     changed_reservations["reserved_files"] = json!([{"prefix": "volume/"}]);
     assert!(registration_document_additions(root.clone(), changed_reservations, &paths).is_err());

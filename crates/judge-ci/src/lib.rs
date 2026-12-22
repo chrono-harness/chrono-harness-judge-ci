@@ -367,7 +367,7 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ede2c43e07b430c4cd60870f7f4149b07b985bc9dcb742c323064e61e04f2935 Read registered tool documents or native scoped tool declarations and reject duplicate map entries.
+// verus-boundary 0c363b9473cf4a1c2fceadeb879d9e764de087939838c2ad54bdb9c61ed89277 Load the endpoint registration or project local programs and use first_declaration for every registered tool.
 fn endpoint_tools(
     reader: &Reader,
     root: &Path,
@@ -388,7 +388,7 @@ fn endpoint_tools(
         for tool in array(config, "tools")? {
             let name = text(tool, "id")?;
             id(name)?;
-            if tools.insert(name.to_owned(), tool.clone()).is_some() {
+            if !first_declaration(&mut tools, name.to_owned(), tool.clone()) {
                 return Err(format!("duplicate registered tool {name}"));
             }
         }
@@ -483,7 +483,7 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e43006063ab74c9441c9cf93e1d571bf59dfd2816158af85baee97926d23b231 Resolve Git modes and FILEMAP rows for known_surface, tracked_issue, link_action and regular_blob_mode.
+// verus-boundary c27b8e1389a2340082e6e128b4f4522c095c09b55efb65364904bf96091e5ac0 Resolve Git modes and FILEMAP rows for first_declaration, known_surface, tracked_issue, link_action and regular_blob_mode.
 fn read_file_rows(
     reader: &Reader,
     root: &Path,
@@ -506,7 +506,7 @@ fn read_file_rows(
             return Err(format!("unknown surface: {path}"));
         }
         text(f, "cost")?;
-        if files.insert(path.to_string(), f.clone()).is_some() {
+        if !first_declaration(&mut files, path.to_string(), f.clone()) {
             return Err(format!("duplicate FILEMAP path {path}"));
         }
         nodes.insert(format!("file:{path}"));
@@ -563,7 +563,7 @@ fn read_file_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 616e6ba9ab731e6d8d06ed6103faa3e119260b582033a65d35ddc3a67eb1d40c Index the native project, script and tool maps and validate compiler contracts through the runner, action_tool_allowed, test_binding and bound_operation.
+// verus-boundary c296daa30ca58f519ee7c85220f20b7e966b90d4a1f5571403add0f653e26208 Index native JSON and query compiler contracts. Use first_declaration, owner_namespace, action_issue, test_binding and bound_operation for actions.
 fn read_operations(
     root: &Path,
     pr: &Value,
@@ -624,14 +624,10 @@ fn read_operations(
             if !owners.contains(name) {
                 return Err(format!("undeclared owner {name}"));
             }
-            if projects.insert(name.to_owned(), entry.clone()).is_some() {
+            if !first_declaration(&mut projects, name.to_owned(), entry.clone()) {
                 return Err(format!("duplicate project/script {name}"));
             }
-            let prefix = if pr["schema_version"] == 2 && collection == "scripts" {
-                "script"
-            } else {
-                "project"
-            };
+            let prefix = owner_namespace(pr["schema_version"] == 2, collection);
             owner_nodes.insert(name.to_owned(), format!("{prefix}:{name}"));
             nodes.insert(format!("script:{name}"));
             nodes.insert(format!("project:{name}"));
@@ -653,29 +649,31 @@ fn read_operations(
                 let operation = action.operation.as_str();
                 id(operation)?;
                 let tool = action.tool.as_str();
-                if !verified_collection::action_tool_allowed(
+                let argv = action.argv;
+                match verified_collection::action_issue(
                     registration.is_some(),
                     tools.contains_key(tool),
                     p.tools.contains_key(tool),
+                    &argv,
                 ) {
-                    return Err(format!("unknown tool {tool}"));
+                    Some(verified_collection::ActionIssue::Tool) => {
+                        return Err(format!("unknown tool {tool}"));
+                    }
+                    Some(verified_collection::ActionIssue::Argument) => {
+                        return Err(format!("invalid action {operation}"));
+                    }
+                    None => {}
                 }
-                let argv = action.argv;
-                if argv.iter().any(|s| s.contains('\0')) {
-                    return Err(format!("invalid action {operation}"));
-                }
-                if ops
-                    .insert(
-                        operation.to_string(),
-                        (
-                            name.to_string(),
-                            tool.to_string(),
-                            argv,
-                            action.output_contract,
-                        ),
-                    )
-                    .is_some()
-                {
+                if !first_declaration(
+                    &mut ops,
+                    operation.to_string(),
+                    (
+                        name.to_string(),
+                        tool.to_string(),
+                        argv,
+                        action.output_contract,
+                    ),
+                ) {
                     return Err(format!("duplicate operation {operation}"));
                 }
             }
@@ -818,7 +816,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 97632f8f24a76ffa0f71c6e3ee04c3dda654bbdaf176be92e35e583648bfb034 Assemble the native Git, FILEMAP and registration snapshots using project_units, registry_versions, use_startup, adoption_binding and filemap_plans before populating the checked node maps.
+// verus-boundary c1a83a235d32b45bc7cbbebec753bb01bdc4a7de08e0e389f2c03912f2f662a0 Project the fixed registry pair and query startup or execution bindings. Apply registry_versions, adoption_binding, filemap_plans and sole_binding before indexing.
 fn snapshot(
     reader: &Reader,
     root: &Path,
@@ -969,7 +967,7 @@ fn snapshot(
     let mut execute = BTreeMap::new();
     let mut test_owners = BTreeMap::new();
     for (test, bindings) in registered_tests {
-        let Ok([binding]) = <[_; 1]>::try_from(bindings) else {
+        let Some(binding) = sole_binding(bindings) else {
             return Err(format!("E_TEST_BINDING: duplicate test identity {test}"));
         };
         test_owners.insert(test.clone(), binding.owner);
@@ -1090,7 +1088,7 @@ fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BT
 /// Existing declarations and file contents remain historical data; missing rows
 /// are not invented for the base. Their new candidate edges enter ordinary DELTA.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4457c30657196e66ba28d5ea7108a95a34f0a0967882a6c4a6fc132930668c1f Project native FILEMAP row sets and filesystem siblings for repair_file_allowed, repair_rows and repair_complete.
+// verus-boundary 1c344a166517f9b19ae1bc9ae0075b62ac3866f10f7b7536c03ff24521148c12 Project FILEMAP rows with first_declaration and native sibling paths for repair_file_allowed, repair_rows and repair_complete.
 pub fn forward_file_registration(
     base: &str,
     filemap_path: &str,
@@ -1103,7 +1101,7 @@ pub fn forward_file_registration(
         let mut rows = BTreeMap::new();
         for row in array(document, "files")? {
             let path = text(row, "path")?;
-            if rows.insert(path.to_owned(), row.clone()).is_some() {
+            if !first_declaration(&mut rows, path.to_owned(), row.clone()) {
                 return Err(format!("duplicate FILEMAP path {path}"));
             }
         }
@@ -1178,7 +1176,7 @@ pub fn forward_file_registration(
 }
 /// Check the actual document before projections consume reservations or expand configuration edges.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0a114c4040a684fd8bc8410f1660a8f0a18ff27e141ee7e26a583b48831902cc Extract the two JSON file arrays into ordered maps and supply their lookups to registration_conflict.
+// verus-boundary b19056d8efdb784e4b0cac1e665ec5d7c366f4a5f823c14f02864911486e9fc1 Extract the two JSON file arrays with first_declaration and supply their lookups to registration_conflict.
 pub fn registration_document_additions(
     mut before: Value,
     mut candidate: Value,
@@ -1196,7 +1194,7 @@ pub fn registration_document_additions(
         let mut by_path = BTreeMap::new();
         for row in rows {
             let path = text(&row, "path")?.to_owned();
-            if by_path.insert(path, row).is_some() {
+            if !first_declaration(&mut by_path, path, row) {
                 return Err("duplicate file row".into());
             }
         }
@@ -2866,6 +2864,31 @@ pub fn apply_retirement(selected: &mut std::collections::BTreeSet<String>, test:
 
 pub open spec fn plan_exists<V>(plans: &std::collections::BTreeMap<String,V>, test: &String) -> bool {
     exists|key:String| #[trigger] plans@.contains_key(key) && key@ == test@
+}
+
+/// Declaration tables are discarded on a duplicate. Never admit a repeated name.
+pub fn first_declaration<V>(table:&mut std::collections::BTreeMap<String,V>, name:String, value:V)
+    -> (fresh:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(table)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(table)),
+        fresh == !plan_exists(old(table),&name),
+        fresh ==> final(table)@ == old(table)@.insert(name,value),
+{
+    table.insert(name,value).is_none()
+}
+
+pub fn owner_namespace(v2:bool, collection:&str) -> (prefix:&'static str)
+    ensures prefix == if v2 && collection@ == "scripts"@ { "script" } else { "project" },
+{
+    if v2 && collection == "scripts" { "script" } else { "project" }
+}
+
+pub fn sole_binding<T>(mut rows:Vec<T>) -> (out:Option<T>)
+    ensures out == if rows.len() == 1 { Some(rows@[0]) } else { None },
+{
+    if rows.len() != 1 { return None; }
+    rows.pop()
 }
 
 /// Before retirement these are the transition obligations. Afterwards any
