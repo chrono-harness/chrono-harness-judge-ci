@@ -643,7 +643,7 @@ impl<I: std::io::Write, O: std::io::Read, C> ScopedDocuments for (&Connected<I, 
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 60c95f764e29a15d466560eee86f780302d72e365d423b08ab98a960e80f9f01 Read Git endpoint documents through endpoint_profile and scoped_profile, then supply the decoded maps to validate_delta.
+// verus-boundary fac61a83fce12d051ae89c58164f5178dbb0ee77753aa1cee9da1d97ae5282f1 Read fixed Git profiles and effective startup documents through endpoint_profile and load_endpoints, then pass both maps to validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -710,8 +710,7 @@ pub fn check_scoped<'a>(
         }
         Ok(s)
     };
-    let old = base.map(load).transpose()?;
-    let new = load(candidate)?;
+    let (old, new) = load_endpoints(base, candidate, load)?;
     validate_delta(old.as_ref(), &new, changed, affected)
 }
 
@@ -721,6 +720,25 @@ use super::verified_text::equal_text;
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 verus! {
+/// Read the candidate only after the optional historical endpoint is available.
+fn load_endpoints<'a,T,E,F:Fn(&'a str)->Result<T,E>>(base:Option<&'a str>, candidate:&'a str, load:F)
+    -> (out:Result<(Option<T>,T),E>)
+    requires forall|b:&str| base == Some(b) ==> load.requires((b,)),
+        base.is_none() ==> load.requires((candidate,)),
+        forall|b:&str,t:T| base == Some(b) && load.ensures((b,),Ok(t)) ==> load.requires((candidate,)),
+    ensures match out {
+        Ok((old,new)) => load.ensures((candidate,),Ok(new)) &&
+            match base { None => old == None, Some(b) => old matches Some(t) && load.ensures((b,),Ok(t)) },
+        Err(e) => match base { None => load.ensures((candidate,),Err(e)), Some(b) =>
+            load.ensures((b,),Err(e)) || (load.ensures((candidate,),Err(e)) &&
+                exists|t:T| load.ensures((b,),Ok(t))) },
+    },
+{
+    let previous = match base { Some(b) => Some(load(b)?), None => None };
+    let current = load(candidate)?;
+    Ok((previous,current))
+}
+
 /// Only a confirmed absence at the admitted base can stand for no profile.
 pub fn endpoint_profile<T,E,F:FnOnce()->Result<bool,E>>(
     read:Result<T,E>, oid:&str, base:Option<&str>, present:F,

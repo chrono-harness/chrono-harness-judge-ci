@@ -286,9 +286,9 @@ where
 
 /// Forward lifecycle and trace events to the diagnostics executable selected by the host.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d54b88a40fdff7c383e3bf4c22ba22d03b96c067db9b765bcb0be58536b24d24 Resolve the working directory, run the native CLI logger and print its transport error.
+// verus-boundary d4162008e8393d677507cdc7f9c19dd104bbbab11abd42d28faa21db934123ac Resolve the working directory, run the native CLI logger and print its transport error.
 pub fn cli(run: impl FnOnce() -> u8) -> u8 {
-    // verus-boundary 55957e36f0a9d65e70e56351d59ad1e7c5856854fab5d887e2fec4c69199aa79 Apply logging_enabled and local_program to the observed host, forward lifecycle frames through after_success and check terminal_matches.
+    // verus-boundary a1c258723a21ef98fb9b95a4afed092c9beb1a0a1b75ac973802fe812a3e8977 Use logging_enabled and local_program, admit a complete JSON reply through cli_ready, forward events through after_success and check terminal_matches.
     fn logged(root: &Path, run: impl FnOnce() -> u8) -> Result<u8, String> {
         let config = std::fs::symlink_metadata(root.join(".chrono-harness/logging.json"))
             .map(|_| ())
@@ -328,15 +328,23 @@ pub fn cli(run: impl FnOnce() -> u8) -> u8 {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<u8> {
                 let mut ready = String::new();
                 response.read_line(&mut ready)?;
-                if !crate::codec::complete_line(ready.as_bytes()) {
-                    return Err(io::Error::new(
+                cli_ready(
+                    crate::codec::complete_line(ready.as_bytes()),
+                    || -> Result<_, serde_json::Error> {
+                        let reply = serde_json::from_str::<Value>(&ready)?;
+                        Ok(reply.as_object().map(|fields| {
+                            (fields.len(), reply.get("ready").and_then(Value::as_bool))
+                        }))
+                    },
+                )
+                .map_err(|error| match error {
+                    ReadyError::Incomplete => io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "incomplete diagnostics ready reply",
-                    ));
-                }
-                if serde_json::from_str::<Value>(&ready)? != json!({"ready":true}) {
-                    return Err(io::Error::other("invalid diagnostics ready reply"));
-                }
+                    ),
+                    ReadyError::Invalid => io::Error::other("invalid diagnostics ready reply"),
+                    ReadyError::Decode(error) => io::Error::from(error),
+                })?;
                 let shared = Arc::new(Mutex::new((stream, Ok(()))));
                 let events = shared.clone();
                 let subscriber = Source::new(move |event| {
@@ -393,6 +401,28 @@ impl Write for Stderr {
 
 use vstd::prelude::*;
 verus! {
+enum ReadyError<E> { Incomplete, Invalid, Decode(E) }
+
+/// The CLI only starts work after a complete, single-field affirmative reply.
+fn cli_ready<E,F:FnOnce()->Result<Option<(usize,Option<bool>)>,E>>(complete:bool, read:F)
+    -> (out:Result<(),ReadyError<E>>)
+    requires complete ==> read.requires(()),
+    ensures if !complete { out == Err(ReadyError::Incomplete) } else { match out {
+        Ok(()) => read.ensures((),Ok(Some((1usize,Some(true))))),
+        Err(ReadyError::Decode(e)) => read.ensures((),Err(e)),
+        Err(ReadyError::Invalid) => exists|v:Option<(usize,Option<bool>)>|
+            read.ensures((),Ok(v)) && v != Some((1usize,Some(true))),
+        Err(ReadyError::Incomplete) => false,
+    } },
+{
+    if !complete { return Err(ReadyError::Incomplete); }
+    match read() {
+        Ok(Some((1,Some(true)))) => Ok(()),
+        Ok(_) => Err(ReadyError::Invalid),
+        Err(e) => Err(ReadyError::Decode(e)),
+    }
+}
+
 /// Only NotFound permits an unlogged run. Other lookup errors remain fatal.
 pub fn logging_enabled<E>(config:Result<(),(bool,E)>) -> (out:Result<bool,E>)
     ensures out == match config {

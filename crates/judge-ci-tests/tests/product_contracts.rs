@@ -153,14 +153,29 @@ mod publication {
             }
         }
 
-        fn run(&self, input: Value, fault: &str) -> (Value, Vec<String>) {
+        fn policy(&mut self, key: &str, value: Value) {
+            let path = self.root.join("profile");
+            let mut profile: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            profile["policy"][key] = value;
+            let raw = serde_json::to_vec(&profile).unwrap();
+            fs::write(path, &raw).unwrap();
+            self.request["config_sha256"] = json!(hash(&raw));
+        }
+
+        fn launch(
+            &self,
+            args: &[&str],
+            input: &[u8],
+            global: bool,
+            fault: &str,
+        ) -> (std::process::Output, Vec<String>) {
             let mut fixture = self.data.clone();
             fixture["fault"] = json!(fault);
-            fixture["global"] = json!(input["request"]["protocol"] == "chrono-ci-judge/v1");
+            fixture["global"] = json!(global);
             fs::write(self.root.join("fixture"), fixture.to_string()).unwrap();
             fs::write(self.root.join("calls"), []).unwrap();
             let mut child = Command::new(HOST)
-                .arg("drive")
+                .args(args)
                 .current_dir(&self.root)
                 .env_clear()
                 .env("PATH", self.root.join(".chrono-harness/bin"))
@@ -169,25 +184,43 @@ mod publication {
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            child
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(input.to_string().as_bytes())
-                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
             let output = child.wait_with_output().unwrap();
             let calls = fs::read_to_string(self.root.join("calls")).unwrap();
+            (output, calls.lines().map(str::to_owned).collect())
+        }
+
+        fn cli(&self, fault: &str, code: i32) -> (std::process::Output, Vec<String>) {
+            let typed: Request = serde_json::from_value(self.request.clone()).unwrap();
+            let (output, calls) =
+                self.launch(&[], &serde_json::to_vec(&typed).unwrap(), false, fault);
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{fault} {calls:?} {output:?}"
+            );
+            if code != 2 {
+                assert!(output.stderr.is_empty(), "{output:?}");
+                assert_eq!(output.stdout.last(), Some(&b'\n'));
+            }
+            (output, calls)
+        }
+
+        fn run(&self, input: Value, fault: &str) -> (Value, Vec<String>) {
+            let (output, calls) = self.launch(
+                &["drive"],
+                input.to_string().as_bytes(),
+                input["request"]["protocol"] == "chrono-ci-judge/v1",
+                fault,
+            );
             assert!(
                 output.status.success() && output.stderr.is_empty(),
-                "{calls}\n{}",
+                "{calls:?}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-            assert!(reply.get("Ok").is_some(), "{calls}\n{reply}");
-            (
-                reply["Ok"].clone(),
-                calls.lines().map(str::to_owned).collect(),
-            )
+            assert!(reply.get("Ok").is_some(), "{calls:?}\n{reply}");
+            (reply["Ok"].clone(), calls)
         }
 
         fn judge(&self, request: &Value, fault: &str) -> (Value, Vec<String>) {
@@ -195,15 +228,23 @@ mod publication {
         }
 
         fn collect(&self, response: &Value, fault: &str) -> (Value, Vec<String>) {
+            self.collect_bytes(response, &serde_json::to_vec(response).unwrap(), fault)
+        }
+
+        fn collect_bytes(
+            &self,
+            response: &Value,
+            stdout: &[u8],
+            fault: &str,
+        ) -> (Value, Vec<String>) {
             // The transport double keeps the actual response and exact typed request bytes.
             let typed: Request = serde_json::from_value(self.request.clone()).unwrap();
-            let stdout = serde_json::to_vec(response).unwrap();
             let exe = self.root.join("tools/judge");
             let mut report = json!({"schema":"chrono-check-report/v1","request":typed,"response":response,
                 "runner":{"sha256":"b".repeat(64)},"judge":{"argv":[exe],"cwd":self.root,"executable":exe,
                 "environment":{},"environment_digest":codec::digest(&json!({})).unwrap(),"sha256":"c".repeat(64),
-                "stdin_sha256":hash(&serde_json::to_vec(&typed).unwrap()),"stdout_bytes":stdout,"stdout_sha256":hash(&stdout),
-                "stdout":String::from_utf8(stdout.clone()).unwrap(),"stderr_bytes":[],"stderr_sha256":hash(&[]),
+                "stdin_sha256":hash(&serde_json::to_vec(&typed).unwrap()),"stdout_bytes":stdout,"stdout_sha256":hash(stdout),
+                "stdout":std::str::from_utf8(stdout).unwrap(),"stderr_bytes":[],"stderr_sha256":hash(&[]),
                 "stderr":"","exit_code":if response["status"]=="passed" {0}else{1}}});
             if self.data["reference"] == true {
                 report["schema"] = json!("chrono-check-report/v2");
@@ -225,6 +266,7 @@ mod publication {
                 "unit":"ci","path":UNIT,"runner_sha256":"b".repeat(64),"judge_sha256":"c".repeat(64),"sha256":hash(&bytes)}]});
             fs::write(self.root.join(MANIFEST), manifest.to_string()).unwrap();
             let mut request = self.request.clone();
+            request.as_object_mut().unwrap().remove("observations");
             request["scope"] = json!({"kind":"collect","manifest":MANIFEST});
             let (result, calls) = self.judge(&request, fault);
             assert!(!calls.iter().any(|x| x == "execute-plan-v1"), "{calls:?}");
@@ -258,6 +300,7 @@ mod publication {
         let (aggregate, calls) = f.collect(&unit, "");
         assert_eq!(aggregate["status"], "passed", "{calls:?}\n{aggregate}");
         assert_eq!(aggregate["evidence"]["reports"][0]["status"], "verified");
+        assert_eq!(count(&calls, "retained-tool-v1"), 0);
         assert_eq!(count(&calls, "expand-record"), 2);
         assert_eq!(count(&calls, "scoped-reference-publication"), 0);
         assert_eq!(count(&calls, "check-plan-receipts-v1"), 1);
@@ -317,15 +360,307 @@ mod publication {
     }
 
     #[test]
+    fn retained_tool_identity_precedes_receipt_expansion() {
+        let mut f = Fixture::new("features");
+        f.data["documents"]["config"]["tools"][0]["version_requirements"] =
+            json!([{"consumer":"build","feature":"format","minimum":"2.1.0"}]);
+        let (unit, _) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{unit}");
+        let (result, calls) = f.collect(&unit, "");
+        assert_eq!(result["status"], "passed", "{calls:?} {result}");
+        assert_eq!(count(&calls, "retained-tool-v1"), 1);
+        assert_eq!(count(&calls, "expand-record"), 2);
+        assert!(
+            calls.iter().position(|x| x == "retained-tool-v1").unwrap()
+                < calls.iter().position(|x| x == "expand-record").unwrap()
+        );
+        for (fault, expected, probes) in [
+            ("wrong-tool", "unit tool replay digest mismatch", 1),
+            ("extra", "unit tool replay digest mismatch", 1),
+            ("wrong-type", "unit tool replay digest mismatch", 1),
+            ("feature-error", "feature service refused", 1),
+            ("version", "unit tool version probe exited 9: None", 0),
+            ("array", "expected string array", 0),
+            ("entry", "expected string", 0),
+        ] {
+            let mut input = unit.clone();
+            if fault == "version" {
+                input["evidence"]["plan"]["tools"]["compiler"]["version"]["exit_code"] = json!(9);
+            }
+            f.data["documents"]["config"]["tools"][0]["version_argv"] = match fault {
+                "array" => json!(true),
+                "entry" => json!(["--version", null]),
+                _ => json!(["--version"]),
+            };
+            let (failed, calls) = f.collect(&input, fault);
+            assert_eq!(failed["status"], "failed", "{fault} {calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{fault} {failed}"
+            );
+            assert_eq!(count(&calls, "retained-tool-v1"), probes);
+            assert_eq!(count(&calls, "expand-record"), 0);
+            assert_eq!(count(&calls, "check-plan-receipts-v1"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn cli_retains_only_overflow_and_collection_rechecks_original_git_bytes() {
+        let mut f = Fixture::new("git-bytes");
+        let directory = ".chrono-harness/state/preparation/";
+        f.data["facts"]["processes"] = json!(["git".repeat(1024)]);
+        f.request["observations"] = json!({"git_facts_directory":directory,"preparation":{"request":{},
+            "result":{"schema":"prepared","request_sha256":"digest","source":"check","profile":"profile",
+            "base":f.data["base"],"candidate":f.data["head"],"scope":f.request["scope"],
+            "initial":false,"evidence":{},"originals":[]}}});
+        let (inline, _) = f.cli("", 0);
+        let limit = inline.stdout.len();
+        f.request["observations"]["git_facts_output_limit_bytes"] = json!(limit);
+        let (exact, calls) = f.cli("", 0);
+        assert_eq!(count(&calls, "retain-original-text"), 0);
+        assert_eq!(exact.stdout, inline.stdout);
+        let full: Value = serde_json::from_slice(&exact.stdout).unwrap();
+        assert_eq!(full["evidence"]["git_facts"], f.data["facts"]);
+        f.request["observations"]["git_facts_output_limit_bytes"] = json!(limit - 1);
+        let (written, calls) = f.cli("", 0);
+        assert_eq!(count(&calls, "retain-original-text"), 1);
+        assert!(written.stdout.len() < limit);
+        let unit: Value = serde_json::from_slice(&written.stdout).unwrap();
+        let raw = serde_json::to_vec(&f.data["facts"]).unwrap();
+        let sha = hash(&raw);
+        let path = format!("{directory}git-facts-{sha}.json");
+        assert_eq!(
+            unit["evidence"]["git_facts_original"],
+            json!({"path":path,"sha256":sha})
+        );
+        assert!(unit["evidence"].get("git_facts").is_none());
+        assert_eq!(fs::read(f.root.join(&path)).unwrap(), raw);
+        assert_eq!(unit["results"], full["results"]);
+        let (aggregate, calls) = f.collect_bytes(&unit, &written.stdout, "");
+        assert_eq!(aggregate["status"], "passed", "{calls:?} {aggregate}");
+        assert_eq!(aggregate["evidence"]["retained_originals"], json!([path]));
+        assert_eq!(count(&calls, "validate-portable-binding"), 1);
+        assert_eq!(count(&calls, "expand-record"), 2);
+        let successful_resolves = count(&calls, "resolve-git");
+        let mut conflict = unit.clone();
+        conflict["evidence"]["git_facts"] = f.data["facts"].clone();
+        let (rejected, calls) = f.collect(&conflict, "");
+        assert!(
+            rejected["results"]
+                .to_string()
+                .contains("conflicting or invalid retained Git facts"),
+            "{rejected}"
+        );
+        assert_eq!(count(&calls, "resolve-git"), 0);
+        assert_eq!(count(&calls, "expand-record"), 0);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(f.root.join(&path))
+            .unwrap()
+            .write_all(b" ")
+            .unwrap();
+        for (fault, cause) in [
+            ("missing", "No such file"),
+            ("", "unit Git facts original digest mismatch"),
+        ] {
+            let (failed, calls) = f.collect_bytes(&unit, &written.stdout, fault);
+            assert_eq!(failed["status"], "failed");
+            assert!(failed["results"].to_string().contains(cause), "{failed}");
+            assert_eq!(count(&calls, "resolve-git") + 1, successful_resolves);
+            assert_eq!(count(&calls, "expand-record"), 0);
+        }
+        for (fault, cause) in [
+            ("write", "Git facts write refused"),
+            ("misplaced", "retained Git facts identity mismatch"),
+            ("hash", "retained Git facts identity mismatch"),
+        ] {
+            let (failed, calls) = f.cli(fault, 2);
+            assert!(failed.stdout.is_empty());
+            assert_eq!(failed.stderr, format!("E_REQUEST: {cause}\n").as_bytes());
+            assert_eq!(count(&calls, "retain-original-text"), 1);
+        }
+        let (failed, calls) = f.cli("post", 1);
+        let result: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(
+            result["results"]
+                .to_string()
+                .contains("dirty tracked candidate inputs"),
+            "{result}"
+        );
+        assert_eq!(count(&calls, "retain-original-text"), 1);
+        let (retained, calls) = f.collect_bytes(&result, &failed.stdout, "");
+        assert_eq!(
+            retained["evidence"]["reports"][0]["status"], "failed-original-retained",
+            "{retained}"
+        );
+        assert_eq!(count(&calls, "expand-record"), 0);
+        f.finish();
+    }
+
+    #[test]
+    fn scoped_startup_reads_both_fixed_views_and_preserves_base_errors() {
+        let mut f = Fixture::new("startup");
+        let startup: Value = serde_json::from_str(include_str!("fixtures/startup.json")).unwrap();
+        f.policy(
+            "causal_consumption",
+            startup[".chrono-harness/ci/check.json"]["policy"]["causal_consumption"].clone(),
+        );
+        f.data["startup"] = startup;
+        let (result, calls) = f.judge(&f.request, "");
+        assert_eq!(result["status"], "passed", "{calls:?} {result}");
+        assert_eq!(
+            result["evidence"]["selection_explanation"]["causal_consumption"],
+            json!({"checked":[],"historical":["runner-startup"],"required_tests":[]})
+        );
+        assert_eq!(count(&calls, "scoped-startup-v1"), 2);
+        assert_eq!(count(&calls, "scoped-execution-v1"), 0);
+        let mut last = 0;
+        for side in ["base", "candidate"] {
+            for name in [
+                format!("startup-{side}"),
+                format!("{side}:.chrono-harness/ci/units.json"),
+                format!("{side}:.chrono-harness/ci/bootstrap-core.json"),
+                format!("{side}:effective"),
+            ] {
+                let index = calls.iter().position(|n| n == &name).unwrap();
+                assert!(last < index, "{calls:?}");
+                last = index;
+            }
+        }
+        for (fault, expected) in [
+            ("base-read", "historical profile unreadable"),
+            ("no-effective", "missing effective config"),
+            (
+                "wrong-admission",
+                "registration admitted a different effective configuration",
+            ),
+            (
+                "affected",
+                "E_CONSUMPTION: runner-startup: unregistered input .chrono-harness/ci/units.json",
+            ),
+        ] {
+            let (failed, calls) = f.judge(&f.request, fault);
+            assert_eq!(failed["status"], "failed", "{fault} {calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{calls:?} {failed}"
+            );
+            assert_eq!(
+                count(&calls, "startup-candidate"),
+                usize::from(matches!(fault, "affected" | "wrong-admission"))
+            );
+            assert_eq!(count(&calls, "check-invocation-v1"), 0);
+            assert_eq!(
+                count(&calls, "check-documents-v1"),
+                usize::from(fault == "wrong-admission")
+            );
+            assert_eq!(
+                count(&calls, "base-tree-recheck"),
+                usize::from(fault == "base-read")
+            );
+            assert_eq!(count(&calls, "source-plan-v1"), 0);
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn cli_diagnostics_require_a_complete_ready_frame_and_matching_exit() {
+        let f = Fixture::new("cli-events");
+        fs::write(f.root.join(".chrono-harness/logging.json"), b"{}").unwrap();
+        std::os::unix::fs::symlink(HOST, f.root.join(".chrono-harness/bin/chrono-diagnostics"))
+            .unwrap();
+        for (fault, cause) in [
+            ("truncated", "incomplete diagnostics ready reply"),
+            ("bad-json", "EOF while parsing an object"),
+            ("denied", "invalid diagnostics ready reply"),
+            ("extra", "invalid diagnostics ready reply"),
+        ] {
+            let (out, calls) = f.cli(fault, 2);
+            assert!(out.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .starts_with(&format!("chrono-diagnostics: {cause}")),
+                "{out:?}"
+            );
+            assert_eq!(calls, ["cli-events-v1"]);
+        }
+        for (fault, code, expected) in [
+            ("", 0, "passed"),
+            ("post", 1, "failed"),
+            ("cli-exit", 2, "passed"),
+        ] {
+            let (out, calls) = f.cli(fault, code);
+            let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(response["status"], expected, "{response}");
+            assert!(count(&calls, "cli-event") > 0);
+            assert_eq!(
+                calls.last().unwrap(),
+                if code == 1 {
+                    "cli-exit-1"
+                } else {
+                    "cli-exit-0"
+                }
+            );
+            if code == 2 {
+                assert_eq!(
+                    out.stderr,
+                    b"chrono-diagnostics: diagnostics returned exit status: 7 for judge exit 0\n"
+                );
+            }
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn trace_setup_blocks_execution_and_late_errors_preserve_executed_rows() {
+        let mut f = Fixture::new("trace-events");
+        f.policy("execution_diagnostics", json!("chrono-log-stderr/v1"));
+        std::os::unix::fs::symlink(HOST, f.root.join(".chrono-harness/bin/chrono-diagnostics"))
+            .unwrap();
+        for fault in ["", "trace-ready", "trace-exit", "trace-stderr"] {
+            let (result, calls) = f.judge(&f.request, fault);
+            assert_eq!(count(&calls, "trace-events-v1"), 1, "{result}");
+            let ready = fault != "trace-ready";
+            assert_eq!(
+                count(&calls, "execute-plan-v1"),
+                usize::from(ready),
+                "{calls:?} {result}"
+            );
+            assert_eq!(count(&calls, "trace-event") > 0, ready);
+            assert_eq!(count(&calls, "trace-finished"), usize::from(ready));
+            assert_eq!(
+                result["evidence"]["executed"].as_array().unwrap().len(),
+                if ready { 2 } else { 0 }
+            );
+            assert_eq!(
+                result["status"],
+                if fault.is_empty() { "passed" } else { "failed" },
+                "{result}"
+            );
+            if !fault.is_empty() {
+                let error = &result["evidence"]["diagnostic_errors"][0]["error"];
+                assert_eq!(error["code"], "E_LOG_PROTOCOL");
+                let message = error["message"].as_str().unwrap();
+                match fault {
+                    "trace-ready" => assert_eq!(message, "missing diagnostics ready reply"),
+                    "trace-stderr" => assert!(message.contains("late diagnostic error")),
+                    _ => assert!(
+                        message.contains("diagnostics process") && message.contains("stderr")
+                    ),
+                }
+            }
+        }
+        f.finish();
+    }
+
+    #[test]
     fn referenced_report_replays_stdout_only_after_checking_original_bytes() {
         let mut f = Fixture::new("reference");
-        let path = f.root.join("profile");
-        let mut profile: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         // The runner owns the meaning of the policy token.
-        profile["policy"]["report_publication"] = json!("fixture-reference");
-        let raw = serde_json::to_vec(&profile).unwrap();
-        fs::write(path, &raw).unwrap();
-        f.request["config_sha256"] = json!(hash(&raw));
+        f.policy("report_publication", json!("fixture-reference"));
         f.data["reference"] = json!(true);
         let (unit, _) = f.judge(&f.request, "");
         assert_eq!(unit["status"], "passed", "{unit}");
