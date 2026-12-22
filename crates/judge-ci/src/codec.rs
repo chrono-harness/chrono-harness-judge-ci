@@ -55,7 +55,7 @@ fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D:
             }
             Ok(out.into())
         }
-// verus-boundary d3165c1b3febe4932013bff4680978cb2168062efab7db22e4d2d93f5513bb5b Supply the Serde entry or duplicate diagnostic to read_member before requesting the nested value.
+        // verus-boundary d3165c1b3febe4932013bff4680978cb2168062efab7db22e4d2d93f5513bb5b Supply the Serde entry or duplicate diagnostic to read_member before requesting the nested value.
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
             let mut out = serde_json::Map::new();
             while let Some(k) = a.next_key::<String>()? {

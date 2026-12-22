@@ -1813,7 +1813,7 @@ struct Profile {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Profile {
-// verus-boundary 15a31e37a342a2ac0ac32390cb3a49f96996915fb1a92bd7d5acb28bf66d27af Read the profile bytes and apply request_header, profile_matches and selection_format before policy admission.
+    // verus-boundary 15a31e37a342a2ac0ac32390cb3a49f96996915fb1a92bd7d5acb28bf66d27af Read the profile bytes and apply request_header, profile_matches and selection_format before policy admission.
     fn load(req: &Request) -> Result<Self, String> {
         if !crate::wire::request_header(&req.scope, &req.protocol, &req.request_id) {
             return Err("invalid request protocol/identity".into());
