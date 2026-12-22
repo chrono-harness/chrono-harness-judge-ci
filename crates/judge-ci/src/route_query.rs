@@ -272,7 +272,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Serialize)]
-pub(super) struct SourceEndpoint<'a> {
+pub struct SourceEndpoint<'a> {
     pub commit: &'a str,
     pub filemap: &'a Value,
     pub projects: &'a Value,
@@ -281,8 +281,8 @@ pub(super) struct SourceEndpoint<'a> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> SourceEndpoint<'a> {
-    // verus-boundary 4f3d71ccda55a8ea1665f8ff2a379a32a5a00405d99a93388714c3a0c4218294 Borrow deserialized snapshot documents and copy artifact paths into a scoped wire endpoint.
-    pub fn scoped(commit: &'a str, snapshot: &'a Snapshot) -> Self {
+    // verus-boundary 754db1aca137390d4191046ba003ed7c77c63de2ae40756b2f2531124d03ee25 Borrow deserialized snapshot documents and copy artifact paths into a scoped wire endpoint.
+    pub(super) fn scoped(commit: &'a str, snapshot: &'a Snapshot) -> Self {
         Self {
             commit,
             filemap: &snapshot.filemap,
@@ -291,23 +291,24 @@ impl<'a> SourceEndpoint<'a> {
         }
     }
 
-    // verus-boundary 43fbca1750faa17c55466404c975ba90776c899966b078fe0c80fd1eacc027d1 Request artifact directories from the runner for the supplied registered documents.
+    // verus-boundary c1bfc3425d3c09eb43e096508bd603a8c9356ee8ff4eaa60e1ca3c3d0825f641 Query each endpoint's artifact directories and borrow its documents in both_endpoints order.
     pub fn registered(
         root: &Path,
-        commit: &'a str,
-        config: &'a Value,
-        filemap: &'a Value,
-        projects: &'a Value,
-    ) -> Result<Self, String> {
-        Ok(Self {
-            commit,
-            filemap,
-            projects,
-            artifacts: crate::runtime_session::Session::query(
-                root,
-                "judge-evidence-v1",
-                json!({"operation":"artifact-directories", "config":config}),
-            )?,
+        before: (&'a str, &'a crate::PlanningEndpoint),
+        after: (&'a str, &'a crate::PlanningEndpoint),
+        query: impl Fn(&Path, &'static str, Value) -> Result<Vec<String>, String>,
+    ) -> Result<(Self, Self), String> {
+        crate::scheduling_git::both_endpoints(before, after, |_, (commit, doc)| {
+            Ok(Self {
+                commit,
+                filemap: &doc.filemap,
+                projects: &doc.projects,
+                artifacts: query(
+                    root,
+                    "judge-evidence-v1",
+                    json!({"operation":"artifact-directories", "config":doc.config}),
+                )?,
+            })
         })
     }
 }

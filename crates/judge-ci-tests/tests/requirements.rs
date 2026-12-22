@@ -1250,6 +1250,63 @@ fn collector_sends_raw_original_only_after_size_admission() {
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 #[cfg(not(verus_keep_ghost))]
+#[test]
+fn registered_source_endpoints_keep_each_document_and_stop_on_the_first_error() {
+    use chrono_judge_ci::{PlanningEndpoint, SourceEndpoint};
+    use serde_json::json;
+    use std::{cell::RefCell, path::Path};
+
+    let document = |id: &str| -> PlanningEndpoint {
+        serde_json::from_value(json!({
+            "config":{"profile":id}, "filemap":{"files":[id]}, "projects":{"owner":id}
+        }))
+        .unwrap()
+    };
+    let old = document("old");
+    let new = document("new");
+    for failure in [None, Some("old"), Some("new")] {
+        let calls = RefCell::new(Vec::new());
+        let result = SourceEndpoint::registered(
+            Path::new("checkout"),
+            ("base", &old),
+            ("head", &new),
+            |root, service, request| {
+                assert_eq!(root, Path::new("checkout"));
+                assert_eq!(service, "judge-evidence-v1");
+                let id = request["config"]["profile"].as_str().unwrap();
+                assert_eq!(
+                    request,
+                    json!({"operation":"artifact-directories","config":{"profile":id}})
+                );
+                calls.borrow_mut().push(id.to_owned());
+                if failure == Some(id) {
+                    Err(format!("refused {id}"))
+                } else {
+                    Ok(vec![format!("out/{id}")])
+                }
+            },
+        );
+        let expected = if failure == Some("old") {
+            vec!["old"]
+        } else {
+            vec!["old", "new"]
+        };
+        assert_eq!(calls.into_inner(), expected);
+        if let Some(id) = failure {
+            assert_eq!(result.err().unwrap(), format!("refused {id}"));
+        } else {
+            assert_eq!(
+                serde_json::to_value(result.unwrap()).unwrap(),
+                json!([
+                    {"commit":"base","filemap":{"files":["old"]},"projects":{"owner":"old"},"artifacts":["out/old"]},
+                    {"commit":"head","filemap":{"files":["new"]},"projects":{"owner":"new"},"artifacts":["out/new"]}
+                ])
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod scoped_chain {
     use chrono_judge_ci::{GitEvidence, Inventory, ScopedCommands, inventory, wire::Request};
     use serde_json::{Value, json};
@@ -1452,7 +1509,7 @@ mod scoped_chain {
         frame(json!({"op":"observation"}), facts.clone());
         let mut sent = Vec::new();
         let writer = RefCell::new(Some(&mut sent));
-        let calls = RefCell::new(Vec::<String>::new());
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
         let selected = if first {
             vec![TEST, "test:stable", "test:tool"]
         } else if transition {
@@ -1481,7 +1538,7 @@ mod scoped_chain {
                     request,
                     json!({"operation":"checkout-index-issue","flags":["index"]})
                 );
-                calls.borrow_mut().push("index".into());
+                calls.lock().unwrap().push("index".into());
                 Ok(None)
             },
             runner: &|dir, op, input| {
@@ -1491,7 +1548,7 @@ mod scoped_chain {
                     input,
                     &json!({"mode":"scoped-request","request":request,"config":config,"admit_entry":execute})
                 );
-                calls.borrow_mut().push(op.into());
+                calls.lock().unwrap().push(op.into());
                 if case == BadInvocation {
                     Err("invalid invocation".into())
                 } else {
@@ -1513,7 +1570,7 @@ mod scoped_chain {
                     }
                 );
                 let input: Value = serde_json::from_slice(stdin).unwrap();
-                calls.borrow_mut().push(op.clone());
+                calls.lock().unwrap().push(op.clone());
                 let reply = match op.as_str() {
                     "filemap-view-v1" => {
                         assert!(cmd.program.ends_with("/registration"));
@@ -1693,7 +1750,7 @@ mod scoped_chain {
                     "project:app"
                 );
                 assert_eq!(input["graph"]["execute"][TEST], "build");
-                calls.borrow_mut().push(op.into());
+                calls.lock().unwrap().push(op.into());
                 let mut result = json!({"selected":{},"operations":[]});
                 for test in &selected {
                     let plan = &map["execution_plans"][*test];
@@ -1761,7 +1818,7 @@ mod scoped_chain {
                 }
             }
         }
-        assert_eq!(calls.into_inner(), anticipated);
+        assert_eq!(calls.into_inner().unwrap(), anticipated);
         assert_eq!(observed["processes"], json!(history));
         for path in ["routes", "registration", PROFILE] {
             fs::remove_file(root.join(path)).unwrap();

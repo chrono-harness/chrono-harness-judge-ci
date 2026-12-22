@@ -33,6 +33,9 @@ pub mod project_pairs;
 #[cfg(not(verus_keep_ghost))]
 mod route_query;
 #[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+pub use route_query::SourceEndpoint;
+#[cfg(not(verus_keep_ghost))]
 mod route_wire;
 #[cfg(not(verus_keep_ghost))]
 mod runtime_session;
@@ -1561,7 +1564,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 93bec9bed6edd61819a4a647ceec128b16470cb264763f2f20588e77811b702b Bind the runner on disk, request the registered selection and send reader close status and the collection result to closed_observation.
+// verus-boundary c1003e3fcc97a233ee33d3e05b03abccccdb8e7c7d96aa19eda234e087f64397 Bind the runner on disk, request the registered selection and send reader close status and the collection result to closed_observation.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1637,25 +1640,19 @@ fn full_collection_at(
             None,
         )?;
         let facts = reader.observation()?;
+        let (before, after) = SourceEndpoint::registered(
+            root,
+            (&req.base.commit, old),
+            (&req.candidate.commit, r),
+            runtime_session::Session::query,
+        )?;
         route_query::source_plan(
             &query,
             "chrono-judge-routes",
             profile,
             None,
-            Some(route_query::SourceEndpoint::registered(
-                root,
-                &req.base.commit,
-                &old.config,
-                &old.filemap,
-                &old.projects,
-            )?),
-            route_query::SourceEndpoint::registered(
-                root,
-                &req.candidate.commit,
-                &r.config,
-                &r.filemap,
-                &r.projects,
-            )?,
+            Some(before),
+            after,
             &impact.reached,
             &routes.methods,
             &routes.operations,
@@ -1675,7 +1672,7 @@ fn full_collection_at(
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
 /// External effective-input changes remain the final full collection owner's obligation.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ecacbe1adfcae99b34ca5e6759edfe91e80f4b84cbe75a0992ff3cb6499b74b8 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
+// verus-boundary 6ca21d703686e70a469aa76bad14fda42b87129e258cd5025d296182c722ea81 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
 pub fn full_scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1739,25 +1736,19 @@ pub fn full_scheduling_requirements(
         &selected,
         Some(&block),
     )?;
+    let (before, after) = SourceEndpoint::registered(
+        root,
+        (base, old),
+        (candidate, current),
+        runtime_session::Session::query,
+    )?;
     route_query::source_plan(
         &query,
         "chrono-judge-routes",
         profile,
         None,
-        Some(route_query::SourceEndpoint::registered(
-            root,
-            base,
-            &old.config,
-            &old.filemap,
-            &old.projects,
-        )?),
-        route_query::SourceEndpoint::registered(
-            root,
-            candidate,
-            &current.config,
-            &current.filemap,
-            &current.projects,
-        )?,
+        Some(before),
+        after,
         &impact.reached,
         &routes.methods,
         &routes.operations,
@@ -1969,7 +1960,8 @@ impl<T> TransitionReply<T> {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlanningEndpoint {
+#[doc(hidden)]
+pub struct PlanningEndpoint {
     config: Value,
     filemap: Value,
     projects: Value,

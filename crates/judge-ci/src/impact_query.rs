@@ -76,7 +76,7 @@ impl Obligations {
 
 #[cfg(not(verus_keep_ghost))]
 pub type Invoke<'a> =
-    dyn Fn(&Path, CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String> + 'a;
+    dyn Fn(&Path, CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String> + Sync + 'a;
 
 #[cfg(not(verus_keep_ghost))]
 pub struct Query<'a> {
