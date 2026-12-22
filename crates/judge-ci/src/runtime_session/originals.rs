@@ -32,37 +32,22 @@ pub(super) fn response<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<
 
 /// A length is admitted by the runner before the payload enters the command stream.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9f5229ca12e6ba6f43175ce9e644ed119e36fe599b5a49c27a28efd58fbeed77 Serve framed original requests, sending bytes only after admitted_bytes checks the peer acknowledgement.
+// verus-boundary dee45f2fce0c9a0f0b75037fd7be0d0aa1c08c7e133b4cc728347bcda187eddd Read frames through next_request and acknowledge, sending raw bytes only after admitted_bytes.
 pub(super) fn transfer<T: DeserializeOwned>(
     input: &mut impl BufRead,
     output: &mut impl Write,
     operation: &Value,
     read: &mut impl FnMut(&Original) -> Result<Vec<u8>, String>,
 ) -> Result<T, String> {
-    #[derive(Deserialize)]
-    enum Reply<T> {
-        #[serde(rename = "read_original")]
-        Read(Original),
-        #[serde(rename = "send_original")]
-        Send(bool),
-        Ok(T),
-        Err(String),
-    }
     write_frame(output, operation)?;
     loop {
-        let original = match response(input)? {
-            Reply::Read(original) => original,
-            Reply::Ok(value) => return Ok(value),
-            Reply::Err(error) => return Err(error),
-            Reply::Send(_) => return Err("E_PROTOCOL: unexpected original transfer".into()),
+        let original = match next_request(response(input)?)? {
+            Request::Read(original) => original,
+            Request::Done(value) => return Ok(value),
         };
         let bytes = read(&original);
         write_frame(output, &bytes.as_ref().map(Vec::len))?;
-        let acknowledgement = match response::<Reply<T>>(input)? {
-            Reply::Err(error) => Err(error),
-            Reply::Send(allowed) => Ok(allowed),
-            _ => Ok(false),
-        };
+        let acknowledgement = acknowledge(response::<Reply<Original, T>>(input)?);
         let bytes = admitted_bytes(bytes, acknowledgement).map_err(|error| {
             error
                 .unwrap_or_else(|| "E_PROTOCOL: invalid original length acknowledgement".to_owned())
@@ -76,6 +61,48 @@ pub(super) fn transfer<T: DeserializeOwned>(
 
 use vstd::prelude::*;
 verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+pub enum Reply<R,T> {
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "read_original"))]
+    Read(R),
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "send_original"))]
+    Send(bool),
+    Ok(T),
+    Err(String),
+}
+
+pub enum Request<R,T> { Read(R), Done(T) }
+
+pub fn next_request<R,T>(frame:Reply<R,T>) -> (out:Result<Request<R,T>,String>)
+    ensures match frame {
+        Reply::Read(o) => out == Ok(Request::Read(o)),
+        Reply::Ok(v) => out == Ok(Request::Done(v)),
+        Reply::Err(e) => out == Err(e),
+        Reply::Send(_) => out matches Err(e) && e@ == "E_PROTOCOL: unexpected original transfer"@,
+    },
+{
+    match frame {
+        Reply::Read(o) => Ok(Request::Read(o)),
+        Reply::Ok(v) => Ok(Request::Done(v)),
+        Reply::Err(e) => Err(e),
+        Reply::Send(_) => Err("E_PROTOCOL: unexpected original transfer".to_string()),
+    }
+}
+
+pub fn acknowledge<R,T>(frame:Reply<R,T>) -> (out:Result<bool,String>)
+    ensures out == match frame {
+        Reply::Err(e) => Err(e),
+        Reply::Send(allowed) => Ok(allowed),
+        _ => Ok(false),
+    },
+{
+    match frame {
+        Reply::Err(e) => Err(e),
+        Reply::Send(allowed) => Ok(allowed),
+        _ => Ok(false),
+    }
+}
+
 /// The peer error takes precedence. Never send original bytes without an affirmative ack.
 pub fn admitted_bytes<T, E>(read: Result<T, E>, ack: Result<bool, E>)
     -> (accepted: Result<T,Option<E>>)

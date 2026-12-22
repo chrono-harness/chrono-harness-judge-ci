@@ -259,6 +259,62 @@ fn retained_session_reuses_live_handles_and_closes_only_the_last_owner() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn inherited_descriptors_precede_live_sessions_and_runner_failures_precede_decode() {
+    use policy::retained_session::descriptor_carrier;
+    use policy::session_result::one_reply;
+    assert_eq!(
+        descriptor_carrier::<u8, (), _>(vec![], || panic!()),
+        Ok(None)
+    );
+    assert_eq!(
+        descriptor_carrier(vec![4, 9], || Ok::<_, ()>(Some(8))),
+        Ok(Some(vec![8, 4, 9]))
+    );
+    assert_eq!(
+        descriptor_carrier(vec![9], || Ok::<_, ()>(None)),
+        Ok(Some(vec![9]))
+    );
+    assert_eq!(
+        descriptor_carrier(vec![7], || Err("invalid")),
+        Err("invalid")
+    );
+
+    let rejected = |writer, process| {
+        one_reply::<_, u8, _, _>(
+            writer,
+            process,
+            |s: &&str| s.to_string(),
+            |_| panic!("decoded a rejected response"),
+        )
+        .unwrap_err()
+    };
+    assert_eq!(rejected(Err("join".into()), Err("wait".into())), "join");
+    assert_eq!(
+        rejected(Ok(Err("write".into())), Err("wait".into())),
+        "wait"
+    );
+    assert_eq!(
+        rejected(Ok(Err("write".into())), Ok((false, "exit"))),
+        "exit"
+    );
+    assert_eq!(rejected(Ok(Err("write".into())), Ok((true, "ok"))), "write");
+    for raw in ["7", "[]"] {
+        let result = one_reply(
+            Ok(Ok(())),
+            Ok((true, raw)),
+            |_| panic!(),
+            |bytes| chrono_judge_ci::codec::decode::<u8>(bytes.as_bytes()),
+        );
+        if raw == "7" {
+            assert_eq!(result, Ok(7));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn report_recovery_binds_bytes_before_transport_and_charges_only_returned_streams() {
     use policy::unit_admission::{
         FileRejection, file_read_cap, restore_input, restore_reference, restore_stream,
@@ -1254,6 +1310,40 @@ fn large_git_observations_keep_the_original_failed_verdict() {
         wire["evidence"]["git_facts_original"],
         json!({"sha256":sha,"path":format!("{directory}git-facts-{sha}.json")})
     );
+    use chrono_judge_ci::originals::git_facts_reference;
+    let restored = git_facts_reference(&request.observations, &wire["evidence"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.sha256, sha);
+    assert_eq!(restored.path, format!("{directory}git-facts-{sha}.json"));
+    let mut conflict = wire["evidence"].clone();
+    conflict["git_facts"] = Value::Null;
+    let invalid = "conflicting or invalid retained Git facts";
+    assert_eq!(
+        git_facts_reference(&Value::Null, &conflict).unwrap_err(),
+        invalid
+    );
+    assert_eq!(
+        git_facts_reference(&Value::Null, &wire["evidence"]).unwrap_err(),
+        "missing retained Git facts directory"
+    );
+    let mut damaged = wire["evidence"].clone();
+    damaged["git_facts_original"]["sha256"] = json!("broken");
+    assert_eq!(
+        git_facts_reference(&Value::Null, &damaged).unwrap_err(),
+        invalid
+    );
+    damaged = wire["evidence"].clone();
+    damaged["git_facts_original"]["path"] = json!("elsewhere");
+    assert_eq!(
+        git_facts_reference(&request.observations, &damaged).unwrap_err(),
+        invalid
+    );
+    assert!(
+        git_facts_reference(&Value::Null, &response["evidence"])
+            .unwrap()
+            .is_none()
+    );
     let error =
         encode_response(&request, verdict(), |_, _, _| Err("write failed".into())).unwrap_err();
     assert_eq!(error, "write failed");
@@ -1275,6 +1365,47 @@ fn large_git_observations_keep_the_original_failed_verdict() {
         encode_response(&request, verdict(), |_, _, _| panic!("unprepared")).unwrap(),
         inline
     );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn prepared_directories_and_reader_limit_gate_the_original_write() {
+    use chrono_judge_ci::originals::{git_facts_reference, retain_checked};
+    use serde_json::json;
+    let limit = 64 * 1024 * 1024;
+    assert_eq!(retain_checked(limit, || Ok(13), |n| *n == 13), Ok(13));
+    assert_eq!(
+        retain_checked::<u8, _, _>(limit + 1, || panic!(), |_| panic!()).unwrap_err(),
+        "Git facts exceed the retained original reader's 64 MiB bound"
+    );
+    assert_eq!(
+        retain_checked::<u8, _, _>(limit, || Err("store".into()), |_| panic!()).unwrap_err(),
+        "store"
+    );
+    let hash = "a".repeat(64);
+    let dir = ".chrono-harness/state/preparation/";
+    let evidence =
+        json!({"git_facts_original":{"path":format!("{dir}git-facts-{hash}.json"),"sha256":hash}});
+    let mut observed = json!({"git_facts_directory":dir});
+    assert_eq!(
+        git_facts_reference(&observed, &evidence).unwrap_err(),
+        "retained Git facts require a prepared request"
+    );
+    for request in [json!({}), json!({"native_artifacts":null})] {
+        observed["preparation"] = json!({"request":request});
+        assert!(git_facts_reference(&observed, &evidence).unwrap().is_some());
+    }
+    for native in [
+        json!({}),
+        json!({"directory":""}),
+        json!({"directory":"no-suffix"}),
+    ] {
+        observed["preparation"]["request"]["native_artifacts"] = native;
+        assert_eq!(
+            git_facts_reference(&observed, &evidence).unwrap_err(),
+            "invalid native artifact directory"
+        );
+    }
 }
 
 #[cfg(verus_keep_ghost)]
