@@ -871,7 +871,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9b3d7af7a95616fd0367d3e88a45cf6f8c6719bfff563c06a8f718bd7bf0db5e Read fixed Git and JSON observations for scoped_documents and load_profile. Decode action names from projects and scripts and retain bindings using historical_binding against the registration reply.
+// verus-boundary 19f135988fd85986c3972ce9d0cb78218750ab0f965fa352ec5f2dbf0b152d8d Read fixed Git and JSON observations for scoped_documents and load_profile. Decode each action row for historical_operations and retain the bindings admitted by historical_binding.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -972,19 +972,18 @@ fn snapshot(
         } else {
             (query.read(program, "scoped-execution-v1", &request)?, None)
         };
-    if adoption {
-        let mut old_operations = BTreeSet::new();
-        for collection in ["projects", "scripts"] {
-            for entry in array(&pr, collection)? {
-                for action in entry["actions"]
-                    .as_object()
-                    .ok_or("actions missing")?
-                    .values()
-                {
-                    old_operations.insert(text(action, "operation")?);
-                }
-            }
-        }
+    if let Some(old_operations) = historical_operations(
+        adoption,
+        |collection| array(&pr, collection),
+        |entry| {
+            entry["actions"]
+                .as_object()
+                .ok_or("actions missing")?
+                .values()
+                .map(|action| text(action, "operation"))
+                .collect()
+        },
+    )? {
         p.bindings.retain(|test, operations| {
             historical_binding(&registered_tests, test, operations, &old_operations)
         });
@@ -1281,13 +1280,15 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3d4ff8584c7c198001fad04f6e2bb9c5057f28d672d61f2cbc2a510afb07ec0c Supply environment, bindings and operations to binding_changes. Serialize named edges to query_closure, store its evidence and pass the prior snapshot and selected tests to selected_owners.
+// verus-boundary db8cc02b418cbe9883845f6ca62d19f2f438ccd9895bb9f5fe1b93f761d9cf0a Supply endpoint inputs to binding_changes and query_closure. Serialize selection_record and supply selected_owners with the previous snapshot and selected tests.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
     root: &Path,
     old: Option<&Snapshot>,
     new: &Snapshot,
+    base: Option<&str>,
+    repaired: &BTreeSet<String>,
 ) -> Result<(BTreeSet<String>, BTreeSet<String>, Value, BTreeSet<String>), String> {
     let paths = if let Some(old) = old {
         changed(&old.tree, &new.tree)
@@ -1352,17 +1353,20 @@ fn ci_impact(
             }),
         )
     })?;
-    let closure_evidence = closure_record(
+    let record = selection_record(
         replay,
         closure.closure,
         || object!({"schema":"chrono-ci-reachability/v1","reached":closure.reached,"selected_tests":closure.selected_tests}),
+        base,
+        repaired,
     )?;
     let mut selected = closure.selected_tests;
     include_nodes(&mut selected, &extras.keys().collect::<Vec<_>>());
-    let mut explanation = object!({"scope":"chrono-ci-check/v1-adapter","edges":closure.edges,"seed_causes":seeds,"closure":closure_evidence,"extra_selections":extras});
-    if replay {
-        explanation["representation"] = object!("reachable-graph/v1");
-    }
+    let mut explanation = object!(record);
+    explanation["scope"] = object!("chrono-ci-check/v1-adapter");
+    explanation["edges"] = object!(closure.edges);
+    explanation["seed_causes"] = object!(seeds);
+    explanation["extra_selections"] = object!(extras);
     let mut affected = closure.reached;
     selected_owners(
         &mut affected,
@@ -1864,7 +1868,7 @@ impl Profile {
 }
 #[cfg(not(verus_keep_ghost))]
 #[doc(hidden)]
-// verus-boundary ba725c7958c45588a90c963a6c05e7a38f6a26c87ebcd95a9ef6edcf679a8692 Load the native profile before passing it to inventory_profile.
+// verus-boundary c01571e8ba6caa2631f3304e3eb00e87db5029c82ba2fceebf2135dd63424de8 Load the profile and carry the caller’s admission and checkout flags together into inventory_profile.
 pub fn inventory<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -1880,8 +1884,10 @@ pub fn inventory<I: Write, O: Read, C>(
         reader,
         evidence,
         scope,
-        admit_entry,
-        verify_checkout,
+        InventoryMode {
+            admit_entry,
+            verify_checkout,
+        },
         Profile::load(req)?,
     )
 }
@@ -2212,14 +2218,13 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7ea638cb72b55ccd9e1fb6639dca33d0a4e9abb658df042cabb6be71d62f3595 Supply identities to registration_route. Serialize transition_mode with the effective environment and Git evidence. Check retirement_binding before replacement.
+// verus-boundary 0d034f25d3b908b79c37535059301f8a541476c81656aae305f81053ffbac1ef Supply identities to registration_route. Serialize scoped_invocation and transition_mode with the same inventory mode. Check retirement_binding before replacement.
 fn registration_inputs(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
     evidence: &mut source_observations::GitEvidence,
-    admit_entry: bool,
-    verify_checkout: bool,
+    mode: &InventoryMode,
     p: &Policy,
     query: &Query<'_>,
     program: &str,
@@ -2265,7 +2270,7 @@ fn registration_inputs(
                     runner(
                         root,
                         "check-invocation-v1",
-                        &object!({"mode":"scoped-request","request":req,"config":cfg,"admit_entry":admit_entry}),
+                        &object!(scoped_invocation(mode, req, cfg)),
                     )
                 },
             )? {
@@ -2295,7 +2300,7 @@ fn registration_inputs(
                     runner(
                         root,
                         "check-invocation-v1",
-                        &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
+                        &object!(scoped_invocation(mode, req, b_config)),
                     )
                 },
             )?;
@@ -2310,7 +2315,7 @@ fn registration_inputs(
             let facts = reader.observation()?;
             let (binding, offset) = source_observations::binding(&facts)?;
             let git = offset.map(|_| object!({"config":p.facts_config,"git_facts":binding}));
-            let mode = transition_mode(verify_checkout, &environment);
+            let mode = transition_mode(mode, &environment);
             let transition: TransitionReply<TransitionData> = query.read(
                 program,
                 "ci-transition-v1",
@@ -2346,15 +2351,14 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 62f477e8af89fccf254ac8722fd17e5c419c2ed4ad8d06a053f9d632fac64bc6 Read Git snapshots and supply the candidate routing command to assign_endpoints. Pass registered_endpoint to consumption, registration and source planning after adoption checks.
+// verus-boundary 953f251f95906a4ee933525cc624728485174e88c14f7da88064aa69418e8879 Read Git snapshots and supply commands to assign_endpoints. Pass the observed repair set to ci_impact and the registered endpoint to consumption, registration and source planning.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
     reader: &mut Connected<I, O, C>,
     evidence: &mut source_observations::GitEvidence,
     scope: &mut String,
-    admit_entry: bool,
-    verify_checkout: bool,
+    mode: InventoryMode,
     profile: Profile,
 ) -> Result<Inventory, String> {
     let root = &req.host_root;
@@ -2392,7 +2396,7 @@ fn inventory_profile<I: Write, O: Read, C>(
         || reader.verify_config(root, &req.candidate),
         || verify_oid(reader, root, &req.candidate),
         || at(reader, root, &req.candidate, &req.config_path).map(|actual| actual == bytes),
-        verify_checkout,
+        mode.verify_checkout,
         || clean(reader, root, &req.candidate, &p, commands.index),
     )?;
     let candidate_tools = endpoint_tools(reader, root, &req.candidate, &p)?;
@@ -2434,14 +2438,15 @@ fn inventory_profile<I: Write, O: Read, C>(
     assign_endpoints(old.as_ref(), &new, |endpoint| {
         units::assignments(root, &query, &new.tools, endpoint)
     })?;
-    let (mut paths, mut selected, mut selection_explanation, affected) =
-        ci_impact(&query, program, root, old.as_ref(), &new)?;
-    if !repaired_files.is_empty() {
-        selection_explanation["forward_file_registration"] = object!({
-            "base": base, "original_unregistered_files": repaired_files,
-            "inventory_only": true, "candidate_inventory_complete": true
-        });
-    }
+    let (mut paths, mut selected, mut selection_explanation, affected) = ci_impact(
+        &query,
+        program,
+        root,
+        old.as_ref(),
+        &new,
+        base,
+        &repaired_files,
+    )?;
     let adoption = wire::source_adoption(
         bound,
         unregistered_base.is_some(),
@@ -2517,8 +2522,7 @@ fn inventory_profile<I: Write, O: Read, C>(
                 reader,
                 commands.runner,
                 evidence,
-                admit_entry,
-                verify_checkout,
+                &mode,
                 &p,
                 &query,
                 program,
@@ -2687,7 +2691,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1ff9f9fa54d82c3c7383bd5481c27641238a682fe1fb6dca497a4920d19cf464 Pass native plans and execution replies through evaluation, admitted_plan and execute_and_replay, then feed ordered retirements to append_replacements before post_snapshot and response_status.
+// verus-boundary ab3a583927093fd6083ecee7318507927791513ed8037c5ef7bf37b51c442f39 Load inventory with both checks enabled. Feed evaluation, admitted_plan and execute_and_replay, then append_replacements before post_snapshot and response_status.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2719,7 +2723,18 @@ fn evaluate(
             event_id = "ci.phase_started",
             "validating inventory and selected inputs"
         );
-        inventory_profile(req, &HOST, reader, evidence, scope, true, true, profile)
+        inventory_profile(
+            req,
+            &HOST,
+            reader,
+            evidence,
+            scope,
+            InventoryMode {
+                admit_entry: true,
+                verify_checkout: true,
+            },
+            profile,
+        )
     })?;
     let root = &req.host_root;
     let (unit, prepare) = match wire::evaluation(&req.scope, blocked.len()) {
@@ -3172,6 +3187,120 @@ pub fn adoption_binding<F: FnOnce() -> bool>(registered: bool, available: F) -> 
     registered && available()
 }
 
+type OperationNames<'a> = std::collections::BTreeSet<&'a str>;
+
+spec fn operation_union(prior:Set<Seq<char>>, names:Vec<&str>, end:Set<Seq<char>>) -> bool {
+    forall|key:Seq<char>| #[trigger] end.contains(key) <==>
+        prior.contains(key) || exists|i:int| 0 <= i < names.len() && names@[i]@ == key
+}
+
+/// The decoder supplies one row's JSON operation strings in object order.
+/// Each successful row contributes its entire set to the preceding prefix.
+#[verifier::prophetic]
+spec fn operation_prefix<'a,T:'a,A:Fn(&'a T)->Result<Vec<&'a str>,String>>(
+    rows:Seq<T>, count:nat, start:Set<Seq<char>>, end:Set<Seq<char>>, actions:A,
+) -> bool
+    decreases count,
+{
+    if count == 0 { start == end }
+    else {
+        exists|prior:Set<Seq<char>>, names:Vec<&'a str>|
+            operation_prefix(rows,(count-1) as nat,start,prior,actions)
+            && actions.ensures((&rows[count-1],),Ok(names))
+            && #[trigger] operation_union(prior,names,end)
+    }
+}
+
+#[verifier::prophetic]
+spec fn operation_group<'a,T:'a,R:Fn(&'static str)->Result<&'a Vec<T>,String>,
+    A:Fn(&'a T)->Result<Vec<&'a str>,String>>(key:&'static str,read:R,actions:A,
+    start:Set<Seq<char>>,out:Result<OperationNames<'a>,String>) -> bool
+{
+    (out matches Err(e) && read.ensures((key,),Err(e))) ||
+    exists|rows:&'a Vec<T>| read.ensures((key,),Ok(rows)) && match out {
+        Ok(names) => operation_prefix(rows@,rows@.len(),start,names.deep_view(),actions),
+        Err(e) => exists|i:nat, prior:Set<Seq<char>>| i < rows.len()
+            && #[trigger] operation_prefix(rows@,i,start,prior,actions)
+            && actions.ensures((&rows@[i as int],),Err(e)),
+    }
+}
+
+fn read_operation_group<'a,T:'a,R:Fn(&'static str)->Result<&'a Vec<T>,String>,
+    A:Fn(&'a T)->Result<Vec<&'a str>,String>>(key:&'static str,read:&R,actions:&A,
+    initial:OperationNames<'a>) -> (out:Result<OperationNames<'a>,String>)
+    requires read.requires((key,)), forall|row:&'a T| actions.requires((row,)),
+        vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_set_inv(&initial),
+    ensures operation_group(key,*read,*actions,initial.deep_view(),out),
+        out matches Ok(all) ==> vstd::std_specs::btree::btree_set_inv(&all),
+{
+    let rows = read(key)?;
+    assert(read.ensures((key,),Ok(rows)));
+    let ghost start = initial.deep_view();
+    let mut names = initial;
+    for i in 0..rows.len()
+        invariant
+            vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&names),
+            forall|row:&'a T| actions.requires((row,)),
+            read.ensures((key,),Ok(rows)),
+            start == initial.deep_view(),
+            operation_prefix(rows@,i as nat,start,names.deep_view(),*actions),
+    {
+        let values = match actions(&rows[i]) {
+            Ok(v) => v,
+            Err(e) => {
+                assert(actions.ensures((&rows@[i as int],),Err(e)));
+                assert(operation_group(key,*read,*actions,start,Err(e)));
+                return Err(e);
+            },
+        };
+        assert(actions.ensures((&rows@[i as int],),Ok(values)));
+        let ghost prior = names.deep_view();
+        for j in 0..values.len()
+            invariant
+                vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+                vstd::std_specs::btree::btree_set_inv(&names),
+                forall|key:Seq<char>| #[trigger] names.deep_view().contains(key) <==>
+                    prior.contains(key) || exists|k:int| 0 <= k < j && values@[k]@ == key,
+        {
+            names.insert(values[j]);
+        }
+        assert(operation_prefix(rows@,i as nat,start,prior,*actions));
+        assert(operation_union(prior,values,names.deep_view()));
+        assert(operation_prefix(rows@,(i+1) as nat,start,names.deep_view(),*actions));
+    }
+    Ok(names)
+}
+
+/// Never inspect the historical action lists outside adoption. A project error
+/// takes precedence over any script error. Both groups feed the same binding set.
+fn historical_operations<'a,T:'a,R:Fn(&'static str)->Result<&'a Vec<T>,String>,
+    A:Fn(&'a T)->Result<Vec<&'a str>,String>>(adoption:bool,read:R,actions:A)
+    -> (out:Result<Option<OperationNames<'a>>,String>)
+    requires adoption ==> read.requires(("projects",)),
+        adoption ==> read.requires(("scripts",)),
+        adoption ==> forall|row:&'a T| actions.requires((row,)),
+        vstd::laws_cmp::obeys_cmp::<&str>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures if !adoption { out == Ok(None) } else {
+        (out matches Err(e) && operation_group("projects",read,actions,Set::empty(),Err(e))) ||
+        exists|projects:OperationNames<'a>| operation_group("projects",read,actions,Set::empty(),Ok(projects))
+            && match out {
+                Ok(Some(all)) => vstd::std_specs::btree::btree_set_inv(&all)
+                    && operation_group("scripts",read,actions,projects.deep_view(),Ok(all)),
+                Err(e) => operation_group("scripts",read,actions,projects.deep_view(),Err(e)),
+                _ => false,
+            }
+    },
+{
+    if !adoption { return Ok(None); }
+    let empty = OperationNames::new();
+    assert(empty.deep_view() =~= Set::empty());
+    let projects = read_operation_group("projects",&read,&actions,empty)?;
+    let both = read_operation_group("scripts",&read,&actions,projects)?;
+    Ok(Some(both))
+}
+
 /// Retain a historical binding only if the test and every operation existed.
 /// Empty bindings pass this filter and are still subject to normal plan validation.
 fn historical_binding<T>(tests:&std::collections::BTreeMap<String,T>,test:&String,
@@ -3209,6 +3338,27 @@ pub fn filemap_plans(version: Option<u64>, scoped: usize) -> (source: Result<boo
     Ok(true)
 }
 
+/// Collection checks the checkout without admitting a new invocation.
+struct InventoryMode {
+    admit_entry: bool,
+    verify_checkout: bool,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+struct ScopedInvocation<R,C> {
+    mode: &'static str,
+    request: R,
+    config: C,
+    admit_entry: bool,
+}
+
+fn scoped_invocation<R,C>(mode:&InventoryMode, request:R, config:C) -> (out:ScopedInvocation<R,C>)
+    ensures out.mode@ == "scoped-request"@, out.request == request,
+        out.config == config, out.admit_entry == mode.admit_entry,
+{
+    ScopedInvocation { mode: "scoped-request", request, config, admit_entry: mode.admit_entry }
+}
+
 /// Serialize this decision directly as the mode field of ci-transition-v1.
 #[cfg_attr(not(verus_keep_ghost), derive(Serialize), serde(rename_all = "lowercase"))]
 enum TransitionMode<T> {
@@ -3216,11 +3366,11 @@ enum TransitionMode<T> {
     Execute { environment: T },
 }
 
-fn transition_mode<T>(verify_checkout:bool,environment:T) -> (mode:TransitionMode<T>)
-    ensures mode == if verify_checkout {TransitionMode::Execute { environment }}
+fn transition_mode<T>(input:&InventoryMode,environment:T) -> (mode:TransitionMode<T>)
+    ensures mode == if input.verify_checkout {TransitionMode::Execute { environment }}
         else {TransitionMode::Schedule},
 {
-    if verify_checkout {TransitionMode::Execute { environment }}
+    if input.verify_checkout {TransitionMode::Execute { environment }}
     else {TransitionMode::Schedule}
 }
 
@@ -3854,6 +4004,49 @@ pub fn closure_record<T,F:FnOnce()->T>(replay:bool, full:Option<T>, reachable:F)
 {
     if replay { return Ok(reachable()); }
     match full { Some(v) => Ok(v), None => Err("missing full graph closure") }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+struct ForwardRegistration<'a> {
+    base: Option<&'a str>,
+    original_unregistered_files: &'a std::collections::BTreeSet<String>,
+    inventory_only: bool,
+    candidate_inventory_complete: bool,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+struct SelectionRecord<'a,T> {
+    closure: T,
+    #[cfg_attr(not(verus_keep_ghost), serde(skip_serializing_if = "Option::is_none"))]
+    representation: Option<&'static str>,
+    #[cfg_attr(not(verus_keep_ghost), serde(skip_serializing_if = "Option::is_none"))]
+    forward_file_registration: Option<ForwardRegistration<'a>>,
+}
+
+/// Keep the replay tag coupled to the selected evidence. Only a completed
+/// nonempty inventory repair carries the old paths and base.
+fn selection_record<'a,T,F:FnOnce()->T>(replay:bool, full:Option<T>, reachable:F,
+    base:Option<&'a str>, repaired:&'a std::collections::BTreeSet<String>)
+    -> (out:Result<SelectionRecord<'a,T>,&'static str>)
+    requires replay ==> reachable.requires(()),
+        vstd::std_specs::btree::btree_set_inv(repaired),
+    ensures match out {
+        Err(e) => !replay && full.is_none() && e@ == "missing full graph closure"@,
+        Ok(record) => (if replay {
+            reachable.ensures((),record.closure) && record.representation == Some("reachable-graph/v1")
+        } else { full == Some(record.closure) && record.representation.is_none() })
+        && record.forward_file_registration == if repaired@.len() == 0 { None }
+            else { Some(ForwardRegistration { base, original_unregistered_files: repaired,
+                inventory_only: true, candidate_inventory_complete: true }) },
+    },
+{
+    let closure = closure_record(replay, full, reachable)?;
+    let representation = if replay { Some("reachable-graph/v1") } else { None };
+    let forward_file_registration = if repaired.is_empty() { None } else {
+        Some(ForwardRegistration { base, original_unregistered_files: repaired,
+            inventory_only: true, candidate_inventory_complete: true })
+    };
+    Ok(SelectionRecord { closure, representation, forward_file_registration })
 }
 
 pub fn require_facts(configured: bool, bound: bool) -> (verify: Result<bool,&'static str>)

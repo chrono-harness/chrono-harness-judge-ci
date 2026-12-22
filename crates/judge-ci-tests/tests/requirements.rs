@@ -1324,6 +1324,7 @@ mod scoped_chain {
     #[derive(Debug, PartialEq, Eq, Clone, Copy)]
     enum Case {
         Repair,
+        RepairReplay,
         EditedFile,
         EditedShard,
         DuplicateEdge,
@@ -1360,6 +1361,8 @@ mod scoped_chain {
         FirstProjects,
         FirstBadProjects,
         HistoricEdges,
+        HistoricBrokenProject,
+        HistoricBrokenScript,
         HistoricProjectsOnly,
         WrongAdoption,
     }
@@ -1399,6 +1402,7 @@ mod scoped_chain {
         let repair = matches!(
             case,
             Repair
+                | RepairReplay
                 | EditedFile
                 | EditedShard
                 | DuplicateEdge
@@ -1412,7 +1416,12 @@ mod scoped_chain {
         let projects_blob = matches!(case, FirstProjects | FirstBadProjects);
         let historical = matches!(
             case,
-            HistoricEdges | HistoricProjectsOnly | WrongAdoption | AdoptAssignments
+            HistoricEdges
+                | HistoricBrokenProject
+                | HistoricBrokenScript
+                | HistoricProjectsOnly
+                | WrongAdoption
+                | AdoptAssignments
         );
         let invalid_base =
             matches!(case, DuplicateTool | BadAction) || (historical && case != AdoptAssignments);
@@ -1433,6 +1442,9 @@ mod scoped_chain {
                 "units":{"ci":{"tests":[TEST,"test:tool","test:stable"],"report_path":".chrono-harness/state/ci"}},
                 "shared_operations":{}}
         });
+        if case == RepairReplay {
+            profile["policy"]["selection_evidence"] = json!("reachable-graph/v1");
+        }
         if first || historical {
             profile["policy"]["adoption_base"] = json!(base);
         }
@@ -1507,6 +1519,18 @@ mod scoped_chain {
         }
         let mut old_projects = projects.clone();
         match case {
+            HistoricBrokenProject => {
+                // A bad operation in the second project precedes the missing scripts array.
+                old_projects["projects"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":"extra","actions":{"bad":{"operation":false}}}));
+                old_projects.as_object_mut().unwrap().remove("scripts");
+            }
+            HistoricBrokenScript => {
+                old_projects["scripts"] = json!([{"id":"early","actions":{}},
+                    {"id":"broken"},{"id":"later","actions":{"bad":{}}}]);
+            }
             AdoptAssignments => {
                 old_projects["projects"][0]["actions"]
                     .as_object_mut()
@@ -1567,7 +1591,10 @@ mod scoped_chain {
             map.as_object_mut().unwrap().remove("execution_plans");
         }
         let mut old_map = map.clone();
-        if matches!(case, HistoricEdges | AdoptAssignments) {
+        if matches!(
+            case,
+            HistoricEdges | HistoricBrokenProject | HistoricBrokenScript | AdoptAssignments
+        ) {
             old_map["files"]
                 .as_array_mut()
                 .unwrap()
@@ -1984,7 +2011,7 @@ mod scoped_chain {
                     }
                     "closure-v1" => {
                         assert_eq!(cmd.program, "filemap");
-                        assert_eq!(input["reachable_only"], false);
+                        assert_eq!(input["reachable_only"], case == RepairReplay);
                         let seeds = input["seeds"]
                             .as_array()
                             .unwrap()
@@ -2239,7 +2266,12 @@ mod scoped_chain {
             DuplicateTool | FirstBadProjects | HistoricProjectsOnly | WrongAdoption
         ) {
             0
-        } else if first || matches!(case, BadAction | HistoricEdges) {
+        } else if first
+            || matches!(
+                case,
+                BadAction | HistoricEdges | HistoricBrokenProject | HistoricBrokenScript
+            )
+        {
             1
         } else {
             2
@@ -2295,6 +2327,8 @@ mod scoped_chain {
     #[test]
     fn repaired_shard_supplies_only_the_candidate_edge_and_preserves_history() {
         let i = run(Case::Repair).unwrap();
+        assert!(i.selection_explanation.get("representation").is_none());
+        assert_eq!(i.selection_explanation["closure"], json!({"fixed":true}));
         assert_eq!(json!(i.paths), json!([SHARD]));
         assert_eq!(json!(i.global_selected), json!([TEST]));
         assert_eq!(
@@ -2304,6 +2338,26 @@ mod scoped_chain {
         assert_eq!(i.selection_explanation["extra_selections"], json!({}));
         assert_eq!(json!(i.environment), json!({"A":"local","B":"fixed"}));
         assert_eq!(i.environment_policy["values"], json!(i.environment));
+    }
+
+    #[test]
+    fn replayed_repair_preserves_the_original_gap_and_uses_reachable_evidence() {
+        let i = run(Case::RepairReplay).unwrap();
+        assert_eq!(json!(i.global_selected), json!([TEST]));
+        let evidence = i.selection_explanation;
+        assert_eq!(evidence["representation"], "reachable-graph/v1");
+        assert_eq!(
+            evidence["closure"],
+            json!({"schema":"chrono-ci-reachability/v1",
+            "reached":["file:src/app.rs"],"selected_tests":[TEST]})
+        );
+        assert_eq!(
+            evidence["forward_file_registration"],
+            json!({
+                "base":"a".repeat(40),"original_unregistered_files":[FILE],
+                "inventory_only":true,"candidate_inventory_complete":true
+            })
+        );
     }
 
     #[test]
@@ -2365,6 +2419,18 @@ mod scoped_chain {
     #[test]
     fn collection_executes_with_the_checked_environment_and_only_affected_owners() {
         let collected = run(Case::Collection).unwrap();
+        assert!(
+            collected
+                .selection_explanation
+                .get("forward_file_registration")
+                .is_none()
+        );
+        assert!(
+            collected
+                .selection_explanation
+                .get("representation")
+                .is_none()
+        );
         assert_eq!(json!(collected.global_selected), json!([TEST]));
         assert_eq!(
             json!(collected.environment),
@@ -2414,6 +2480,11 @@ mod scoped_chain {
     #[test]
     fn adopting_a_profile_preserves_historical_registration_failures() {
         for (case, expected) in [
+            (
+                Case::HistoricBrokenProject,
+                "missing/string field operation",
+            ),
+            (Case::HistoricBrokenScript, "actions missing"),
             (
                 Case::WrongAdoption,
                 "base profile absent; explicit exact adoption_base required",
