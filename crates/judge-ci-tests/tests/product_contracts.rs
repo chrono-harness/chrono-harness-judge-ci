@@ -66,6 +66,8 @@ mod publication {
     const UNIT: &str = ".chrono-harness/state/ci";
     const MANIFEST: &str = ".chrono-harness/state/manifest";
     const ORIGINAL: &str = ".chrono-harness/state/retained-report";
+    const EVIDENCE: &str = "test:host-bootstrap-native-tests";
+    const RUN: &str = "test.host-bootstrap-native-tests";
 
     fn hash(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -162,6 +164,57 @@ mod publication {
             self.request["config_sha256"] = json!(hash(&raw));
         }
 
+        fn adopt_startup(&mut self) {
+            let mut startup: Value =
+                serde_json::from_str(include_str!("fixtures/startup.json")).unwrap();
+            let settings = &startup[".chrono-harness/git/macos-27.json"];
+            let mut config = self.data["documents"]["config"].clone();
+            config["tools"]
+                .as_array_mut()
+                .unwrap()
+                .extend(settings["tools"].as_array().unwrap().iter().cloned());
+            config["canonical_check"] = settings["canonical_check"].clone();
+            config["execution_units"]["units"]["runner"] =
+                json!({"tests":[EVIDENCE],"report_path":".chrono-harness/state/runner"});
+            self.policy("units", config["execution_units"]["units"].clone());
+            self.policy(
+                "causal_consumption",
+                startup[".chrono-harness/ci/check.json"]["policy"]["causal_consumption"].clone(),
+            );
+            self.data["documents"]["config"] = config;
+            startup[".chrono-harness/ci/bootstrap-unit.json"]["projects"] = json!("projects");
+            startup["startup_execution"]["methods"]["Ok"][RUN][0] =
+                json!({"owner":"project:app","tool":"compiler","argv":[RUN]});
+            startup["startup_execution"]["owners"]["Ok"][EVIDENCE] = json!(["project:app"]);
+            let mut method = json!({"operation":RUN,"tool":"compiler","argv":[RUN]});
+            self.data["documents"]["projects"]["projects"][0]["actions"][RUN] = method.clone();
+            method["owner"] = json!("project:app");
+            self.data["methods"][RUN] = json!([method]);
+            let plan = json!({"operations":[RUN],"timeout_seconds":4,"output_limit_bytes":512});
+            self.data["runner_order"] = json!({"selected":{(EVIDENCE):plan},
+                "operations":[{"method":method,"timeout_seconds":4,"output_limit_bytes":512,"predecessors":[]}]});
+            let map = &mut self.data["documents"]["map"];
+            map["execution_plans"][EVIDENCE] = plan;
+            let registry = &startup[".chrono-harness/FILEMAP.json"];
+            for path in registry["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["path"].as_str().unwrap())
+                .chain(["effective"])
+            {
+                map["files"].as_array_mut().unwrap().push(json!({"path":path,"owner":"app","surface":"product","cost":"unknown","edges":[]}));
+            }
+            let mut scheduling = registry["execution_scheduling"].clone();
+            scheduling["max_running"] = json!(2);
+            scheduling["resources"] = json!([]);
+            for claim in scheduling["claims"].as_object_mut().unwrap().values_mut() {
+                claim["resources"] = json!([]);
+            }
+            map["execution_scheduling"] = scheduling;
+            self.data["startup"] = startup;
+        }
+
         fn launch(
             &self,
             args: &[&str],
@@ -237,6 +290,10 @@ mod publication {
             stdout: &[u8],
             fault: &str,
         ) -> (Value, Vec<String>) {
+            self.aggregate(vec![self.save_report(response, stdout, fault)], fault)
+        }
+
+        fn save_report(&self, response: &Value, stdout: &[u8], fault: &str) -> Value {
             // The transport double keeps the actual response and exact typed request bytes.
             let typed: Request = serde_json::from_value(self.request.clone()).unwrap();
             let exe = self.root.join("tools/judge");
@@ -261,9 +318,17 @@ mod publication {
                 fs::write(self.root.join(ORIGINAL), saved).unwrap();
             }
             let bytes = serde_json::to_vec(&report).unwrap();
-            fs::write(self.root.join(UNIT), &bytes).unwrap();
-            let manifest = json!({"schema":"chrono-ci-collection/v1","reports":[{
-                "unit":"ci","path":UNIT,"runner_sha256":"b".repeat(64),"judge_sha256":"c".repeat(64),"sha256":hash(&bytes)}]});
+            let unit = self.request["scope"]["unit"].as_str().unwrap();
+            let path =
+                self.data["documents"]["config"]["execution_units"]["units"][unit]["report_path"]
+                    .as_str()
+                    .unwrap();
+            fs::write(self.root.join(path), &bytes).unwrap();
+            json!({"unit":unit,"path":path,"runner_sha256":"b".repeat(64),"judge_sha256":"c".repeat(64),"sha256":hash(&bytes)})
+        }
+
+        fn aggregate(&self, reports: Vec<Value>, fault: &str) -> (Value, Vec<String>) {
+            let manifest = json!({"schema":"chrono-ci-collection/v1","reports":reports});
             fs::write(self.root.join(MANIFEST), manifest.to_string()).unwrap();
             let mut request = self.request.clone();
             request.as_object_mut().unwrap().remove("observations");
@@ -282,6 +347,192 @@ mod publication {
 
     fn count(calls: &[String], name: &str) -> usize {
         calls.iter().filter(|x| *x == name).count()
+    }
+
+    #[test]
+    fn retired_tests_append_only_selected_replacement_failures_in_order() {
+        let mut f = Fixture::new("retired");
+        let mut map = f.data["documents"]["map"].clone();
+        let mut profile: Value =
+            serde_json::from_slice(&fs::read(f.root.join("profile")).unwrap()).unwrap();
+        for name in ["test:alpha", "test:beta", "test:gamma"] {
+            map["execution_plans"][name] = map["execution_plans"]["test:app"].clone();
+            profile["policy"]["units"]["ci"]["tests"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(name));
+        }
+        f.data["history"] = json!({"map":map,"profile":profile});
+        let (unit, calls) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{calls:?} {unit}");
+        assert_eq!(
+            unit["evidence"]["removed"],
+            json!({"test:alpha":"test:app","test:beta":null,"test:gamma":"test:app"})
+        );
+        assert_eq!(
+            unit["evidence"]["retirement_context"],
+            json!({"test:alpha":"A","test:beta":"B","test:gamma":"C"})
+        );
+        assert_eq!(unit["evidence"]["selected"], json!(["test:app"]));
+        assert_eq!(unit["results"].as_array().unwrap().len(), 3);
+        let (success, calls) = f.collect(&unit, "");
+        assert_eq!(success["status"], "passed", "{success} {calls:?}");
+        assert_eq!(count(&calls, "expand-record"), 2);
+
+        let (failed, calls) = f.judge(&f.request, "replacement-failed");
+        assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+        let rows = failed["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{failed}");
+        assert_eq!(&rows[..3], unit["results"].as_array().unwrap());
+        for (row, old) in rows[3..].iter().zip(["test:alpha", "test:gamma"]) {
+            assert_eq!(
+                row,
+                &json!({"id":format!("replacement:{old}"),"status":"failed",
+                "cause":"required replacement did not execute successfully","exit_code":null})
+            );
+        }
+        let (denied, calls) = f.collect(&failed, "");
+        assert_eq!(denied["status"], "failed");
+        assert_eq!(
+            denied["evidence"]["reports"][0]["status"],
+            "failed-original-retained"
+        );
+        assert!(
+            denied["results"][1]["cause"]
+                .as_str()
+                .unwrap()
+                .starts_with("replacement:test:alpha | ")
+        );
+        assert_eq!(count(&calls, "expand-record"), 0);
+        let (missing, calls) = f.judge(&f.request, "missing-test");
+        assert_eq!(missing["status"], "failed");
+        assert!(
+            missing["results"]
+                .to_string()
+                .contains("projects returned a different plan or test selection"),
+            "{missing}"
+        );
+        assert_eq!(count(&calls, "compact-process"), 0);
+        f.finish();
+    }
+
+    #[test]
+    fn affected_startup_reaches_both_units_and_collection_replays_their_originals() {
+        let mut f = Fixture::new("affected-startup");
+        f.adopt_startup();
+        let mut reports = vec![];
+        for (unit, own, other, operations) in [
+            ("ci", "test:app", EVIDENCE, json!(["build", "check"])),
+            ("runner", EVIDENCE, "test:app", json!([RUN])),
+        ] {
+            f.request["scope"]["unit"] = json!(unit);
+            let (out, calls) = f.cli("", 0);
+            let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let e = &response["evidence"];
+            assert_eq!(response["status"], "passed");
+            assert_eq!(
+                e["selection_explanation"]["causal_consumption"],
+                json!({"checked":["runner-startup"],"historical":[],"required_tests":[EVIDENCE]})
+            );
+            assert_eq!(e["global_selected"], json!(["test:app", EVIDENCE]));
+            assert_eq!(e["required_units"], json!(["ci", "runner"]));
+            assert_eq!(e["selected"], json!([own]));
+            assert_eq!(e["assigned_elsewhere"], json!([other]));
+            assert_eq!(e["operations"], operations);
+            for side in ["base", "candidate"] {
+                assert_eq!(
+                    count(
+                        &calls,
+                        &format!("{side}:.chrono-harness/ci/bootstrap-core.json")
+                    ),
+                    1
+                );
+            }
+            assert_eq!(count(&calls, "source-evidence"), 1);
+            assert_eq!(count(&calls, "execute-plan-v1"), 1);
+            reports.push(f.save_report(&response, &out.stdout, ""));
+        }
+        let (result, calls) = f.aggregate(reports.clone(), "");
+        assert_eq!(result["status"], "passed", "{calls:?} {result}");
+        let e = &result["evidence"];
+        assert_eq!(
+            e["collection_limits"],
+            json!({"manifest_bytes":67108864,"report_bytes":67108864})
+        );
+        assert_eq!(e["reports"].as_array().unwrap().len(), 2);
+        for (i, original) in reports.iter().enumerate() {
+            let row = &e["reports"][i];
+            assert_eq!(row["status"], "verified");
+            assert_eq!(row["unit"], original["unit"]);
+            assert_eq!(row["sha256"], original["sha256"]);
+        }
+        assert_eq!(count(&calls, "source-evidence"), 1);
+        assert_eq!(count(&calls, "expand-record"), 3);
+        assert_eq!(count(&calls, "check-plan-receipts-v1"), 2);
+        reports[1]["sha256"] = json!(hash(&[]));
+        let (rejected, calls) = f.aggregate(reports, "");
+        assert_eq!(rejected["status"], "failed");
+        assert!(
+            rejected["results"]
+                .to_string()
+                .contains("unit report digest mismatch: runner")
+        );
+        let failure = &rejected["evidence"]["collection_failure"];
+        assert_eq!(failure["reports"], json!([e["reports"][0]]));
+        assert_eq!(failure["unverified_units"], json!(["runner"]));
+        assert_eq!(failure["rejected_report"]["unit"], "runner");
+        assert_eq!(count(&calls, "expand-record"), 2);
+        for (tests, expected) in [
+            (json!([]), "missing current unit check"),
+            (
+                json!([EVIDENCE, "test:gone", null]),
+                "dangling check test test:gone",
+            ),
+            (
+                json!([EVIDENCE, null, "test:gone"]),
+                "expected nonempty string",
+            ),
+        ] {
+            f.data["startup"][".chrono-harness/ci/check.json"]["policy"]["units"]["runner"]["tests"] =
+                tests;
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed");
+            assert!(failed["results"].to_string().contains(expected), "{failed}");
+            assert_eq!(count(&calls, "source-plan-v1"), 0);
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn unit_checks_stop_at_the_first_bad_declaration_before_prefix_conflicts() {
+        let mut f = Fixture::new("units");
+        for (id, path, expected) in [
+            ("x bad", "outside", "invalid CI unit ID"),
+            ("x", "outside", "must reside in .chrono-harness/state/"),
+            ("x", UNIT, "CI unit report collision"),
+            (
+                "x",
+                ".chrono-harness/state/separate",
+                "CI report paths overlap",
+            ),
+        ] {
+            f.policy(
+                "units",
+                json!({"a":{"tests":["test:a"],"report_path":UNIT},
+                "b":{"tests":["test:b"],"report_path":format!("{UNIT}/nested")},
+                (id):{"tests":["test:x"],"report_path":path}}),
+            );
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{calls:?} {failed}"
+            );
+            assert_eq!(count(&calls, "tree-entries"), 0);
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        }
+        f.finish();
     }
 
     #[test]

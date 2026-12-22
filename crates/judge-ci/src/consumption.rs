@@ -333,7 +333,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1cf454d4f65ff5de499a02a5b67790501f2dc95ab8a2190b68e5042996121b99 Pass native JSON fields, owner claim counts and installation lookups to installed_tool and canonical_runner after checking startup and preparation commands.
+// verus-boundary d221eda057d220c487d942a78eea76392c54733714a40aae4dfb1d25fca7ea01 Decode native startup commands, claims and installed paths for installed_tool and canonical_runner, then check current_unit_tests against the plans before evidence_binding.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -565,23 +565,25 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     if s.config["canonical_check"]["profile"] != check_path {
         return Err("current check profile mismatch".into());
     }
-    if check["policy"]["units"][unit]["tests"]
+    let tests: Vec<_> = check["policy"]["units"][unit]["tests"]
         .as_array()
-        .is_none_or(|tests| tests.is_empty())
-    {
-        return Err("missing current unit check".into());
-    }
-    for test in check["policy"]["units"][unit]["tests"].as_array().unwrap() {
-        let test = nonempty(test)?;
-        if !declarations
+        .into_iter()
+        .flatten()
+        .map(Value::as_str)
+        .collect();
+    current_unit_tests(&tests, |test| {
+        declarations
             .plans
             .as_ref()
-            .map_err(Clone::clone)?
-            .contains_key(test)
-        {
-            return Err(format!("dangling check test {test}"));
-        }
-    }
+            .map_err(Clone::clone)
+            .map(|plans| plans.contains_key(test))
+    })
+    .map_err(|issue| match issue {
+        TestIssue::Missing => "missing current unit check".to_owned(),
+        TestIssue::Name => "expected nonempty string".to_owned(),
+        TestIssue::Lookup(error) => error,
+        TestIssue::Dangling(test) => format!("dangling check test {test}"),
+    })?;
     let evidence = method(&c.evidence.operation)?;
     let bindings = declarations.owners.as_ref().map_err(Clone::clone)?;
     if !evidence_binding(
@@ -720,6 +722,56 @@ use super::verified_text::equal_text;
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 verus! {
+enum TestIssue<'a> { Missing, Name, Lookup(String), Dangling(&'a str) }
+
+#[verifier::prophetic]
+spec fn test_link<'a,F:Fn(&'a str)->Result<bool,String>>(
+    name:Option<&'a str>, lookup:&F, issue:Option<TestIssue<'a>>,
+) -> bool {
+    match name {
+        Some(s) if s@ != ""@ => match issue {
+            None => lookup.ensures((s,),Ok(true)),
+            Some(TestIssue::Lookup(e)) => lookup.ensures((s,),Err(e)),
+            Some(TestIssue::Dangling(t)) => t == s && lookup.ensures((s,),Ok(false)),
+            _ => false,
+        },
+        _ => issue == Some(TestIssue::Name),
+    }
+}
+
+/// A current startup consumer must name at least one test. Preserve the first
+/// bad name, unavailable declaration or missing plan before checking evidence.
+fn current_unit_tests<'a,F:Fn(&'a str)->Result<bool,String>>(
+    tests:&[Option<&'a str>], lookup:F,
+) -> (out:Result<(),TestIssue<'a>>)
+    requires forall|s:&str| lookup.requires((s,)),
+    ensures if tests.len() == 0 { out == Err(TestIssue::Missing) } else { match out {
+        Ok(()) => forall|i:int| 0 <= i < tests.len() ==> test_link(tests@[i],&lookup,None),
+        Err(e) => exists|i:int| 0 <= i < tests.len() && test_link(tests@[i],&lookup,Some(e))
+            && forall|j:int| 0 <= j < i ==> test_link(tests@[j],&lookup,None),
+    } },
+{
+    if tests.len() == 0 { return Err(TestIssue::Missing); }
+    for i in 0..tests.len()
+        invariant tests.len() > 0, forall|s:&str| lookup.requires((s,)),
+            forall|j:int| 0 <= j < i ==> test_link(tests@[j],&lookup,None),
+    {
+        let issue = match tests[i] {
+            Some(s) => if equal_text(s,"") { Some(TestIssue::Name) } else {
+                match lookup(s) {
+                    Ok(true) => None,
+                    Ok(false) => Some(TestIssue::Dangling(s)),
+                    Err(e) => Some(TestIssue::Lookup(e)),
+                }
+            },
+            _ => Some(TestIssue::Name),
+        };
+        assert(test_link(tests@[i as int],&lookup,issue));
+        if let Some(e) = issue { return Err(e); }
+    }
+    Ok(())
+}
+
 /// Read the candidate only after the optional historical endpoint is available.
 fn load_endpoints<'a,T,E,F:Fn(&'a str)->Result<T,E>>(base:Option<&'a str>, candidate:&'a str, load:F)
     -> (out:Result<(Option<T>,T),E>)
