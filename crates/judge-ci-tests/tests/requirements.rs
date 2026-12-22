@@ -1326,7 +1326,10 @@ mod scoped_chain {
         EditedFile,
         EditedShard,
         DuplicateEdge,
+        DuplicateTool,
+        BadAction,
         ChangedTools,
+        Environment,
         Blocked,
         ScheduleError,
         BadInvocation,
@@ -1341,7 +1344,8 @@ mod scoped_chain {
         let first = case == First;
         let transition = matches!(case, ChangedTools | Blocked | ScheduleError);
         let execute = case != ChangedTools;
-        let repair = !first && !transition;
+        let repair = !first && !transition && case != Environment;
+        let invalid_base = matches!(case, DuplicateTool | BadAction);
         let base = "a".repeat(40);
         let head = "b".repeat(40);
         let root = std::env::temp_dir().join(format!("judge-ci-{:?}-{}", case, std::process::id()));
@@ -1363,6 +1367,16 @@ mod scoped_chain {
             profile["policy"]["adoption_base"] = json!(base);
         }
         let bytes = serde_json::to_vec(&profile).unwrap();
+        let mut old_profile = profile.clone();
+        if transition {
+            old_profile["policy"]["units"]["ci"]["tests"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("test:old"));
+        } else if case == Environment {
+            old_profile["policy"]["environment"]["A"] = json!("previous");
+        }
+        let old_bytes = serde_json::to_vec(&old_profile).unwrap();
         fs::write(root.join(PROFILE), &bytes).unwrap();
         let request:Request = serde_json::from_value(json!({
             "protocol":"chrono-ci-judge/v1","request_id":"ci","host_root":root,
@@ -1370,9 +1384,14 @@ mod scoped_chain {
         })).unwrap();
 
         let operation = |id: &str, tool: &str| json!({"operation":id,"tool":tool,"argv":[id]});
-        let projects = json!({"schema_version":2,"owners":["app"],"projects":[{"id":"app",
+        let mut projects = json!({"schema_version":2,"owners":["app"],"projects":[{"id":"app",
             "actions":{"check":operation("build","rust"),"lint":operation("lint","fmt"),
-                "unchanged":operation("docs","text"),"old":operation("old","rust")}}],"scripts":[]});
+                "unchanged":operation("docs","text"),"old":operation("old","fmt")}}],"scripts":[]});
+        if case == BadAction {
+            // A missing tool must win over a malformed argument on the same action.
+            projects["projects"][0]["actions"]["check"]["tool"] = json!("missing");
+            projects["projects"][0]["actions"]["check"]["argv"] = json!(["bad\0argument"]);
+        }
         let plan =
             |id: &str| json!({"operations":[id],"timeout_seconds":4,"output_limit_bytes":512});
         let files = [MAP, SHARD, CONFIG, PROJECTS, PROFILE, "judges", FILE];
@@ -1412,6 +1431,8 @@ mod scoped_chain {
         let mut old_config = config.clone();
         if transition {
             old_config["tools"][4]["program"] = json!("fmt-old");
+        } else if case == DuplicateTool {
+            old_config["tools"][5]["id"] = json!("fmt");
         }
         let docs = |cfg: &Value, fm: &Value, part: &Value| {
             json!({
@@ -1428,6 +1449,7 @@ mod scoped_chain {
                 }
                 let touched = (repair && path == SHARD)
                     || (case == EditedFile && path == FILE)
+                    || (path == PROFILE && old_profile != profile)
                     || (transition && matches!(path, MAP | CONFIG));
                 tree[path] = json!({"mode":"100644","kind":"blob","oid":if candidate && touched {&head} else {&base}});
             }
@@ -1472,14 +1494,16 @@ mod scoped_chain {
         );
         frame(view("base"), tree(false));
         if !first {
-            frame(blob(&base, PROFILE), json!(bytes));
+            frame(blob(&base, PROFILE), json!(old_bytes));
             frame(
                 registry("base"),
                 json!({"effective_path":CONFIG,"values":before}),
             );
         }
-        frame(view("candidate"), tree(true));
-        if repair && !matches!(case, EditedFile | DuplicateEdge) {
+        if !invalid_base {
+            frame(view("candidate"), tree(true));
+        }
+        if repair && !invalid_base && !matches!(case, EditedFile | DuplicateEdge) {
             frame(
                 blob(&base, SHARD),
                 json!(serde_json::to_vec(&old_shard).unwrap()),
@@ -1489,13 +1513,14 @@ mod scoped_chain {
                 json!(serde_json::to_vec(&shard).unwrap()),
             );
         }
-        let reached_selection = !matches!(
-            case,
-            EditedFile | EditedShard | DuplicateEdge | ScheduleError
-        );
+        let reached_selection = !invalid_base
+            && !matches!(
+                case,
+                EditedFile | EditedShard | DuplicateEdge | ScheduleError
+            );
         if reached_selection {
             if !first {
-                frame(blob(&base, PROFILE), json!(bytes));
+                frame(blob(&base, PROFILE), json!(old_bytes));
             }
             frame(blob(&head, PROFILE), json!(bytes));
             if !first && case != BadInvocation {
@@ -1510,7 +1535,7 @@ mod scoped_chain {
         let mut sent = Vec::new();
         let writer = RefCell::new(Some(&mut sent));
         let calls = std::sync::Mutex::new(Vec::<String>::new());
-        let selected = if first {
+        let selected = if first || case == Environment {
             vec![TEST, "test:stable", "test:tool"]
         } else if transition {
             vec![TEST, "test:tool"]
@@ -1578,14 +1603,22 @@ mod scoped_chain {
                         assert_eq!(input["projects_path"], PROJECTS);
                         assert_eq!(input["config_path"], PROFILE);
                         let docs = &input["documents"];
-                        assert_eq!(docs[PROFILE], profile);
+                        let before = !first
+                            && calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|s| *s == "filemap-view-v1")
+                                .count()
+                                == 1;
+                        assert_eq!(&docs[PROFILE], if before { &old_profile } else { &profile });
                         assert_eq!(docs[PROJECTS], projects);
                         let mut fm = docs[MAP].clone();
                         fm["files"]
                             .as_array_mut()
                             .unwrap()
                             .extend(docs[SHARD]["files"].as_array().unwrap().clone());
-                        json!({"projects":projects,"filemap":fm,"config":profile})
+                        json!({"projects":projects,"filemap":fm,"config":docs[PROFILE]})
                     }
                     "scoped-execution-v1" => {
                         let mut bindings = json!({});
@@ -1598,9 +1631,14 @@ mod scoped_chain {
                     }
                     "check-unit-assignments-v1" => {
                         assert!(cmd.program.ends_with("/routes"));
+                        let endpoint = if input["plans"].get("test:old").is_some() {
+                            &old_profile
+                        } else {
+                            &profile
+                        };
                         assert_eq!(
                             input["execution_units"]["units"],
-                            profile["policy"]["units"]
+                            endpoint["policy"]["units"]
                         );
                         assert_eq!(input["plans"][TEST], plan("build"));
                         Value::Null
@@ -1636,9 +1674,13 @@ mod scoped_chain {
                                 seeds,
                                 [
                                     "file:.chrono-harness/FILEMAP.json",
-                                    "file:.chrono-harness/config.json"
+                                    "file:.chrono-harness/config.json",
+                                    "file:profile"
                                 ]
                             );
+                            assert_eq!(input["base"], input["candidate"]);
+                        } else if case == Environment {
+                            assert_eq!(seeds, ["file:profile"]);
                             assert_eq!(input["base"], input["candidate"]);
                         } else {
                             assert_eq!(seeds.len(), files.len());
@@ -1647,7 +1689,7 @@ mod scoped_chain {
                             input["candidate"],
                             json!([{"from":"file:src/app.rs","kind":"test-execution","to":TEST}])
                         );
-                        let hits = if transition {
+                        let hits = if transition || case == Environment {
                             json!([])
                         } else if first {
                             json!(selected)
@@ -1674,6 +1716,8 @@ mod scoped_chain {
                         assert_eq!(input["documents"][1][SHARD], shard);
                         assert_eq!(input["documents"][0][CONFIG], old_config);
                         assert_eq!(input["documents"][1][CONFIG], config);
+                        assert_eq!(input["documents"][0][PROFILE], old_profile);
+                        assert_eq!(input["documents"][1][PROFILE], profile);
                         if execute {
                             assert_eq!(
                                 input["mode"],
@@ -1787,10 +1831,17 @@ mod scoped_chain {
         if execute {
             anticipated.push("index");
         }
-        for _ in 0..if first { 1 } else { 2 } {
+        let snapshots = if case == DuplicateTool {
+            0
+        } else if first || case == BadAction {
+            1
+        } else {
+            2
+        };
+        for _ in 0..snapshots {
             anticipated.extend(["filemap-view-v1", "scoped-execution-v1"]);
         }
-        if !matches!(case, EditedFile | EditedShard | DuplicateEdge) {
+        if !invalid_base && !matches!(case, EditedFile | EditedShard | DuplicateEdge) {
             anticipated.extend(vec!["check-unit-assignments-v1"; if first { 1 } else { 2 }]);
             if transition {
                 anticipated.push("scheduling-tests-v1");
@@ -1849,14 +1900,31 @@ mod scoped_chain {
         let extras = &i.selection_explanation["extra_selections"];
         assert_eq!(extras["test:tool"], json!(["changed bound tool: fmt"]));
         assert!(extras.get("test:stable").is_none());
-        assert!(
-            extras["test:old"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("changed execution scheduling declaration"))
-        );
+        let old = extras["test:old"].as_array().unwrap();
+        for reason in [
+            "changed execution scheduling declaration",
+            "changed unit assignment: ci",
+            "changed bound tool: fmt",
+        ] {
+            assert!(old.contains(&json!(reason)), "{old:?}");
+        }
         let blocked = run(Case::Blocked).unwrap();
         assert_eq!(blocked.blocked, ["affected binding removed: test:absent"]);
+    }
+
+    #[test]
+    fn environment_change_alone_selects_every_binding_and_passes_the_effective_values() {
+        let i = run(Case::Environment).unwrap();
+        assert_eq!(json!(i.paths), json!([PROFILE]));
+        let tests = [TEST, "test:stable", "test:tool"];
+        assert_eq!(json!(i.global_selected), json!(tests));
+        for name in tests {
+            assert_eq!(
+                i.selection_explanation["extra_selections"][name],
+                json!(["changed environment"])
+            );
+        }
+        assert_eq!(json!(i.environment), json!({"A":"local","B":"fixed"}));
     }
 
     #[test]
@@ -1877,6 +1945,8 @@ mod scoped_chain {
         for (case, expected) in [
             (EditedFile, "non-FILEMAP bytes or file mode changed"),
             (EditedShard, "non-file FILEMAP declaration changed"),
+            (DuplicateTool, "duplicate registered tool fmt"),
+            (BadAction, "unknown tool missing"),
             (
                 DuplicateEdge,
                 "duplicate edge file:src/app.rs -> test:check",
