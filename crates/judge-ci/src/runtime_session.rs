@@ -58,7 +58,7 @@ impl Session {
     pub(crate) fn selected_config(root: &Path, path: &str) -> Result<Value, String> {
         Self::one(root, "selected-host-config-v1", &path)
     }
-    // verus-boundary cd2f47b033fdc68b8a5b62cbe5c8c2712e3ce054919be088631edc57ce5b1ce3 Write a serialized request while draining the subprocess output and joining its input writer.
+    // verus-boundary 8d9222b8b1bac2f20a69e91eccf708bb07c0f21c27620e83aef3d1cf4277af3b Wait for the runner and join its input writer before applying one_reply to native stderr and strict stdout decoding.
     pub fn one<T: DeserializeOwned>(
         root: &Path,
         operation: &str,
@@ -82,23 +82,26 @@ impl Session {
                 stdin.write_all(&encoded)
             });
             let output = child.wait_with_output().map_err(|e| e.to_string());
-            Ok::<_, String>((
-                writer.join().map_err(|_| "runner input writer panicked")?,
-                output?,
-            ))
-        })?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim_end().into());
-        }
-        sent.map_err(|e| e.to_string())?;
-        crate::codec::decode(&output.stdout)
+            let sent = writer
+                .join()
+                .map_err(|_| "runner input writer panicked".to_string())
+                .map(|result| result.map_err(|e| e.to_string()));
+            (sent, output.map(|value| (value.status.success(), value)))
+        });
+        one_reply(
+            sent,
+            output,
+            |out| String::from_utf8_lossy(&out.stderr).trim_end().into(),
+            |out| crate::codec::decode(&out.stdout),
+        )
     }
 
-    // verus-boundary 16b12aca3119654629e77bc3c9f76e80b58d0665bf18fb6b5a67ca1e9b80c549 Send a JSON frame on the session socket and decode the resulting reply.
+    // verus-boundary a31dbbc992354068d63d842d1c708006f8babee4b61fa6abc3982047b0aec91a Supply native session frame writes and response reads to after_success.
     pub fn call<T: DeserializeOwned>(&mut self, command: Value) -> Result<T, String> {
         let input = self.socket.as_mut().ok_or("closed runner session")?;
-        originals::write_frame(input, &command)?;
-        originals::response::<Result<T, String>>(&mut self.output)?
+        crate::collect::after_success(originals::write_frame(input, &command), || {
+            originals::response::<Result<T, String>>(&mut self.output)?
+        })
     }
 
     // verus-boundary 14386feca1705a18c532ef18e9a13d6636875742ca2aa7573f20e44cd41c3eec Use the live session socket to serve original-byte requests through transfer.
@@ -138,6 +141,32 @@ impl Drop for Session {
 
 use vstd::prelude::*;
 verus! {
+/// Joining the writer and waiting for the process precede any interpretation of its reply.
+pub fn one_reply<O,T,F:FnOnce(&O)->String,D:FnOnce(&O)->Result<T,String>>(
+    writer:Result<Result<(),String>,String>, process:Result<(bool,O),String>,
+    failure:F, decode:D,
+) -> (out:Result<T,String>)
+    requires forall|o:&O| writer is Ok && process == Ok((false,*o)) ==> failure.requires((o,)),
+        forall|o:&O| writer == Ok(Ok(())) && process == Ok((true,*o)) ==> decode.requires((o,)),
+    ensures match writer {
+        Err(e) => out == Err(e),
+        Ok(sent) => match process {
+            Err(e) => out == Err(e),
+            Ok((false,o)) => out matches Err(e) && failure.ensures((&o,),e),
+            Ok((true,o)) => match sent {
+                Err(e) => out == Err(e),
+                Ok(()) => decode.ensures((&o,),out),
+            },
+        },
+    },
+{
+    let sent = writer?;
+    let (success,output) = process?;
+    if !success { return Err(failure(&output)); }
+    sent?;
+    decode(&output)
+}
+
 pub fn finish_reply<T, E>(reply: Result<T,E>, closed: Result<(),E>) -> (result: Result<T,E>)
     ensures result == match reply { Err(error) => Err(error),
         Ok(value) => match closed { Err(error) => Err(error), Ok(()) => Ok(value) } },

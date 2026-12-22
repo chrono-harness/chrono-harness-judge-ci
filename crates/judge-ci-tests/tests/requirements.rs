@@ -1012,6 +1012,124 @@ use chrono_judge_ci::originals;
 mod collector_reader;
 
 #[cfg(not(verus_keep_ghost))]
+#[allow(dead_code)]
+#[path = "../../judge-ci/src/route_wire.rs"]
+mod route_wire;
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn timeout_wire_preserves_exact_large_values_in_plans_and_observations() {
+    use route_wire::{Plan, Tool};
+    use serde_json::{Value, json};
+    let mut plan = json!({"operations":["check"],"output_limit_bytes":1});
+    let mut tool = json!({"program":"check","path":"/check","basename":"check","sha256":"sha",
+        "version":{"argv":[],"cwd":".","environment":{},"environment_digest":"",
+        "stdin_sha256":"","stdout_bytes":[],"stderr_bytes":[],"stdout_sha256":"",
+        "stderr_sha256":"","failure":null,"exit_code":0,"stdout":"","stderr":"",
+        "executable":"/check","sha256":"sha"}});
+    let observation =
+        |row: &Value| serde_json::from_value::<Tool>(row.clone()).and_then(serde_json::to_value);
+    for seconds in [(1u64 << 53) - 1, 1 << 53, (1 << 53) + 1, u64::MAX] {
+        let expected = if seconds < 1 << 53 {
+            json!(seconds)
+        } else {
+            json!(seconds.to_string())
+        };
+        for value in [json!(seconds), expected.clone()] {
+            plan["timeout_seconds"] = value.clone();
+            let decoded: Plan = serde_json::from_value(plan.clone()).unwrap();
+            assert_eq!(decoded.timeout_seconds, seconds);
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap()["timeout_seconds"],
+                expected
+            );
+            tool["version"]["timeout_seconds"] = value;
+            assert_eq!(
+                observation(&tool).unwrap()["version"]["timeout_seconds"],
+                expected
+            );
+        }
+    }
+    for bad in [
+        "7",
+        "09007199254740992",
+        "+9007199254740992",
+        "18446744073709551616",
+    ] {
+        plan["timeout_seconds"] = json!(bad);
+        assert!(serde_json::from_value::<Plan>(plan.clone()).is_err());
+        tool["version"]["timeout_seconds"] = json!(bad);
+        assert!(observation(&tool).is_err());
+    }
+    tool["version"]["timeout_seconds"] = Value::Null;
+    assert!(
+        observation(&tool).unwrap()["version"]
+            .get("timeout_seconds")
+            .is_none()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn original_stream_rejects_misplaced_frames_and_stops_after_a_late_refusal() {
+    use serde_json::{Value, json};
+    let op = json!({"operation":"restore-scoped-process"});
+    let read = json!({"read_original":{"path":"a","sha256":"A"}});
+    let second = json!({"read_original":{"path":"b","sha256":"B"}});
+    let yes = json!({"send_original":true});
+    for (input, expected) in [
+        (
+            format!("{yes}\n"),
+            "E_PROTOCOL: unexpected original transfer",
+        ),
+        ("{\"Err\":\"stop\"}\n".into(), "stop"),
+    ] {
+        let mut output = vec![];
+        let err = collector_reader::transfer::<Value>(
+            &mut input.as_bytes(),
+            &mut output,
+            &op,
+            &mut |_| panic!("no read requested"),
+        )
+        .unwrap_err();
+        assert_eq!(err, expected);
+        assert_eq!(output, format!("{op}\n").as_bytes());
+    }
+    for (reply, expected) in [
+        (json!({"Err":"budget"}), "budget"),
+        (
+            read.clone(),
+            "E_PROTOCOL: invalid original length acknowledgement",
+        ),
+    ] {
+        let input = format!("{read}\n{yes}\n{second}\n{reply}\n");
+        let mut output = vec![];
+        let mut calls = vec![];
+        let err = collector_reader::transfer::<Value>(
+            &mut input.as_bytes(),
+            &mut output,
+            &op,
+            &mut |item| {
+                calls.push(item.path.clone());
+                Ok(if item.path == "a" {
+                    vec![0xff, 0]
+                } else {
+                    b"refused".to_vec()
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls, ["a", "b"]);
+        assert_eq!(err, expected);
+        let header = format!("{op}\n{{\"Ok\":2}}\n");
+        assert_eq!(
+            output,
+            [header.as_bytes(), &[0xff, 0], b"{\"Ok\":7}\n"].concat()
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn collector_sends_raw_original_only_after_size_admission() {
     use serde_json::{Value, json};

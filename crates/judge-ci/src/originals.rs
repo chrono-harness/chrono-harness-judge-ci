@@ -18,7 +18,7 @@ pub struct Original {
 
 /// Negotiate addressed evidence only with the short runner that owns the report.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f1fb391e46d3e293dc9b51de9eb33420ff3dfa1bfcd908a55a8b42cdc87489c4 Resolve preparation directory from native JSON and apply directory_suffix, artifact_path and same_path.
+// verus-boundary feac88585802a1f8e9bc8261db1fdb7edbe564ee7c44365f9a3e7172db6071a3 Project the prepared request into preparation_root and compare its directory against the declared artifact path.
 fn git_facts_directory(observations: &Value) -> Result<&str, String> {
     let directory = observations["git_facts_directory"]
         .as_str()
@@ -26,18 +26,9 @@ fn git_facts_directory(observations: &Value) -> Result<&str, String> {
     let request = observations["preparation"]["request"]
         .as_object()
         .ok_or("retained Git facts require a prepared request")?;
-    let expected = match request.get("native_artifacts") {
-        None | Some(Value::Null) => ".chrono-harness/state/preparation/".to_owned(),
-        Some(native) => {
-            let root = native["directory"]
-                .as_str()
-                .ok_or("invalid native artifact directory")?;
-            if !directory_suffix(root.as_bytes()) {
-                return Err("invalid native artifact directory".into());
-            }
-            format!("{root}preparation/")
-        }
-    };
+    let native = request.get("native_artifacts").filter(|v| !v.is_null());
+    let root = preparation_root(native.map(|v| v["directory"].as_str()))?;
+    let expected = format!("{root}preparation/");
     crate::units::artifact_path(directory)?;
     if !same_path(directory, &expected) {
         return Err("Git facts directory differs from preparation".into());
@@ -105,7 +96,7 @@ pub fn compact_requirements(reply: &mut Value) -> Result<(), String> {
 
 /// Retain the exact Git observation only when the complete inline response would exceed stdout.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0e0797cf5a1b33f899c64db08ab4c75958aca2ef6c927cfa9380a6cbdcd8911f Measure serialized JSON for retain_observation, check saved_identity after storage and remeasure before compacting ancillary evidence.
+// verus-boundary 44f9cd17a1e14f8b0fc0efae9f0dc9dfceaf2a23645d9e13e94fef6bc8a8361e Measure JSON and supply the retained text writer and saved_identity to retain_checked before considering compression.
 pub fn encode_response(
     req: &crate::wire::Request,
     mut response: crate::Response,
@@ -129,18 +120,18 @@ pub fn encode_response(
                 .unwrap();
             let text = serde_json::to_string(&facts).map_err(|e| e.to_string())?;
             let digest = crate::files::sha256(text.as_bytes());
-            if !original_size_allowed(text.len() as u64, 64 * 1024 * 1024) {
-                return Err("Git facts exceed the retained original reader's 64 MiB bound".into());
-            }
-            let saved = retain(&req.host_root, directory, text)?;
-            if !saved_identity(
-                &saved.sha256,
-                &digest,
-                &saved.path,
-                &git_facts_path(directory, &digest),
-            ) {
-                return Err("retained Git facts identity mismatch".into());
-            }
+            let saved = retain_checked(
+                text.len() as u64,
+                || retain(&req.host_root, directory, text),
+                |saved| {
+                    saved_identity(
+                        &saved.sha256,
+                        &digest,
+                        &saved.path,
+                        &git_facts_path(directory, &digest),
+                    )
+                },
+            )?;
             response.evidence["git_facts_original"] = json!(saved);
             bytes = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
         }
@@ -154,8 +145,8 @@ pub fn encode_response(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c66d1f862e12331620496796cc7988e04c4bbabe8a5f152373e4b2e553e22f4a Deserialize the storage reference and use reference_allowed and same_path on the supplied JSON.
-pub(super) fn git_facts_reference(
+// verus-boundary ef800f5447e1135f0326ced549d4940ba7f67d83a823cda86f9ea7e39fd8ffd4 Decode the original and pass the inline flag, digest shape and expected preparation path to check_reference.
+pub fn git_facts_reference(
     observations: &Value,
     evidence: &Value,
 ) -> Result<Option<Original>, String> {
@@ -163,15 +154,17 @@ pub(super) fn git_facts_reference(
         return Ok(None);
     };
     let original: Original = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
-    if !reference_allowed(
+    check_reference(
         evidence.get("git_facts").is_some(),
         crate::collect::digest(&original.sha256),
-    ) || !same_path(
         &original.path,
-        &git_facts_path(git_facts_directory(observations)?, &original.sha256),
-    ) {
-        return Err("conflicting or invalid retained Git facts".into());
-    }
+        || {
+            Ok(git_facts_path(
+                git_facts_directory(observations)?,
+                &original.sha256,
+            ))
+        },
+    )?;
     Ok(Some(original))
 }
 
@@ -273,20 +266,19 @@ pub(super) fn original_path(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 82cfd2b027d57b1ce101ac20037ad39fbdaed188a8f93934433463846c8a47f7 Open and stat the checked file, apply original_size_allowed, read with original_read_cap and return bounded_original.
+// verus-boundary 8f04e2395d315df7f59a8c34702bb0f1381a41d10eaa4a42a437a38ae3965b4e Resolve the retained path, pass filesystem metadata to file_read_cap and actual bytes to bounded_original.
 pub(super) fn read_bounded(root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, String> {
     crate::units::artifact_path(path)?;
     let storage = Storage::open(root)?;
     storage.call::<()>(json!({"operation":"retain-read","path":path}))?;
     let full: std::path::PathBuf = storage.call(json!({"operation":"checked-path","path":path}))?;
     let meta = fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
-    if !meta.is_file() || !original_size_allowed(meta.len(), limit) {
-        return Err(format!("bounded collection input rejected: {path}"));
-    }
+    let cap = crate::collect::file_read_cap(meta.is_file(), meta.len(), limit)
+        .map_err(|_| format!("bounded collection input rejected: {path}"))?;
     let mut bytes = Vec::new();
     fs::File::open(full)
         .map_err(|e| e.to_string())?
-        .take(original_read_cap(limit))
+        .take(cap)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     bounded_original(bytes, limit)
@@ -307,8 +299,67 @@ pub(super) fn with_originals<T: DeserializeOwned>(
 }
 
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+pub fn preparation_root(native:Option<Option<&str>>) -> (out:Result<&str,&'static str>)
+    ensures match native {
+        None => out == Ok(".chrono-harness/state/"),
+        Some(None) => out == Err("invalid native artifact directory"),
+        Some(Some(root)) => out == if root.spec_bytes().len() > 0 && root.spec_bytes().last() == 47 {
+            Ok(root)
+        } else { Err("invalid native artifact directory") },
+    },
+{
+    match native {
+        None => Ok(".chrono-harness/state/"),
+        Some(Some(root)) if directory_suffix(root.as_bytes()) => Ok(root),
+        _ => Err("invalid native artifact directory"),
+    }
+}
+
+/// The persisted reference is usable only for the original input and reader bound.
+pub fn retain_checked<T,W:FnOnce()->Result<T,String>,C:FnOnce(&T)->bool>(
+    length:u64, write:W, identity:C,
+) -> (out:Result<T,String>)
+    requires length <= 67108864 ==> write.requires(()),
+        forall|r:&T| length <= 67108864 && write.ensures((),Ok(*r)) ==> identity.requires((r,)),
+    ensures if length > 67108864 {
+        out matches Err(e) && e@ == "Git facts exceed the retained original reader's 64 MiB bound"@
+    } else { match out {
+        Ok(r) => write.ensures((),Ok(r)) && identity.ensures((&r,),true),
+        Err(e) => write.ensures((),Err(e)) || (e@ == "retained Git facts identity mismatch"@
+            && exists|r:&T| write.ensures((),Ok(*r)) && identity.ensures((r,),false)),
+    } },
+{
+    if !original_size_allowed(length, 64 * 1024 * 1024) {
+        return Err("Git facts exceed the retained original reader's 64 MiB bound".to_string());
+    }
+    let saved = write()?;
+    if !identity(&saved) { return Err("retained Git facts identity mismatch".to_string()); }
+    Ok(saved)
+}
+
+pub fn check_reference<F:FnOnce()->Result<String,String>>(
+    inline:bool, valid_digest:bool, path:&str, expected:F,
+) -> (out:Result<(),String>)
+    requires !inline && valid_digest ==> expected.requires(()),
+    ensures if inline || !valid_digest {
+        out matches Err(e) && e@ == "conflicting or invalid retained Git facts"@
+    } else {
+        (out matches Err(e) && expected.ensures((),Err(e))) ||
+        (exists|name:String| expected.ensures((),Ok(name)) &&
+            if name@ == path@ { out == Ok(()) }
+            else { out matches Err(e) && e@ == "conflicting or invalid retained Git facts"@ })
+    },
+{
+    if !reference_allowed(inline,valid_digest) || !same_path(path,&expected()?) {
+        return Err("conflicting or invalid retained Git facts".to_string());
+    }
+    Ok(())
+}
+
 pub fn same_path(actual: &str, expected: &str) -> (ok: bool)
     ensures ok == (actual@ == expected@),
 {

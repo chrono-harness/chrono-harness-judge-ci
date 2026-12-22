@@ -67,7 +67,7 @@ impl Storage {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8806e9eb63d624b31ae582a4db4861436afad3430f6215d90b351f1e86b246e4 Build the native child descriptor carrier and configure its close-on-exec behavior.
+// verus-boundary b713f52cd573b07e597af170e86f57c8ab03fed3cf724acf930e2b10a6a9fe37 Apply descriptor_carrier to the live descriptor names and inherited input before native exec setup.
 pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> {
     let mut descriptors = Vec::new();
     ACTIVE.with(|all| -> Result<(), String> {
@@ -78,17 +78,22 @@ pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> 
     })?;
     let mut command = Command::new(runner);
     command.arg("exec-with-descriptors-v1").arg(program);
-    if !descriptors.is_empty() {
+    let carrier = descriptor_carrier(
+        descriptors
+            .iter()
+            .map(|fd| fd.as_raw_fd().to_string())
+            .collect(),
+        || {
+            std::env::var_os("CHRONO_PROCESS_FDS")
+                .map(|v| {
+                    v.into_string()
+                        .map_err(|_| "non-UTF8 ownership descriptors")
+                })
+                .transpose()
+        },
+    )?;
+    if let Some(carrier) = carrier {
         use std::os::unix::process::CommandExt;
-        let mut carrier = Vec::new();
-        if let Some(inherited) = std::env::var_os("CHRONO_PROCESS_FDS") {
-            carrier.push(
-                inherited
-                    .into_string()
-                    .map_err(|_| "non-UTF8 ownership descriptors")?,
-            );
-        }
-        carrier.extend(descriptors.iter().map(|fd| fd.as_raw_fd().to_string()));
         command.env("CHRONO_PROCESS_FDS", carrier.join(","));
         // The child duplicates the descriptors in its own exec wrapper. The parent keeps close-on-exec set.
         unsafe {
@@ -160,6 +165,27 @@ impl Session {
 
 use vstd::prelude::*;
 verus! {
+/// Preserve the inherited prefix and the session's descriptor order.
+pub fn descriptor_carrier<T,E,F:FnOnce()->Result<Option<T>,E>>(mut names:Vec<T>, inherited:F)
+    -> (out:Result<Option<Vec<T>>,E>)
+    requires names.len() > 0 ==> inherited.requires(()),
+    ensures match out {
+        Ok(None) => names@.len() == 0,
+        Ok(Some(rows)) => names@.len() > 0 &&
+            ((inherited.ensures((),Ok(None)) && rows@ == names@) ||
+             (exists|prefix:T| inherited.ensures((),Ok(Some(prefix))) && rows@ == seq![prefix] + names@)),
+        Err(e) => names@.len() > 0 && inherited.ensures((),Err(e)),
+    },
+{
+    if names.is_empty() { return Ok(None); }
+    if let Some(prefix) = inherited()? {
+        let ghost original = names@;
+        names.insert(0,prefix);
+        assert(names@ =~= seq![prefix] + original);
+    }
+    Ok(Some(names))
+}
+
 pub fn reuse_or_open<T,E,F: FnOnce() -> Result<T,E>>(cached: Option<T>, open: F)
     -> (out: Result<T,E>)
     requires cached.is_none() ==> open.requires(()),
