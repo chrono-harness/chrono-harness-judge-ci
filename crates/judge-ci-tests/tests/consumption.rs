@@ -748,6 +748,123 @@ fn only_confirmed_missing_base_profiles_allow_scoped_adoption() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn chain_identities_precede_host_paths_preparation_and_duplicate_detection() {
+    let mut s = host();
+    let original = s.adoption.as_ref().unwrap()["shared_startup"][0].clone();
+    let mut check = |row: &Value, cause: &str| {
+        s.adoption.as_mut().unwrap()["shared_startup"] = json!([original, row]);
+        assert_eq!(
+            consumption::validate_delta(None, &s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err(),
+            cause
+        );
+    };
+    let mut row = original.clone();
+    row["units"] = json!("../units");
+    row["startup"] = json!("startup.json");
+    row["preparation"]["config"] = json!("other/config");
+    for key in [
+        "/id",
+        "/consumer",
+        "/producer",
+        "/caller",
+        "/evidence/operation",
+    ] {
+        let mut invalid = row.clone();
+        *invalid.pointer_mut(key).unwrap() = json!("");
+        check(&invalid, "E_CONSUMPTION_SCHEMA: empty identity");
+    }
+    check(&row, "invalid relative path: \"../units\"");
+    row["units"] = json!(UNITS);
+    check(&row, "E_CONSUMPTION_SCHEMA: host path required");
+    row["startup"] = json!(STARTUP);
+    for key in ["operation", "verifier"] {
+        let mut invalid = row.clone();
+        invalid["preparation"][key] = json!("");
+        check(
+            &invalid,
+            "E_CONSUMPTION_SCHEMA: empty preparation operation",
+        );
+    }
+    check(&row, "E_CONSUMPTION_SCHEMA: host preparation path required");
+    row["preparation"]["config"] = json!(PREPARATION);
+    check(&row, "E_CONSUMPTION_SCHEMA: duplicate chain");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn invocation_requires_one_method_and_tool_but_participation_uses_the_first_match() {
+    let check =
+        |s: &Endpoint| consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new());
+    for id in [
+        "host.bootstrap-shared-produce",
+        "host.bootstrap-shared-install-unit_runner",
+        "host.verus-extract-shared",
+        "host.bootstrap-unit",
+        "host.bootstrap-shared-verify-core",
+        "build.runner",
+        "test.host-bootstrap-native-tests",
+    ] {
+        let mut s = host();
+        let rows = s
+            .startup
+            .as_mut()
+            .unwrap()
+            .methods
+            .as_mut()
+            .unwrap()
+            .get_mut(id)
+            .unwrap();
+        let original = rows[0].clone();
+        rows.push(original);
+        let expected = format!("E_CONSUMPTION: runner-startup: missing/ambiguous operation {id}");
+        assert_eq!(check(&s).unwrap_err(), expected);
+        s.startup
+            .as_mut()
+            .unwrap()
+            .methods
+            .as_mut()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .clear();
+        assert_eq!(check(&s).unwrap_err(), expected);
+    }
+    let mut s = host();
+    let extra = json!({"id":"bash","program":"/bin/bash"});
+    s.config["tools"].as_array_mut().unwrap().push(extra);
+    assert_eq!(
+        check(&s).unwrap_err(),
+        "E_CONSUMPTION: runner-startup: missing/ambiguous caller tool bash"
+    );
+    s.config["tools"].as_array_mut().unwrap().pop();
+    s.documents.get_mut(PREPARATION).unwrap()["entrypoint"]["tool"] = json!("prepare");
+    let prepare = json!({"id":"prepare","program":"/bin/bash"});
+    for entry in [json!({"id":null}), prepare.clone(), prepare] {
+        s.config["tools"].as_array_mut().unwrap().push(entry);
+    }
+    assert_eq!(
+        check(&s).unwrap_err(),
+        "E_CONSUMPTION: runner-startup: missing/ambiguous preparation tool"
+    );
+    s.config["tools"].as_array_mut().unwrap().pop();
+    let unused = json!({"id":"chrono-worktree","program":"uninstalled"});
+    s.config["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(unused.clone());
+    assert_eq!(
+        check(&s).unwrap().required_tests,
+        paths(&["test:host-bootstrap-native-tests"])
+    );
+    s.config["tools"].as_array_mut().unwrap().insert(0, unused);
+    assert_eq!(
+        check(&s).unwrap_err(),
+        "E_CONSUMPTION: runner-startup: missing installed canonical participation tool"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_contract_precedes_configuration_and_keeps_first_read_errors() {
     use std::cell::RefCell;
 
@@ -858,6 +975,38 @@ fn scoped_contract_precedes_configuration_and_keeps_first_read_errors() {
     for path in [STARTUP, UNITS, CORE, CACHE, PREPARATION] {
         assert_eq!(calls.iter().filter(|s| *s == path).count(), 1);
     }
+    drop(calls);
+
+    // A second chain shares the startup and profiles but refers to its own
+    // unit document. Only expansion of that row reveals the other check.
+    let other_units = ".chrono-harness/ci/units-z.json";
+    let other_check = ".chrono-harness/ci/check-z.json";
+    let mut units = source.endpoint.documents[UNITS].clone();
+    units["collection"]["check_config"] = json!(other_check);
+    source
+        .endpoint
+        .documents
+        .insert(other_units.to_owned(), units);
+    for path in [other_units, other_check] {
+        source.endpoint.filemap["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path":path}));
+    }
+    let rows = source.endpoint.documents.get_mut(CHECK).unwrap()["policy"]["causal_consumption"]
+        ["shared_startup"].as_array_mut().unwrap();
+    let mut later = rows[0].clone();
+    later["id"] = json!("zeta");
+    later["units"] = json!(other_units);
+    rows.push(later);
+    assert_eq!(
+        check(&source, Some(POLICY)).unwrap_err(),
+        format!("E_CONSUMPTION: zeta: missing input {other_check}: read {other_check}")
+    );
+    let calls = source.calls.borrow();
+    assert_eq!(&calls[2..5], [STARTUP, other_units, UNITS]);
+    let expected = paths(&[POLICY, CHECK, CORE, CACHE, PREPARATION, other_check]);
+    assert_eq!(&calls[5..], expected.into_iter().collect::<Vec<_>>());
 }
 
 #[cfg(not(verus_keep_ghost))]

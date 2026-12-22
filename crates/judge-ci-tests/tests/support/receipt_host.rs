@@ -218,6 +218,8 @@ fn mock() {
                         ])
                     } else if !fixture["history"].is_null() {
                         json!(["file:map", "file:profile", "file:src.rs", "project:app"])
+                    } else if !fixture["tree_modes"].is_null() {
+                        json!(["file:projects", "file:src.rs", "project:app"])
                     } else {
                         json!(["file:src.rs", "project:app"])
                     }
@@ -366,7 +368,10 @@ fn session(
                 let changed = name == "src.rs"
                     || name == ".chrono-harness/ci/bootstrap-core.json"
                     || (!f["history"].is_null() && matches!(name, "map" | "profile"));
-                tree[name] = json!({"kind":"blob","mode":"100644",
+                let side = q["endpoint"].as_str().unwrap();
+                let mode = f["tree_modes"][side][name].as_str().unwrap_or("100644");
+                let kind = if mode == "160000" { "commit" } else { "blob" };
+                tree[name] = json!({"kind":kind,"mode":mode,
                     "oid":if changed && q["endpoint"]=="candidate" {head} else {base}});
             }
             tree
@@ -621,6 +626,9 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 vec!["file:.chrono-harness/ci/bootstrap-core.json", "file:src.rs"]
             } else if !f["history"].is_null() {
                 vec!["file:map", "file:profile", "file:src.rs"]
+            } else if !f["tree_modes"].is_null() {
+                // The executable bit on projects changed, even with the same OID.
+                vec!["file:projects", "file:src.rs"]
             } else {
                 vec!["file:src.rs"]
             };

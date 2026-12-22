@@ -61,7 +61,7 @@ pub struct Evidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1724755a58240aa891dc4c4dcb076d08a347d9602e9c3638f8f25567255696c1 Decode ordered chain declarations and validate their path and data fields. Pass each ID, value and evidence_id result to register_chain.
+// verus-boundary 0701397301d3fd351df82ce5eacdf1d0d246bfe92fbf1d296e24ebdfd2895231 Decode ordered declarations, project chain_fields and iterate data outputs. Pass the original ID, value and evidence_id verdict to register_chain.
 pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
@@ -73,34 +73,22 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
     }
     let mut rows = BTreeMap::new();
     for chain in c.shared_startup {
-        for s in [
-            &chain.id,
-            &chain.consumer,
-            &chain.producer,
-            &chain.caller,
-            &chain.evidence.operation,
-        ] {
-            if s.is_empty() {
-                return Err("E_CONSUMPTION_SCHEMA: empty identity".into());
-            }
-        }
-        for path in [&chain.units, &chain.startup] {
-            relative_path(path)?;
-            if !artifact_matches(b".chrono-harness/", path.as_bytes(), true) {
-                return Err("E_CONSUMPTION_SCHEMA: host path required".into());
-            }
-        }
-        if let Some(p) = &chain.preparation {
-            for id in [&p.operation, &p.verifier] {
-                if id.is_empty() {
-                    return Err("E_CONSUMPTION_SCHEMA: empty preparation operation".into());
-                }
-            }
-            relative_path(&p.config)?;
-            if !artifact_matches(b".chrono-harness/", p.config.as_bytes(), true) {
-                return Err("E_CONSUMPTION_SCHEMA: host preparation path required".into());
-            }
-        }
+        chain_fields(
+            [
+                &chain.id,
+                &chain.consumer,
+                &chain.producer,
+                &chain.caller,
+                &chain.evidence.operation,
+            ],
+            &chain.units,
+            &chain.startup,
+            chain
+                .preparation
+                .as_ref()
+                .map(|p| (p.operation.as_str(), p.verifier.as_str(), p.config.as_str())),
+            relative_path,
+        )?;
         for (path, output) in &chain.data_outputs {
             relative_path(path)?;
             if !data_binding(
@@ -182,9 +170,8 @@ impl Endpoint {
             ),
         })
     }
-    // verus-boundary 5944f561b688c45b8ed62ec320d1d9fcbe8ab0e89531e039536917b8e646ce1a Project profile and check paths from native JSON and pass the endpoint's configuration paths to referenced_paths.
-    fn paths(&self, c: &Chain) -> BTreeSet<String> {
-        let mut paths = self.config_paths.clone();
+    // verus-boundary f5bf93703f8737553e21c84724194ecb1fd76c491ab4534bc828825865821d00 Project the check path and this consumer's profile configurations from JSON for both expansion and DELTA.
+    fn paths<'a>(&'a self, c: &'a Chain) -> PathRefs<'a> {
         let check = self
             .documents
             .get(&c.units)
@@ -204,15 +191,13 @@ impl Endpoint {
                     })
             })
             .collect::<Vec<_>>();
-        referenced_paths(
-            &mut paths,
-            &c.units,
-            &c.startup,
-            c.preparation.as_ref().map(|p| p.config.as_str()),
+        PathRefs {
+            units: &c.units,
+            startup: &c.startup,
+            preparation: c.preparation.as_ref().map(|p| p.config.as_str()),
             check,
-            &profiles,
-        );
-        paths
+            profiles,
+        }
     }
     // verus-boundary 958cdc025be41370f1dd54987b2b67990dc3c9c1dfb64d1717c2cf9b6e40b5df Project preparation, data and document references for referenced_operations.
     fn operations(&self, c: &Chain, paths: &BTreeSet<String>) -> BTreeSet<String> {
@@ -242,7 +227,7 @@ impl Endpoint {
         );
         operations
     }
-    // verus-boundary cf2514d882483866c91ed37e82473538e8bda2c2d027d5386baafd5cd4d06f5b Resolve endpoint declarations and method owners for touches_paths, touches_owner and affected_chain.
+    // verus-boundary bc867175e23ce185961f7c3d4e0aacd34ef01393d248973150507e94ae639fba Resolve endpoint configuration and method owners. Use the same referenced_paths as document expansion before touches_paths, touches_owner and affected_chain.
     fn affected(
         &self,
         c: &Chain,
@@ -254,7 +239,8 @@ impl Endpoint {
             .methods
             .as_ref()
             .map_err(Clone::clone)?;
-        let inputs = self.paths(c);
+        let mut inputs = self.config_paths.clone();
+        referenced_paths(&mut inputs, &self.paths(c));
         Ok(affected_chain(
             touches_paths(&inputs.iter().collect::<Vec<_>>(), paths, nodes),
             || {
@@ -352,7 +338,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e35986bab4013939bbb13ef0432dbc437954961d39db06747f396b0fbbcedd76 Supply startup_unit with JSON fields, non-string equality and the unit lookup. Resolve commands, profiles and evidence declarations from native documents.
+// verus-boundary 8cb96405421f9aab23ab3910f45de9570f7f5fe80fe86ab6d758c3402febe283 Supply startup_unit with JSON fields and unit lookup. Project method buckets and ordered tool IDs for sole_method and startup_tool. Read commands, profiles and evidence from native documents.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -377,22 +363,19 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let declarations = s.declarations()?;
     let methods = declarations.methods.as_ref().map_err(Clone::clone)?;
     let method = |id: &str| -> Result<&StartupMethod, String> {
-        match methods.get(id).map(Vec::as_slice) {
-            Some([m]) => Ok(m),
-            _ => Err(format!("missing/ambiguous operation {id}")),
-        }
+        sole_method(methods.get(id).map(Vec::as_slice))
+            .ok_or_else(|| format!("missing/ambiguous operation {id}"))
     };
+    let tools = s.config["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|tool| (tool["id"].as_str(), tool))
+        .collect::<Vec<_>>();
     let command = |id: &str| -> Result<Vec<String>, String> {
         let m = method(id)?;
-        let tools: Vec<_> = s.config["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["id"] == m.tool)
-            .collect();
-        let [tool] = tools.as_slice() else {
-            return Err(format!("missing/ambiguous caller tool {}", m.tool));
-        };
+        let tool = startup_tool(&tools, &m.tool, true)
+            .ok_or_else(|| format!("missing/ambiguous caller tool {}", m.tool))?;
         let mut cmd = vec![nonempty(&tool["program"])?.into()];
         cmd.extend(m.argv.iter().cloned());
         Ok(cmd)
@@ -431,15 +414,8 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
             }
         }
         let entrypoint = nonempty(&config["entrypoint"]["tool"])?;
-        let tools: Vec<_> = s.config["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|t| t["id"] == entrypoint)
-            .collect();
-        let [tool] = tools.as_slice() else {
-            return Err("missing/ambiguous preparation tool".into());
-        };
+        let tool =
+            startup_tool(&tools, entrypoint, true).ok_or("missing/ambiguous preparation tool")?;
         if !exact_args(&command(&p.operation)?, &verify) {
             return Err("unit preparation invocation mismatch".into());
         }
@@ -481,11 +457,9 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         check["judge"]["program"].as_str(),
         units["persistent_cache"]["program"].as_str(),
     ];
-    let tool_paths = s.config["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t["program"].as_str())
+    let tool_paths = tools
+        .iter()
+        .filter_map(|(_, tool)| tool["program"].as_str())
         .collect::<Vec<_>>();
     for profile in profiles {
         let name = nonempty(profile)?;
@@ -566,12 +540,8 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         Some(path) => format!("missing installed current tool {path}"),
     })?;
     let participant = nonempty(&s.config["canonical_check"]["participation"]["tool"])?;
-    let tool = s.config["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|t| t["id"] == participant)
-        .ok_or("missing canonical participation tool")?;
+    let tool =
+        startup_tool(&tools, participant, false).ok_or("missing canonical participation tool")?;
     require_installed(&installed, &[tool["program"].as_str()]).map_err(|issue| match issue {
         None => "expected nonempty string",
         Some(_) => "missing installed canonical participation tool",
@@ -672,7 +642,7 @@ impl<I: std::io::Write, O: std::io::Read, C> ScopedDocuments for (&Connected<I, 
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b4666b309c31139f14186fe7ea442d98aedb418e09ed48d677e8752db61f0030 Supply fixed Git views to load_endpoints and adopted_configuration. Iterate the initial and expanded document paths through cache_document before validate_delta.
+// verus-boundary 2754b1661ba1d46903c9acd844c002a8103e79cfe5d1336ed3419fcd677bd5de Project the same ordered chains for both passes of chain_paths. Read fixed Git documents through cache_document and retain the endpoint observations for validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -716,17 +686,23 @@ pub fn check_scoped<'a>(
         s.config = config;
         s.config_paths
             .extend([cfg.to_owned(), effective, profile.to_owned()]);
-        let initial: BTreeSet<_> = chains
-            .values()
-            .flat_map(|c| [c.units.clone(), c.startup.clone()])
-            .collect();
+        let declarations = chains.values().collect::<Vec<_>>();
+        let mut initial = BTreeSet::new();
+        chain_paths(&mut initial, &declarations, |c| PathRefs {
+            units: &c.units,
+            startup: &c.startup,
+            preparation: None,
+            check: None,
+            profiles: Vec::new(),
+        });
         let load_paths = |s: &mut Endpoint, paths: BTreeSet<String>| {
             for path in paths {
                 cache_document(&mut s.documents, &mut s.unavailable, &path, || read(&path));
             }
         };
         load_paths(&mut s, initial);
-        let referenced = chains.values().flat_map(|c| s.paths(c)).collect();
+        let mut referenced = s.config_paths.clone();
+        chain_paths(&mut referenced, &declarations, |c| s.paths(c));
         load_paths(&mut s, referenced);
         Ok(s)
     };
@@ -746,8 +722,124 @@ type Names=std::collections::BTreeSet<String>;
 
 type Index<T> = std::collections::BTreeMap<String,T>;
 
+struct PathRefs<'a> {
+    units:&'a str,
+    startup:&'a str,
+    preparation:Option<&'a str>,
+    check:Option<&'a str>,
+    profiles:Vec<Option<&'a str>>,
+}
+
+spec fn refers_to(row:&PathRefs,n:Seq<char>)->bool {
+    n == row.units@ || n == row.startup@ ||
+    (row.preparation matches Some(p) && n == p@) || (row.check matches Some(p) && n == p@) ||
+    includes_name(row.profiles@,n)
+}
+
+spec fn gathered(rows:Seq<PathRefs>,initial:Set<Seq<char>>,n:Seq<char>)->bool
+    decreases rows.len(),
+{
+    if rows.len()==0 {initial.contains(n)}
+    else {gathered(rows.drop_last(),initial,n) || refers_to(&rows.last(),n)}
+}
+
+spec fn path_union(rows:Seq<PathRefs>,initial:Set<Seq<char>>,paths:Set<Seq<char>>)->bool {
+    forall|n:Seq<char>| #[trigger] paths.contains(n) <==> gathered(rows,initial,n)
+}
+
+/// Both passes must include the paths of every declaration. Overlapping
+/// references cause just one lookup in the ordered endpoint cache.
+fn chain_paths<'a,T,F:Fn(&'a T)->PathRefs<'a>>(paths:&mut Names,chains:&[&'a T],project:F)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(paths)),
+        forall|i:int| 0 <= i < chains.len() ==> project.requires((chains@[i],)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(paths)),
+        exists|rows:Seq<PathRefs<'a>>| rows.len() == chains.len() &&
+            #[trigger] path_union(rows,old(paths).deep_view(),final(paths).deep_view()) &&
+            forall|i:int| 0 <= i < rows.len() ==> project.ensures((chains@[i],),rows[i]),
+{
+    let ghost mut rows:Seq<PathRefs<'a>>=Seq::empty();
+    for i in 0..chains.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(paths),
+            forall|k:int| 0 <= k < chains.len() ==> project.requires((chains@[k],)),
+            rows.len() == i,
+            forall|j:int| 0 <= j < i ==> project.ensures((chains@[j],),rows[j]),
+            path_union(rows,old(paths).deep_view(),paths.deep_view()),
+    {
+        let next=project(chains[i]);
+        referenced_paths(paths,&next);
+        proof {
+            let earlier=rows;
+            rows=rows.push(next);
+            assert(rows.last()==next);
+            assert(rows.drop_last() =~= earlier);
+            assert(path_union(rows,old(paths).deep_view(),paths.deep_view()));
+        }
+    }
+}
+
 spec fn has_key<T>(entries:&Index<T>,name:&String) -> bool {
     exists|key:String| #[trigger] entries@.contains_key(key) && key@ == name@
+}
+
+#[verifier::prophetic]
+spec fn host_field<'a,F:Fn(&'a str)->Result<(),String>>(
+    path:&'a str,relative:F,diagnostic:&str,out:Result<(),String>)->bool {
+    (out matches Err(e) && relative.ensures((path,),Err(e))) ||
+    ((exists|v:()| relative.ensures((path,),Ok(v))) &&
+        if artifact_match(b".chrono-harness/"@,path.spec_bytes(),true) {out == Ok(())}
+        else {out matches Err(e) && e@ == diagnostic@})
+}
+
+fn host_path<'a,F:Fn(&'a str)->Result<(),String>>(
+    path:&'a str,relative:&F,diagnostic:&str)->(out:Result<(),String>)
+    requires relative.requires((path,)),
+    ensures host_field(path,*relative,diagnostic,out),
+{
+    let _checked=relative(path)?;
+    assert(relative.ensures((path,),Ok(_checked)));
+    if !artifact_matches(b".chrono-harness/",path.as_bytes(),true) {
+        return Err(diagnostic.to_string());
+    }
+    Ok(())
+}
+
+/// Identity precedes both paths. An optional preparation can fail only
+/// after the unit and startup paths have passed in that order.
+fn chain_fields<'a,F:Fn(&'a str)->Result<(),String>>(
+    identities:[&str;5],units:&'a str,startup:&'a str,
+    preparation:Option<(&str,&str,&'a str)>,relative:F)->(out:Result<(),String>)
+    requires relative.requires((units,)), relative.requires((startup,)),
+        preparation matches Some((_,_,p)) ==> relative.requires((p,)),
+    ensures if listed(identities@,"") {
+        out matches Err(e) && e@ == "E_CONSUMPTION_SCHEMA: empty identity"@
+    } else {
+        (out is Err && host_field(units,relative,"E_CONSUMPTION_SCHEMA: host path required",out)) ||
+        (host_field(units,relative,"E_CONSUMPTION_SCHEMA: host path required",Ok(())) && (
+            (out is Err && host_field(startup,relative,"E_CONSUMPTION_SCHEMA: host path required",out)) ||
+            (host_field(startup,relative,"E_CONSUMPTION_SCHEMA: host path required",Ok(())) &&
+                match preparation {
+                    None=>out == Ok(()),
+                    Some((op,verifier,path))=>if op@ == ""@ || verifier@ == ""@ {
+                        out matches Err(e) && e@ == "E_CONSUMPTION_SCHEMA: empty preparation operation"@
+                    } else {host_field(path,relative,"E_CONSUMPTION_SCHEMA: host preparation path required",out)},
+                })
+        ))
+    },
+{
+    if has_name(&identities,"") {
+        return Err("E_CONSUMPTION_SCHEMA: empty identity".to_string());
+    }
+    host_path(units,&relative,"E_CONSUMPTION_SCHEMA: host path required")?;
+    host_path(startup,&relative,"E_CONSUMPTION_SCHEMA: host path required")?;
+    if let Some((op,verifier,path))=preparation {
+        if op == "" || verifier == "" {
+            return Err("E_CONSUMPTION_SCHEMA: empty preparation operation".to_string());
+        }
+        host_path(path,&relative,"E_CONSUMPTION_SCHEMA: host preparation path required")?;
+    }
+    Ok(())
 }
 
 /// Schema errors on this row precede a duplicate ID. The caller discards
@@ -885,21 +977,18 @@ fn add_names(out:&mut Names,rows:&[Option<&str>])
 }
 
 /// Keep the endpoint's own configuration paths and only the profiles of this consumer.
-fn referenced_paths(out:&mut Names,units:&str,startup:&str,preparation:Option<&str>,
-    check:Option<&str>,profiles:&[Option<&str>])
+fn referenced_paths(out:&mut Names,row:&PathRefs)
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(old(out)),
     ensures vstd::std_specs::btree::btree_set_inv(final(out)),
         forall|n:Seq<char>| #[trigger] final(out).deep_view().contains(n) <==>
-            old(out).deep_view().contains(n) || n == units@ || n == startup@ ||
-            (preparation matches Some(p) && n == p@) || (check matches Some(p) && n == p@) ||
-            includes_name(profiles@,n),
+            old(out).deep_view().contains(n) || refers_to(row,n),
 {
-    out.insert(units.to_string());
-    out.insert(startup.to_string());
-    if let Some(p)=preparation {out.insert(p.to_string());}
-    if let Some(p)=check {out.insert(p.to_string());}
-    add_names(out,profiles);
+    out.insert(row.units.to_string());
+    out.insert(row.startup.to_string());
+    if let Some(p)=row.preparation {out.insert(p.to_string());}
+    if let Some(p)=row.check {out.insert(p.to_string());}
+    add_names(out,&row.profiles);
 }
 
 fn referenced_operations(out:&mut Names,producer:&str,caller:&str,evidence:&str,
@@ -1264,6 +1353,56 @@ fn matching_path(actual:Option<&str>,expected:&str) -> (same:bool)
     ensures same == (actual matches Some(path) && path@ == expected@),
 {
     match actual { Some(path)=>equal_text(path,expected),None=>false }
+}
+
+fn sole_method<T>(methods:Option<&[T]>) -> (out:Option<&T>)
+    ensures out == match methods {
+        Some(rows) if rows.len()==1 => Some(&rows@[0]),
+        _ => None,
+    },
+{
+    if let Some(rows)=methods {
+        if rows.len()==1 {return Some(&rows[0]);}
+    }
+    None
+}
+
+type ToolRow<'a,T> = (Option<&'a str>,&'a T);
+
+spec fn tool_matches<T>(row:ToolRow<T>,id:&str)->bool {
+    row.0 matches Some(name) && name@ == id@
+}
+
+fn first_tool<T>(tools:&[ToolRow<T>],id:&str,start:usize)->(index:Option<usize>)
+    requires start <= tools.len(),
+    ensures match index {
+        Some(i)=>start <= i < tools.len() && tool_matches(tools@[i as int],id) &&
+            forall|j:int| start <= j < i ==> !tool_matches(tools@[j],id),
+        None=>forall|j:int| start <= j < tools.len() ==> !tool_matches(tools@[j],id),
+    },
+{
+    for i in start..tools.len()
+        invariant start <= i, forall|j:int| start <= j < i ==> !tool_matches(tools@[j],id),
+    {
+        if matching_path(tools[i].0,id) {return Some(i);}
+    }
+    None
+}
+
+/// Invocation and preparation require a unique tool. Canonical participation
+/// uses the first declaration, even when another declaration has the same ID.
+fn startup_tool<'a,T>(tools:&[ToolRow<'a,T>],id:&str,unique:bool)->(out:Option<&'a T>)
+    ensures
+        (out == None && forall|j:int| 0 <= j < tools.len() ==> !tool_matches(tools@[j],id)) ||
+        (exists|i:int| 0 <= i < tools.len() && tool_matches(tools@[i],id) &&
+            (forall|j:int| 0 <= j < i ==> !tool_matches(tools@[j],id)) &&
+            out == if unique && (exists|j:int| i < j < tools.len() && tool_matches(tools@[j],id)) {
+                None
+            } else {Some(tools@[i].1)}),
+{
+    let i=first_tool(tools,id,0)?;
+    if unique && first_tool(tools,id,i+1).is_some() {return None;}
+    Some(tools[i].1)
 }
 
 fn sole_owner(owners:Option<&[String]>, expected:&str) -> (ok:bool)
