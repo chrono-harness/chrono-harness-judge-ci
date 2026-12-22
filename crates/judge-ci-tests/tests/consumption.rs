@@ -453,6 +453,28 @@ fn retired_contract_and_unknown_versions_fail_while_legacy_consumers_keep_meanin
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn installed_sources_require_one_producing_operation_not_one_matching_path() {
+    let mut s = host();
+    let source = s.documents[CORE]["install"][0]["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claims = &mut s.filemap["execution_scheduling"]["claims"];
+    claims["build.runner"]["outputs"] = json!([source, "crates/runner", "crates/runners/"]);
+    let check =
+        |s: &Endpoint| consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new());
+    let missing = format!("output {source} lacks one declared producer claim");
+    assert!(check(&s).unwrap_err().ends_with(&missing));
+    s.filemap["execution_scheduling"]["claims"]["build.runner"]["outputs"] =
+        json!(["crates/runner/", "crates/runner/target/"]);
+    assert_eq!(check(&s).unwrap().checked, paths(&["runner-startup"]));
+    s.filemap["execution_scheduling"]["claims"]["build.ci"]["outputs"] =
+        json!(["crates/ci/target/", "crates/runner/target/debug/"]);
+    assert!(check(&s).unwrap_err().ends_with(&missing));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn startup_claims_and_runner_binding_precede_fallback_and_argument_decode() {
     let reject = |s: &Endpoint| {
         consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err()

@@ -80,6 +80,8 @@ mod units;
 #[allow(unexpected_cfgs)]
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_collection;
+#[cfg(verus_keep_ghost)]
+use super::result_types::{CheckResult, Status};
 #[cfg(not(verus_keep_ghost))]
 use verified_collection::result_types::{CheckResult, Status};
 
@@ -2744,7 +2746,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9ce318c1c60be3efbb73e6513808824b23ce54711ed305bd4118771b59767cf8 Use evaluation, admitted_plan and execute_and_replay to bind project responses to their exact plans before replacements, post_snapshot and response_status.
+// verus-boundary 1ff9f9fa54d82c3c7383bd5481c27641238a682fe1fb6dca497a4920d19cf464 Pass native plans and execution replies through evaluation, admitted_plan and execute_and_replay, then feed ordered retirements to append_replacements before post_snapshot and response_status.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2868,22 +2870,12 @@ fn evaluate(
             },
         )?;
         operation_state = state;
-        for (old, replacement) in removed
-            .iter()
-            .filter_map(|(old, to)| to.as_ref().map(|to| (old, to)))
-        {
-            if failed_replacement(
-                selected.contains(replacement),
-                tests.get(replacement).map(String::as_str),
-            ) {
-                results.push(CheckResult {
-                    id: format!("replacement:{old}"),
-                    status: Status::Failed,
-                    cause: "required replacement did not execute successfully".into(),
-                    exit_code: None,
-                });
-            }
-        }
+        append_replacements(
+            &mut results,
+            &removed.iter().collect::<Vec<_>>(),
+            &selected,
+            &tests,
+        );
     }
     let not_required = collect::outside(
         &new.policy.bindings.keys().collect::<Vec<_>>(),
@@ -2927,6 +2919,10 @@ fn evaluate(
     Ok(response)
 }
 
+#[cfg(verus_keep_ghost)]
+pub use super::verified_text::{artifact_match, artifact_matches};
+#[cfg(not(verus_keep_ghost))]
+pub use crate::verified_collection::verified_text::artifact_matches;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
@@ -3743,34 +3739,6 @@ pub fn valid_id(bytes: &[u8]) -> (ok: bool)
     i != 0
 }
 
-pub open spec fn artifact_match(name: Seq<u8>, path: Seq<u8>, directory: bool) -> bool {
-    (!directory && name == path) || (0 < name.len() <= path.len() && name.last() == 47
-        && name == path.take(name.len() as int))
-}
-
-pub fn artifact_matches(name: &[u8], path: &[u8], directory: bool) -> (ok: bool)
-    ensures ok == artifact_match(name@, path@, directory),
-{
-    if name.len() > path.len() { return false; }
-    let exact = !directory && name.len() == path.len();
-    if !exact && (name.len() == 0 || name[name.len()-1] != b'/') { return false; }
-    let mut i = 0usize;
-    while i < name.len()
-        invariant i <= name.len() <= path.len(),
-            forall|j:int| 0 <= j < i ==> name@[j] == path@[j],
-        decreases name.len() - i,
-    {
-        if name[i] != path[i] {
-            assert(path@.take(name.len() as int)[i as int] == path@[i as int]);
-            return false;
-        }
-        i += 1;
-    }
-    assert(name@ =~= path@.take(name.len() as int));
-    if exact { assert(name@ =~= path@); }
-    true
-}
-
 pub open spec fn artifact_string(name: Seq<char>, path: &str, directory: bool) -> bool {
     exists|s:&str| s@ == name && artifact_match(s.spec_bytes(), path.spec_bytes(), directory)
 }
@@ -3794,6 +3762,68 @@ pub fn artifact_declared(entries: &[String], path: &str, directory: bool) -> (ok
         i += 1;
     }
     false
+}
+
+spec fn replacement_missing(target: &Option<String>, selected: &std::collections::BTreeSet<String>,
+    tests: &std::collections::BTreeMap<String,String>) -> bool {
+    match target {
+        None => false,
+        Some(name) => selected.deep_view().contains(name@)
+            && !tests.deep_view().contains_pair(name@, "passed"@),
+    }
+}
+
+spec fn replacement_rows(before: Seq<CheckResult>, after: Seq<CheckResult>,
+    failures: Seq<(&String,&Option<String>)>) -> bool {
+    after.len() == before.len() + failures.len() && after.take(before.len() as int) == before &&
+    forall|j:int| 0 <= j < failures.len() ==> {
+        let row = #[trigger] after[before.len() + j];
+        row.id@ == "replacement:"@ + failures[j].0@ && row.status == Status::Failed &&
+            row.cause@ == "required replacement did not execute successfully"@ && row.exit_code == None
+    }
+}
+
+/// Keep the execution prefix and append one failure per affected retirement, in map order.
+fn append_replacements(results: &mut Vec<CheckResult>, removed: &[(&String,&Option<String>)],
+    selected: &std::collections::BTreeSet<String>, tests: &std::collections::BTreeMap<String,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(selected), vstd::std_specs::btree::btree_map_inv(tests),
+    ensures replacement_rows(old(results)@,final(results)@,
+        removed@.filter(|row:(&String,&Option<String>)| replacement_missing(row.1,selected,tests))),
+{
+    let ghost failed = |row:(&String,&Option<String>)| replacement_missing(row.1,selected,tests);
+    assert(old(results)@.take(old(results)@.len() as int) =~= old(results)@);
+    for i in 0..removed.len()
+        invariant
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(selected), vstd::std_specs::btree::btree_map_inv(tests),
+            failed == (|row:(&String,&Option<String>)| replacement_missing(row.1,selected,tests)),
+            replacement_rows(old(results)@,results@,removed@.take(i as int).filter(failed)),
+    {
+        let entry = removed[i];
+        let missing = match entry.1 {
+            None => false,
+            Some(name) => {
+                let status = match tests.get(name) { Some(s) => Some(s.as_str()), None => None };
+                failed_replacement(selected.contains(name), status)
+            },
+        };
+        proof {
+            assert(missing == failed(entry));
+            assert(removed@.take(i+1) =~= removed@.take(i as int).push(entry));
+            removed@.take(i as int).lemma_filter_push(entry,failed);
+        }
+        if missing {
+            let mut id = "replacement:".to_string();
+            id.push_str(entry.0.as_str());
+            results.push(CheckResult {
+                id, status:Status::Failed,
+                cause:"required replacement did not execute successfully".to_string(), exit_code:None,
+            });
+            assert(results@.take(old(results)@.len() as int) =~= old(results)@);
+        }
+    }
+    assert(removed@.take(removed.len() as int) =~= removed@);
 }
 
 pub fn failed_replacement(selected: bool, status: Option<&str>) -> (failed: bool)

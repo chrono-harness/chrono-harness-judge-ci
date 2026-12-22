@@ -208,7 +208,20 @@ fn mock() {
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             log(op);
             let data = if op == "check-pairs-v1" {
-                assert_eq!(request["owners"], json!(["file:src.rs", "project:app"]));
+                assert_eq!(
+                    request["owners"],
+                    if !fixture["runner_order"].is_null() {
+                        json!([
+                            "file:.chrono-harness/ci/bootstrap-core.json",
+                            "file:src.rs",
+                            "project:app"
+                        ])
+                    } else if !fixture["history"].is_null() {
+                        json!(["file:map", "file:profile", "file:src.rs", "project:app"])
+                    } else {
+                        json!(["file:src.rs", "project:app"])
+                    }
+                );
                 Vec::new()
             } else {
                 serde_json::to_vec(&observe(&fixture, op, &request)).unwrap()
@@ -348,13 +361,24 @@ fn session(
                 log("base-tree-recheck");
             }
             let mut tree = json!({});
-            for name in ["profile", "config", "projects", "map", "judges", "src.rs"] {
+            for file in f["documents"]["map"]["files"].as_array().unwrap() {
+                let name = file["path"].as_str().unwrap();
+                let changed = name == "src.rs"
+                    || name == ".chrono-harness/ci/bootstrap-core.json"
+                    || (!f["history"].is_null() && matches!(name, "map" | "profile"));
                 tree[name] = json!({"kind":"blob","mode":"100644",
-                    "oid":if name=="src.rs" && q["endpoint"]=="candidate" {head} else {base}});
+                    "oid":if changed && q["endpoint"]=="candidate" {head} else {base}});
             }
             tree
         }
         "registry-at" | "registry-snapshot" => {
+            if q["endpoint"] == "base" && !f["history"].is_null() {
+                let mut values = f["documents"].clone();
+                values["map"] = f["history"]["map"].clone();
+                return Ok(
+                    json!({"effective_path":"config","values":values,"originals":{"config":"base"}}),
+                );
+            }
             if !f["startup"].is_null() {
                 assert_eq!(q["config"], "config");
                 let side = q["endpoint"].as_str().unwrap();
@@ -373,6 +397,10 @@ fn session(
             "originals":{"config":q["endpoint"]}})
         }
         "blob-bytes" => {
+            if &q["commit"] == base && !f["history"].is_null() {
+                assert_eq!(q["path"], "profile");
+                return Ok(json!(serde_json::to_vec(&f["history"]["profile"]).unwrap()));
+            }
             if !f["startup"].is_null() {
                 let side = if &q["commit"] == base {
                     "base"
@@ -389,6 +417,13 @@ fn session(
                     "profile" => {}
                     "config" | "effective" => {
                         return Ok(json!(serde_json::to_vec(config).unwrap()));
+                    }
+                    ".chrono-harness/ci/bootstrap-core.json"
+                        if side == "base" && !f["runner_order"].is_null() =>
+                    {
+                        let mut old = f["startup"][path].clone();
+                        old["operations"].as_array_mut().unwrap().swap(1, 2);
+                        return Ok(json!(serde_json::to_vec(&old).unwrap()));
                     }
                     _ => {
                         return Ok(json!(
@@ -407,8 +442,23 @@ fn session(
         "observation" => f["facts"].clone(),
         "checkout-index-issue" | "validate-request" => Value::Null,
         "required-units" | "unit-tests" => {
-            assert_eq!(q["selected"], json!(["test:app"]));
             assert_eq!(&q["units"], &config["execution_units"]["units"]);
+            if !f["runner_order"].is_null() {
+                assert_eq!(
+                    q["selected"],
+                    json!(["test:app", "test:host-bootstrap-native-tests"])
+                );
+                return Ok(if op == "required-units" {
+                    json!(["ci", "runner"])
+                } else {
+                    match q["unit"].as_str().unwrap() {
+                        "ci" => json!(["test:app"]),
+                        "runner" => json!(["test:host-bootstrap-native-tests"]),
+                        _ => panic!("unexpected unit"),
+                    }
+                });
+            }
+            assert_eq!(q["selected"], json!(["test:app"]));
             if op == "unit-tests" {
                 assert_eq!(q["unit"], "ci");
                 json!(["test:app"])
@@ -441,9 +491,11 @@ fn session(
                 "sha256":if fault=="hash" { hash(&[]) } else {sha}})
         }
         "validate-portable-binding" => {
-            assert_eq!(
-                q["binding"]["result"]["scope"],
-                json!({"kind":"unit","unit":"ci"})
+            let scope = &q["binding"]["result"]["scope"];
+            assert_eq!(scope["kind"], "unit");
+            assert!(
+                scope["unit"] == "ci"
+                    || (!f["runner_order"].is_null() && scope["unit"] == "runner")
             );
             assert!(q["transport"].is_null());
             Value::Null
@@ -463,15 +515,23 @@ fn session(
         }
         "scoped-report-path" => {
             if q["scope"]["kind"] == "unit" {
-                json!(".chrono-harness/state/ci")
+                config["execution_units"]["units"][q["scope"]["unit"].as_str().unwrap()]["report_path"].clone()
             } else {
                 json!(".chrono-harness/state/main")
             }
         }
         "artifact-directories" => json!([".chrono-harness/state/"]),
         "prepare-output-binding" => {
-            assert_eq!(q["methods"][0]["operation"], "build");
-            assert_eq!(q["methods"][1]["operation"], "check");
+            if q["methods"][0]["operation"] == "test.host-bootstrap-native-tests" {
+                assert_eq!(q["methods"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    q["methods"][0]["argv"],
+                    json!(["test.host-bootstrap-native-tests"])
+                );
+            } else {
+                assert_eq!(q["methods"][0]["operation"], "build");
+                assert_eq!(q["methods"][1]["operation"], "check");
+            }
             assert_eq!(q["registry"], f["documents"]["map"]);
             Value::Null
         }
@@ -523,17 +583,56 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
     let planning = json!({"previous":endpoint,"candidate":endpoint,"test_operations":{"test:app":["build","check"]}});
     match op {
         "filemap-view-v1" => {
-            json!({"filemap":docs["map"],"projects":docs["projects"],"config":q["documents"]["profile"]})
+            json!({"filemap":q["documents"]["map"],"projects":docs["projects"],"config":q["documents"]["profile"]})
         }
-        "scoped-execution-v1" => json!({"test:app":[{"operation":"build","owner":"project:app"}]}),
+        "scoped-execution-v1" => {
+            let mut bindings = json!({"test:app":[{"operation":"build","owner":"project:app"}]});
+            if !q["filemap"]["execution_plans"]["test:alpha"].is_null() {
+                for name in ["test:alpha", "test:beta", "test:gamma"] {
+                    bindings[name] = bindings["test:app"].clone();
+                }
+            }
+            bindings
+        }
         "scoped-startup-v1" => {
-            json!({"bindings":{"test:app":[{"operation":"build","owner":"project:app"}]},
+            let mut bindings = json!({"test:app":[{"operation":"build","owner":"project:app"}]});
+            if !f["runner_order"].is_null() {
+                assert_eq!(
+                    q["filemap"]["execution_scheduling"],
+                    docs["map"]["execution_scheduling"]
+                );
+                bindings["test:host-bootstrap-native-tests"] = json!([{"operation":"test.host-bootstrap-native-tests","owner":"project:bootstrap"}]);
+            }
+            json!({"bindings":bindings,
             "startup":f["startup"]["startup_execution"]})
         }
-        "check-unit-assignments-v1" => Value::Null,
+        "check-unit-assignments-v1" => {
+            if !f["runner_order"].is_null() {
+                assert_eq!(
+                    q["execution_units"]["units"],
+                    docs["config"]["execution_units"]["units"]
+                );
+                assert_eq!(q["plans"], docs["map"]["execution_plans"]);
+            }
+            Value::Null
+        }
         "closure-v1" => {
-            assert_eq!(q["seeds"][0]["node"], "file:src.rs");
-            let mut reached = vec!["file:src.rs"];
+            let mut reached = if !f["runner_order"].is_null() {
+                vec!["file:.chrono-harness/ci/bootstrap-core.json", "file:src.rs"]
+            } else if !f["history"].is_null() {
+                vec!["file:map", "file:profile", "file:src.rs"]
+            } else {
+                vec!["file:src.rs"]
+            };
+            assert_eq!(
+                q["seeds"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x["node"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                reached
+            );
             if f["fault"] == "affected" {
                 reached.push("file:effective");
             }
@@ -551,6 +650,17 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
         "ci-transition-v1" => {
             let result = if q["mode"] == "full-schedule" {
                 planning
+            } else if !f["history"].is_null() {
+                assert_eq!(
+                    q["retired"],
+                    json!(["test:alpha", "test:beta", "test:gamma"])
+                );
+                assert_eq!(q["documents"][0]["map"], f["history"]["map"]);
+                assert_eq!(q["documents"][1]["map"], docs["map"]);
+                json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":{
+                    "test:alpha":{"replacement":"test:app","context":"A"},
+                    "test:beta":{"replacement":null,"context":"B"},
+                    "test:gamma":{"replacement":"test:app","context":"C"}}})
             } else {
                 json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":{}})
             };
@@ -560,6 +670,13 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             assert_eq!(q["previous"]["commit"], f["base"]);
             assert_eq!(q["candidate"]["commit"], f["head"]);
             assert_eq!(q["operations"][1]["method"]["operation"], "check");
+            if !f["runner_order"].is_null() {
+                assert_eq!(
+                    q["operations"][2]["method"]["operation"],
+                    "test.host-bootstrap-native-tests"
+                );
+                log("source-evidence");
+            }
             json!({"previous":f["base"],"candidate":f["head"],"error":null,"git_facts":null})
         }
         "impact-views-v1" => {
@@ -609,6 +726,8 @@ fn process(tool: &Path, arg: &str) -> Value {
 
 #[cfg(not(verus_keep_ghost))]
 fn single(f: &Value, op: &str, q: &Value) -> Value {
+    const EVIDENCE: &str = "test:host-bootstrap-native-tests";
+    const RUN: &str = "test.host-bootstrap-native-tests";
     let root = env::current_dir().unwrap();
     let tool = root.join("compiler");
     let fault = &f["fault"];
@@ -616,10 +735,25 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
         "selected-host-config-v1" => f["documents"]["config"].clone(),
         "check-invocation-v1" => Value::Null,
         "scoped-operations-v1" | "prepare-scoped-plan-v1" => {
-            assert_eq!(q["graph"]["selected"], json!(["test:app"]));
+            let selection = &q["graph"]["selected"];
+            let runner = selection == &json!([EVIDENCE]);
+            let mut order = if runner {
+                f["runner_order"].clone()
+            } else {
+                f["order"].clone()
+            };
+            if !runner && selection != &json!(["test:app"]) {
+                assert_eq!(op, "scoped-operations-v1");
+                assert_eq!(selection, &json!(["test:app", EVIDENCE]));
+                order["selected"][EVIDENCE] = f["runner_order"]["selected"][EVIDENCE].clone();
+                order["operations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(f["runner_order"]["operations"][0].clone());
+            }
             assert_eq!(q["graph"]["methods"], f["methods"]);
             if op == "scoped-operations-v1" {
-                return f["order"].clone();
+                return order;
             }
             assert_eq!(q["environment"], json!({"A":"local"}));
             assert_eq!(q["binding"]["candidate"], f["head"]);
@@ -627,6 +761,8 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                 q["report_path"],
                 if f["global"] == true {
                     ".chrono-harness/state/main"
+                } else if runner {
+                    ".chrono-harness/state/runner"
                 } else {
                     ".chrono-harness/state/ci"
                 }
@@ -637,7 +773,7 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             version["stdout_bytes"] = json!(text.as_bytes());
             version["stdout_sha256"] = json!(hash(text.as_bytes()));
             json!({"schema":"plan","identity":"fixed","binding":q["binding"],"root":root,
-                "environment":q["environment"],"selected":f["order"]["selected"],"operations":f["order"]["operations"],
+                "environment":q["environment"],"selected":order["selected"],"operations":order["operations"],"scheduling":q["scheduling"],
                 "tools":{"compiler":{"program":"./compiler","path":tool,"basename":"compiler",
                 "sha256":hash(&[]),"version":version}}})
         }
@@ -675,10 +811,18 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             assert_eq!(q["routes"]["timeout_seconds"], 7);
             assert_eq!(q["routes"]["output_limit_bytes"], 65536);
             assert_eq!(q["routes"]["sha256"], hash(&[]));
-            assert_eq!(q["plan"]["operations"], f["order"]["operations"]);
+            let runner = q["plan"]["selected"].get(EVIDENCE).is_some();
+            let test = if runner { EVIDENCE } else { "test:app" };
+            let names: &[&str] = if runner { &[RUN] } else { &["build", "check"] };
+            let order = if runner {
+                &f["runner_order"]
+            } else {
+                &f["order"]
+            };
+            assert_eq!(q["plan"]["operations"], order["operations"]);
             let mut rows = vec![];
             let mut blocked = vec![];
-            for name in ["build", "check"] {
+            for &name in names {
                 if fault == "blocked" && name == "check" {
                     blocked.push(
                         json!({"operation":name,"status":"blocked","error":"prerequisite failed"}),
@@ -712,11 +856,26 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                 }
                 rows.push(row);
             }
-            json!({"results":{"plan":"fixed","selected":["test:app"],"tests":{"test:app":if fault=="blocked" {"failed"}else{"passed"}},
+            // Isolate the test verdict from the two successful operation receipts.
+            let status = if fault == "blocked" || fault == "replacement-failed" {
+                "failed"
+            } else {
+                "passed"
+            };
+            let tests = if fault == "missing-test" {
+                json!({})
+            } else {
+                json!({(test):status})
+            };
+            json!({"results":{"plan":"fixed","selected":[test],"tests":tests,
                 "executed":rows,"blocked":blocked,"operation_state":{"sample":"terminal"}}})
         }
         "check-plan-receipts-v1" => {
             assert_eq!(q["plan"]["identity"], "fixed");
+            if q["plan"]["selected"].get(EVIDENCE).is_some() {
+                assert_eq!(q["receipts"][RUN]["operation"], RUN);
+                return json!({"plan":"fixed","operations":{(RUN):null}});
+            }
             assert_eq!(q["receipts"]["check"]["operation"], "check");
             if fault == "expand" {
                 assert!(q["receipts"].get("build").is_none());

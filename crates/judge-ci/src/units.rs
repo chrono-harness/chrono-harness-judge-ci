@@ -1,9 +1,13 @@
+#[cfg(verus_keep_ghost)]
+use super::judge_request::{artifact_declared, artifact_string, id_char, valid_id};
 #[cfg(not(verus_keep_ghost))]
 use super::*;
 #[cfg(not(verus_keep_ghost))]
 use crate::runtime_session::Session;
 #[cfg(not(verus_keep_ghost))]
 use crate::wire::{Scope, Unit};
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 use vstd::prelude::*;
 
@@ -86,6 +90,11 @@ pub fn nested_report(a:&[u8], b:&[u8]) -> (nested:bool)
     true
 }
 
+spec fn disjoint(paths: Seq<Seq<u8>>) -> bool {
+    forall|i:int,j:int| 0 <= i < paths.len() && 0 <= j < paths.len()
+        ==> !descendant(paths[i],paths[j])
+}
+
 pub fn separate_reports(paths:&[&[u8]]) -> (ok:bool)
     ensures ok == (forall|i:int,j:int| 0 <= i < paths.len() && 0 <= j < paths.len()
         ==> !descendant(paths@[i]@,paths@[j]@)),
@@ -102,6 +111,120 @@ pub fn separate_reports(paths:&[&[u8]]) -> (ok:bool)
         }
     }
     true
+}
+
+type UnitRow<'a> = (&'a str,&'a str,usize);
+enum ReportIssue<'a> { Empty, Id(&'a str), Path(String), Assignment, Overlap }
+
+spec fn used(rows: Seq<UnitRow>, end: int, output: &str, name: Seq<char>) -> bool {
+    name == output@ || exists|j:int| 0 <= j < end && rows[j].1@ == name
+}
+
+#[verifier::prophetic]
+spec fn row_outcome<'a,F:Fn(&'a str)->Result<(),String>>(
+    rows: Seq<UnitRow<'a>>, i:int, output:&str, artifacts:Seq<String>, path:&F,
+    problem:Option<ReportIssue<'a>>,
+) -> bool {
+    let (id,name,n) = rows[i];
+    let valid = id.spec_bytes().len() > 0 && forall|k:int| 0 <= k < id.spec_bytes().len()
+        ==> id_char(#[trigger] id.spec_bytes()[k]);
+    let declared = exists|j:int| 0 <= j < artifacts.len() &&
+        artifact_string((#[trigger] artifacts[j])@, name, true);
+    if !valid { problem == Some(ReportIssue::Id(id)) }
+    else { match problem {
+        Some(ReportIssue::Path(e)) => path.ensures((name,), Err(e)),
+        _ => (exists|v:()| path.ensures((name,),Ok(v))) && problem ==
+            if declared && !used(rows,i,output,name@) && n > 0 { None }
+            else { Some(ReportIssue::Assignment) },
+    } }
+}
+
+/// Inspect each declared report in order. An ancestor conflict is considered
+/// only after every unit has a valid, distinct path and a nonempty assignment.
+fn check_reports<'a,F:Fn(&'a str)->Result<(),String>>(
+    rows:&[UnitRow<'a>], output:&'a str, artifacts:&[String], path:F,
+) -> (result:Result<(),ReportIssue<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        forall|i:int| 0 <= i < rows.len() ==> path.requires((rows@[i].1,)),
+    ensures if rows.len() == 0 { result == Err(ReportIssue::Empty) } else {
+        let all = seq![output.spec_bytes()] + rows@.map_values(|r:UnitRow| r.1.spec_bytes());
+        let separate = disjoint(all);
+        match result {
+            Ok(()) => separate && forall|i:int| 0 <= i < rows.len()
+                ==> row_outcome(rows@,i,output,artifacts@,&path,None),
+            Err(ReportIssue::Overlap) => !separate && forall|i:int| 0 <= i < rows.len()
+                ==> row_outcome(rows@,i,output,artifacts@,&path,None),
+            Err(e) => exists|i:int| 0 <= i < rows.len() &&
+                row_outcome(rows@,i,output,artifacts@,&path,Some(e)) &&
+                forall|j:int| 0 <= j < i ==> row_outcome(rows@,j,output,artifacts@,&path,None),
+        }
+    },
+{
+    if rows.len() == 0 { return Err(ReportIssue::Empty); }
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(output);
+    let mut paths = vec![output.as_bytes()];
+    for i in 0..rows.len()
+        invariant rows.len() > 0,
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&seen),
+            forall|k:int| 0 <= k < rows.len() ==> path.requires((rows@[k].1,)),
+            forall|name:Seq<char>| seen.deep_view().contains(name) == used(rows@,i as int,output,name),
+            paths.len() == i + 1, paths@[0]@ == output.spec_bytes(),
+            forall|j:int| 0 <= j < i ==> paths@[j+1]@ == rows@[j].1.spec_bytes(),
+            forall|j:int| 0 <= j < i ==> row_outcome(rows@,j,output,artifacts@,&path,None),
+    {
+        let (key,report,tests) = rows[i];
+        if !valid_id(key.as_bytes()) {
+            assert(row_outcome(rows@,i as int,output,artifacts@,&path,Some(ReportIssue::Id(key))));
+            return Err(ReportIssue::Id(key));
+        }
+        match path(report) {
+            Ok(_value) => { assert(path.ensures((report,),Ok(_value))); },
+            Err(e) => {
+                assert(row_outcome(rows@,i as int,output,artifacts@,&path,Some(ReportIssue::Path(e))));
+                return Err(ReportIssue::Path(e));
+            },
+        }
+        let declared = artifact_declared(artifacts,report,true);
+        let unique = seen.insert(report);
+        proof {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+            assert(unique == !used(rows@,i as int,output,report@));
+        }
+        if !unit_assignment(declared,unique,tests) {
+            assert(row_outcome(rows@,i as int,output,artifacts@,&path,Some(ReportIssue::Assignment)));
+            return Err(ReportIssue::Assignment);
+        }
+        paths.push(report.as_bytes());
+        assert(row_outcome(rows@,i as int,output,artifacts@,&path,None));
+        assert forall|name:Seq<char>| seen.deep_view().contains(name) == used(rows@,i+1,output,name) by {
+            if report@ == name { assert(rows@[i as int].1@ == name); }
+        }
+    }
+    let ghost all = seq![output.spec_bytes()] + rows@.map_values(|r:UnitRow| r.1.spec_bytes());
+    assert forall|i:int| 0 <= i < paths.len() implies paths@[i]@ == all[i] by {
+        if i > 0 { assert(paths@[i]@ == rows@[i-1].1.spec_bytes()); }
+    }
+    let separate = separate_reports(&paths);
+    proof {
+        assert(all.len() == paths.len());
+        if separate {
+            assert forall|i:int,j:int| 0 <= i < all.len() && 0 <= j < all.len() implies
+                !descendant(all[i],all[j]) by {
+                assert(!descendant(paths@[i]@,paths@[j]@));
+            }
+        } else if disjoint(all) {
+            assert forall|i:int,j:int| 0 <= i < paths.len() && 0 <= j < paths.len() implies
+                !descendant(paths@[i]@,paths@[j]@) by {
+                assert(!descendant(all[i],all[j]));
+            }
+            assert(false);
+        }
+    }
+    if !separate { return Err(ReportIssue::Overlap); }
+    Ok(())
 }
 
 pub fn assignment_inputs<T,U>(units:Option<T>, shared:Option<U>)
@@ -187,7 +310,7 @@ pub(super) fn report_path(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 853a31989f1261a98a4187785e15380b080c2ec303edb694fef84891873e8060 Project native unit declarations into unit_schema, checked_units, unit_assignment and separate_reports.
+// verus-boundary e930cf9a95d1b27ad50f1cbbdd8474dbac7690215eaefb76a18871f79ce12ca2 Project the ordered unit map, output and artifacts into unit_schema, checked_units and check_reports. Render the first admission or path error.
 pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), String> {
     if !unit_schema(
         &config.schema,
@@ -213,27 +336,20 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
         UnitError::Units => "v3 requires explicit units".to_string(),
         UnitError::Shared => "v3 requires explicit shared_operations".to_string(),
     })?;
-    if units.is_empty() {
-        return Err("CI units must be nonempty".into());
-    }
-    let mut paths = BTreeSet::from([config.report_path.as_bytes()]);
-    for (key, unit) in units {
-        id(key).map_err(|_| format!("invalid CI unit ID: {key:?}"))?;
-        artifact_path(&unit.report_path)?;
-        if !unit_assignment(
-            policy.in_artifact_directory(&unit.report_path),
-            paths.insert(unit.report_path.as_bytes()),
-            unit.tests.len(),
-        ) {
-            return Err(
-                "CI unit report collision, undeclared artifact or empty test assignment".into(),
-            );
+    let rows: Vec<_> = units
+        .iter()
+        .map(|(key, unit)| (key.as_str(), unit.report_path.as_str(), unit.tests.len()))
+        .collect();
+    check_reports(&rows, &config.report_path, &policy.artifacts, artifact_path).map_err(|e| match e
+    {
+        ReportIssue::Empty => "CI units must be nonempty".into(),
+        ReportIssue::Id(key) => format!("invalid CI unit ID: {key:?}"),
+        ReportIssue::Path(error) => error,
+        ReportIssue::Assignment => {
+            "CI unit report collision, undeclared artifact or empty test assignment".into()
         }
-    }
-    if !separate_reports(&paths.into_iter().collect::<Vec<_>>()) {
-        return Err("CI report paths overlap".into());
-    }
-    Ok(())
+        ReportIssue::Overlap => "CI report paths overlap".into(),
+    })
 }
 
 /// A report change affects all producers. A membership edit affects the moved tests.
