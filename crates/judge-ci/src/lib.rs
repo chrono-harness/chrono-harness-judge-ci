@@ -2107,7 +2107,7 @@ fn previous_snapshot(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 05964fb8d11d0c0d773d7daa2e79063f18da5798560e2f9eca5213e9631b4afd Use forward_file_registration on fixed tree and FILEMAP values, then validate_repair on the ordered raw document reads before comparing project and unit declarations.
+// verus-boundary 326fcdeda23e44f53dc5d5962015f3338347e2685e67c784964b45ad2bd76218 Supply fixed endpoint counts to repair_target and read raw documents for validate_repair and registration_document_additions before comparing projects and units.
 fn repaired_inventory(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2117,8 +2117,8 @@ fn repaired_inventory(
     new: &Snapshot,
 ) -> Result<BTreeSet<String>, String> {
     let root = &req.host_root;
-    let repaired_files = if let Some(old) = old.filter(|old| old.files.len() != old.tree.len()) {
-        let previous = base.ok_or("missing previous commit")?;
+    let previous = repair_target(old.map(|s| (s, s.files.len(), s.tree.len())), base)?;
+    let repaired_files = if let Some((old, previous)) = previous {
         let repaired = forward_file_registration(
             previous,
             &p.filemap,
@@ -3522,6 +3522,29 @@ pub fn file_seed(path: &str) -> (seed: String)
     let mut seed = "file:".to_string();
     seed.push_str(path);
     seed
+}
+
+/// read_file_rows already rejects duplicate and absent registered paths.
+/// Only an incomplete historical inventory enters the repair checks.
+fn repair_target<'a,'b,T>(old:Option<(&'a T,usize,usize)>,base:Option<&'b str>)
+    -> (target:Result<Option<(&'a T,&'b str)>,&'static str>)
+    ensures target == match old {
+        Some((snapshot,files,tracked)) if files != tracked => match base {
+            None=>Err("missing previous commit"),
+            Some(previous)=>Ok(Some((snapshot,previous))),
+        },
+        _=>Ok(None),
+    },
+{
+    if let Some((snapshot,files,tracked))=old {
+        if files!=tracked {
+            return match base {
+                Some(previous)=>Ok(Some((snapshot,previous))),
+                None=>Err("missing previous commit"),
+            };
+        }
+    }
+    Ok(None)
 }
 
 spec fn aligned(left:Seq<&String>,right:Seq<&String>) -> bool {

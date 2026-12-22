@@ -445,6 +445,34 @@ fn preparation_requires_registered_invocation_and_early_verification() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn startup_registration_precedes_cached_documents_and_preserved_read_errors() {
+    let check =
+        |s: &Endpoint| consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new());
+    let mut s = host();
+    let files = s.filemap["files"].as_array_mut().unwrap();
+    let index = files.iter().position(|f| f["path"] == UNITS).unwrap();
+    let row = files.remove(index);
+    files.push(json!({"path":null}));
+    let unregistered = format!("E_CONSUMPTION: runner-startup: unregistered input {UNITS}");
+    assert_eq!(check(&s).unwrap_err(), unregistered);
+    let doc = s.documents.remove(UNITS).unwrap();
+    s.unavailable
+        .insert(UNITS.to_owned(), "original read failed".into());
+    assert_eq!(check(&s).unwrap_err(), unregistered);
+    s.filemap["files"].as_array_mut().unwrap().push(row);
+    assert_eq!(
+        check(&s).unwrap_err(),
+        format!("E_CONSUMPTION: runner-startup: missing input {UNITS}: original read failed")
+    );
+    s.documents.insert(UNITS.to_owned(), doc);
+    assert_eq!(
+        check(&s).unwrap().required_tests,
+        paths(&["test:host-bootstrap-native-tests"])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn node_only_inputs_and_endpoint_specific_owners_reach_startup_evidence() {
     let mut old = host();
     let mut new = host();

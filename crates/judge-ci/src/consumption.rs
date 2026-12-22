@@ -163,24 +163,27 @@ impl Endpoint {
             .ok_or_else(|| "missing startup execution declarations".to_owned())
     }
 
-    // verus-boundary 1f88d12945a1ec140657ccf2346470fa667ca51b072e49e4abe22e73c5988b0d Resolve a FILEMAP path in the native JSON document cache and preserve read failures.
+    // verus-boundary 03edb087d61d5c1f9457562c8f807af72aa08af159a1dbc6c46bb26cdad107ad Expose FILEMAP row strings and the native cache to registered_document. Retain the original read error only on a registered cache miss.
     fn document(&self, path: &str) -> Result<&Value, String> {
-        if !self.filemap["files"]
+        let rows = self.filemap["files"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .any(|f| f["path"] == path)
-        {
-            return Err(format!("unregistered input {path}"));
-        }
-        self.documents.get(path).ok_or_else(|| {
-            format!(
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        registered_document(
+            rows,
+            path,
+            |row| row["path"].as_str(),
+            || self.documents.get(path),
+        )
+        .map_err(|issue| match issue {
+            DocumentIssue::Unregistered => format!("unregistered input {path}"),
+            DocumentIssue::Missing => format!(
                 "missing input {path}: {}",
                 self.unavailable
                     .get(path)
                     .map(String::as_str)
                     .unwrap_or("unavailable")
-            )
+            ),
         })
     }
     // verus-boundary 5944f561b688c45b8ed62ec320d1d9fcbe8ab0e89531e039536917b8e646ce1a Project profile and check paths from native JSON and pass the endpoint's configuration paths to referenced_paths.
@@ -972,6 +975,48 @@ fn check_chains<'a,T,F:Fn(ChainRow<'a,T>)->Result<bool,String>,V:Fn(&'a T)->Resu
         }
     }
     Ok(())
+}
+
+enum DocumentIssue { Unregistered, Missing }
+
+#[verifier::prophetic]
+spec fn other_path<'a,T,F:Fn(&'a T)->Option<&'a str>>(row:&'a T,field:F,path:&str)->bool {
+    exists|s:Option<&str>| field.ensures((row,),s) && !(s matches Some(p) && p@==path@)
+}
+
+/// A cached document or read error is relevant only if the endpoint registers the path.
+fn registered_document<'a,T,V,F:Fn(&'a T)->Option<&'a str>,D:FnOnce()->Option<&'a V>>(
+    rows:&'a [T],path:&str,field:F,read:D) -> (out:Result<&'a V,DocumentIssue>)
+    requires forall|i:int| 0 <= i < rows.len() ==> field.requires((&rows@[i],)),
+        read.requires(()),
+    ensures match out {
+        Err(DocumentIssue::Unregistered)=>forall|i:int| 0 <= i < rows.len() ==>
+            other_path(&rows@[i],field,path),
+        _=>(exists|i:int,p:&str| 0 <= i < rows.len() && field.ensures((&rows@[i],),Some(p)) && p@==path@)
+            && match out {
+                Ok(v)=>read.ensures((),Some(v)),
+                Err(_)=>read.ensures((),None),
+            },
+    },
+{
+    for i in 0..rows.len()
+        invariant forall|k:int| 0 <= k < rows.len() ==> field.requires((&rows@[k],)),
+            read.requires(()),
+            forall|j:int| 0 <= j < i ==> other_path(&rows@[j],field,path),
+    {
+        let name=field(&rows[i]);
+        if let Some(p)=name {
+            if equal_text(p,path) {
+                return match read() {
+                    None=>Err(DocumentIssue::Missing),
+                    Some(v)=>Ok(v),
+                };
+            }
+        }
+        assert(field.ensures((&rows@[i as int],),name));
+        assert(other_path(&rows@[i as int],field,path));
+    }
+    Err(DocumentIssue::Unregistered)
 }
 
 enum TestIssue<'a> { Missing, Name, Lookup(String), Dangling(&'a str) }
