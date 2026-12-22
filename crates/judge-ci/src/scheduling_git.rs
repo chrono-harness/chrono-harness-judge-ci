@@ -391,7 +391,7 @@ fn exchange<T: DeserializeOwned>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-pub(super) struct Connection<I = ChildStdin, O = ChildStdout, C = Child> {
+pub struct Connection<I = ChildStdin, O = ChildStdout, C = Child> {
     pub(super) child: C,
     pub(super) wait: fn(&mut C) -> std::io::Result<std::process::ExitStatus>,
     pub(super) input: Option<I>,
@@ -433,20 +433,34 @@ impl<I, O, C> Drop for Connection<I, O, C> {
 
 #[cfg(not(verus_keep_ghost))]
 #[derive(Default)]
-pub(crate) struct Reader<S = Option<RefCell<Connection>>> {
+pub struct Reader<S = Option<RefCell<Connection>>> {
     pub(super) root: PathBuf,
     pub(super) base: Option<String>,
     pub(super) candidate: String,
     pub(super) connection: S,
 }
 #[cfg(not(verus_keep_ghost))]
-impl Reader {
-    // verus-boundary 84a4e54986b0eb78fa160b629ea157a115bacb206746e9923693d3b38c3a65a5 Supply local canonicalization and PATH lookup to reader_program and transfer Git descriptors to the child.
+pub type Connected<I, O, C> = Reader<Option<RefCell<Connection<I, O, C>>>>;
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b135053f5a4d147853a745caf49c3b3704c9f96ed335731a31982b6b9bc2f338 Spawn the configured Git facts child, transferring its piped stdin and stdout to the connection.
+pub(crate) fn spawn_git(
+    command: &mut Command,
+) -> std::io::Result<(Option<ChildStdin>, ChildStdout, Child)> {
+    let mut child = command.spawn()?;
+    Ok((child.stdin.take(), child.stdout.take().unwrap(), child))
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: Write, O: Read, C> Connected<I, O, C> {
+    // verus-boundary 53546aa7f8e811b5f5b8587042c7334f446debf36f0522b27b689495b604efe5 Supply local canonicalization and PATH lookup to reader_program and connect the configured git-facts-v1 command to the typed pipes.
     pub fn open(
         root: &Path,
         base: Option<&str>,
         candidate: &str,
         header: Value,
+        spawn: &dyn Fn(&mut Command) -> std::io::Result<(Option<I>, O, C)>,
+        wait: fn(&mut C) -> std::io::Result<std::process::ExitStatus>,
     ) -> Result<(Self, Value), String> {
         let local = root.join(".chrono-harness/bin/chrono-harness");
         // The runner seals this path into the full collection request.
@@ -463,16 +477,13 @@ impl Reader {
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("start git-facts-v1: {e}"))?;
-        let input = child.stdin.take();
-        let output = BufReader::new(child.stdout.take().unwrap());
+        let (input, output, child) =
+            spawn(&mut command).map_err(|e| format!("start git-facts-v1: {e}"))?;
         let mut connection = Connection {
             child,
-            wait: Child::wait,
+            wait,
             input,
-            output,
+            output: BufReader::new(output),
         };
         let header = connection.call(header)?;
         Ok((
@@ -510,8 +521,8 @@ impl<I: Write, O: Read, C> Reader<Option<RefCell<Connection<I, O, C>>>> {
             json!({"op":"verify-tree","endpoint":self.endpoint(oid)?}),
         )
     }
-    // verus-boundary 448da36dc06f5dcdb4d2b33984bdaa5d6f958e61ea7d185559dcd46fcb5bda54 Fetch the typed registry-at reply from the checked Git endpoint.
-    pub fn registry_snapshot(
+    // verus-boundary 4bb22d2ecee419f684234ffaba9c32731b7334292de9e8d5d846dbdf2221d51a Fetch the typed registry-at reply from the checked Git endpoint.
+    pub(crate) fn registry_snapshot(
         &self,
         root: &Path,
         oid: &str,
@@ -544,8 +555,8 @@ impl<I: Write, O: Read, C> Reader<Option<RefCell<Connection<I, O, C>>>> {
         self.endpoint(oid)?;
         self.call(root, json!({"op":"blob-bytes","commit":oid,"path":path}))
     }
-    // verus-boundary ca383bcf3ba0015f200e990478eec16c49ca98652b1e23fcb9a191a39c1a6e1c Request tree-entries from a checked endpoint with the candidate output mode flag.
-    pub fn tree(&self, root: &Path, oid: &str) -> Result<BTreeMap<String, Entry>, String> {
+    // verus-boundary 0e9725bcadee5acb1cab9e7184b19e3fcff5765573fee33c7d9d5bbc96f46ffc Request tree-entries from a checked endpoint with the candidate output mode flag.
+    pub(crate) fn tree(&self, root: &Path, oid: &str) -> Result<BTreeMap<String, Entry>, String> {
         self.call(
             root,
             json!({"op":"tree-entries","endpoint":self.endpoint(oid)?,"retain_output_modes":oid == self.candidate}),

@@ -1403,7 +1403,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary aa92e3f06f16f0bf5834abec0a6e07cdf696f65b5dea2270efb917f90e58fa74 Pass ordered plan names through outside for both partitions, bind native JSON to Partition and same_execution_plan, retain original_failure and serialize the collection verdict.
+// verus-boundary df5405de566cff995c8e7f4d82eb121f084133cf3ac71aecf5d16f705a09bfd6 Pass ordered plan names through outside for both partitions, bind native JSON to Partition and same_execution_plan, retain original_failure and serialize the collection verdict.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -1517,7 +1517,12 @@ fn collect_checked(
             methods,
             execute: &snapshot.execute,
         }
-        .ordered(&req.host_root, &routes, Some(&plan.binding))?;
+        .ordered(
+            &req.host_root,
+            &routes,
+            Some(&plan.binding),
+            super::route_query::read,
+        )?;
         if !same_execution_plan(
             plan.scheduling == snapshot.scheduling,
             || object!(chosen) == object!(plan.selected),

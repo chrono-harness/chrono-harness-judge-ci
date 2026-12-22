@@ -33,6 +33,9 @@ pub mod project_pairs;
 #[cfg(not(verus_keep_ghost))]
 mod route_query;
 #[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+pub use route_query::SourceEndpoint;
+#[cfg(not(verus_keep_ghost))]
 mod route_wire;
 #[cfg(not(verus_keep_ghost))]
 mod runtime_session;
@@ -199,7 +202,50 @@ struct Snapshot {
     startup: Option<consumption::StartupDeclarations>,
 }
 #[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+pub use scheduling_git::Connected;
+#[cfg(not(verus_keep_ghost))]
 use scheduling_git::{FilemapReservations, InventoryTree, Reader, regular_blob_mode};
+#[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+pub use source_observations::GitEvidence;
+#[cfg(not(verus_keep_ghost))]
+use std::io::{Read, Write};
+
+/// Process boundaries of the scoped inventory. Both production entrypoints use HOST.
+#[cfg(not(verus_keep_ghost))]
+#[doc(hidden)]
+pub struct ScopedCommands<'a, I, O, C> {
+    pub spawn_git: &'a dyn Fn(&mut std::process::Command) -> std::io::Result<(Option<I>, O, C)>,
+    pub wait_git: fn(&mut C) -> std::io::Result<std::process::ExitStatus>,
+    pub invoke: &'a impact_query::Invoke<'a>,
+    pub runner: &'a dyn Fn(&Path, &str, &Value) -> Result<(), String>,
+    pub index: &'a dyn Fn(&Path, &'static str, Value) -> Result<Option<IndexIssue>, String>,
+    pub ordered: &'a dyn Fn(&Path, &Path, &str, &Value) -> Result<route_query::Ordered, String>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+const HOST: ScopedCommands<
+    'static,
+    std::process::ChildStdin,
+    std::process::ChildStdout,
+    std::process::Child,
+> = ScopedCommands {
+    spawn_git: &scheduling_git::spawn_git,
+    wait_git: std::process::Child::wait,
+    invoke: &impact_query::run_bound,
+    runner: &runtime_session::Session::one,
+    index: &runtime_session::Session::query,
+    ordered: &route_query::read,
+};
+
+#[cfg(not(verus_keep_ghost))]
+#[derive(Deserialize)]
+#[doc(hidden)]
+pub struct IndexIssue {
+    path: String,
+    reason: String,
+}
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 1ae5c32657b4790762227bcc976f1618294557a9ae83801d77d8b8faf67994d7 Read a required string from a Serde JSON object with a field-specific diagnostic.
 fn text<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
@@ -244,19 +290,32 @@ pub fn full_oid(s: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9574114cba619370bce0850eb734d31e1a0d30a6452ca2dcb0abdf57b655cd5e Use after_success to consult the snapshot reader only after full_oid accepts the bytes.
-fn verify_oid(reader: &Reader, root: &Path, oid: &str) -> Result<(), String> {
+// verus-boundary dd43cb03dd6d2b391f64223ff3b5d4c68426e604646f7c32a1822eecb649a95e Use after_success to consult the snapshot reader only after full_oid accepts the bytes.
+fn verify_oid(
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    root: &Path,
+    oid: &str,
+) -> Result<(), String> {
     collect::after_success(full_oid(oid), || reader.verify_oid(root, oid).map(|_| ()))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 24955a05a14d616a1c650a8b1b2d3aa6640e93fa55fef48419682eda0cb56a44 Validate the lexical path and ask the registered reader for the pinned blob.
-fn at(reader: &Reader, root: &Path, oid: &str, path: &str) -> Result<Vec<u8>, String> {
+// verus-boundary 3b58b17547afcce263ad749d0419fb1347bc1aab095664178e36a77f8ea8d45a Validate the lexical path and ask the registered reader for the pinned blob.
+fn at(
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    root: &Path,
+    oid: &str,
+    path: &str,
+) -> Result<Vec<u8>, String> {
     relative_path(path)?;
     reader.blob(root, oid, path)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d843cf4fed37f85d7ecfe3201a9e9089e58c50831ea0bd99a66dae56355f55ee Decode the registered Git reader's tree records using the inventory adapter.
-fn tree(reader: &Reader, root: &Path, oid: &str) -> Result<InventoryTree, String> {
+// verus-boundary 777ce2d2b4c956609b7e2bff116e99fad341a9a31820f5762beb74e34d5c342c Decode the registered Git reader's tree records using the inventory adapter.
+fn tree(
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    root: &Path,
+    oid: &str,
+) -> Result<InventoryTree, String> {
     scheduling_git::inventory(reader.tree(root, oid)?)
 }
 /// Validate a declared alias against this commit's flat tree inventory.
@@ -367,9 +426,9 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0c363b9473cf4a1c2fceadeb879d9e764de087939838c2ad54bdb9c61ed89277 Load the endpoint registration or project local programs and use first_declaration for every registered tool.
+// verus-boundary 7b77ff98b248cd40d18d3afdd5491ee5e9854df43742c19cc7f02a3c86b9107e Load the endpoint registration or project local programs and use first_declaration for every registered tool.
 fn endpoint_tools(
-    reader: &Reader,
+    reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
     oid: &str,
     p: &Policy,
@@ -483,9 +542,9 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c27b8e1389a2340082e6e128b4f4522c095c09b55efb65364904bf96091e5ac0 Resolve Git modes and FILEMAP rows for first_declaration, known_surface, tracked_issue, link_action and regular_blob_mode.
+// verus-boundary 72f2b0a5cf4ffaf6680e1bcbcef0947d65a3f018369635cf94cd9def483faa82 Resolve Git modes and FILEMAP rows for first_declaration, known_surface, tracked_issue, link_action and regular_blob_mode.
 fn read_file_rows(
-    reader: &Reader,
+    reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
     oid: &str,
     tree: &InventoryTree,
@@ -563,9 +622,10 @@ fn read_file_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c296daa30ca58f519ee7c85220f20b7e966b90d4a1f5571403add0f653e26208 Index native JSON and query compiler contracts. Use first_declaration, owner_namespace, action_issue, test_binding and bound_operation for actions.
+// verus-boundary b7654d674cdb58e27710b3fef71f4c6743e2bb600682b3eb7b8db71cf6700f8b Index native JSON and query compiler contracts. Use first_declaration, owner_namespace, action_issue, test_binding and bound_operation for actions.
 fn read_operations(
     root: &Path,
+    runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
     pr: &Value,
     registration: &Option<scheduling_git::Snapshot>,
     tools: &BTreeMap<String, Value>,
@@ -640,7 +700,7 @@ fn read_operations(
                 let action: route_wire::RegisteredAction =
                     serde_json::from_value(a.clone()).map_err(|e| e.to_string())?;
                 if let Some(contract) = &action.output_contract {
-                    crate::runtime_session::Session::one::<()>(
+                    runner(
                         root,
                         "compiler-output-v1",
                         &object!({"operation":"validate-contract","contract":contract}),
@@ -816,9 +876,10 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c1a83a235d32b45bc7cbbebec753bb01bdc4a7de08e0e389f2c03912f2f662a0 Project the fixed registry pair and query startup or execution bindings. Apply registry_versions, adoption_binding, filemap_plans and sole_binding before indexing.
+// verus-boundary 5d4a8e35f2e957ce05b421616f3a8c51066f55848810a5122bdb11a5b412f634 Project the fixed registry pair and query startup or execution bindings. Apply registry_versions, adoption_binding, filemap_plans and sole_binding before indexing.
 fn snapshot(
-    reader: &Reader,
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
     root: &Path,
     (oid, tree): (&str, InventoryTree),
     profile: Option<(&str, &Value)>,
@@ -977,8 +1038,16 @@ fn snapshot(
     if owners.is_empty() {
         return Err("empty owner registry".into());
     }
-    let (projects, owner_nodes, ops, mut nodes) =
-        read_operations(root, &pr, &registration, &tools, &p, &owners, &execute)?;
+    let (projects, owner_nodes, ops, mut nodes) = read_operations(
+        root,
+        runner,
+        &pr,
+        &registration,
+        &tools,
+        &p,
+        &owners,
+        &execute,
+    )?;
     let files = read_file_rows(
         reader,
         root,
@@ -1032,8 +1101,14 @@ fn snapshot(
     Ok(snapshot)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a3cc72458cca3d07f170efd37241bcbd8b3bb82c552ee08b755eb10e97c1c69c Supply checkout observations, index query and the untracked artifact search to checked_checkout.
-fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<(), String> {
+// verus-boundary b74394abc4bfc235d2f191c1ae84f696b90d9f78a781b22fc9a6a446b1049a64 Supply checkout observations, index query and the untracked artifact search to checked_checkout.
+fn clean(
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    root: &Path,
+    candidate: &str,
+    p: &Policy,
+    index: &dyn Fn(&Path, &'static str, Value) -> Result<Option<IndexIssue>, String>,
+) -> Result<(), String> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Checkout {
@@ -1042,17 +1117,12 @@ fn clean(reader: &Reader, root: &Path, candidate: &str, p: &Policy) -> Result<()
         untracked: Vec<String>,
         index_flags: Vec<Value>,
     }
-    #[derive(Deserialize)]
-    struct IndexIssue {
-        path: String,
-        reason: String,
-    }
     let checkout: Checkout = reader.checkout(root, &p.artifacts)?;
     match checked_checkout(
         &checkout.head,
         candidate,
         || {
-            crate::runtime_session::Session::query::<Option<IndexIssue>>(
+            index(
                 root,
                 "judge-evidence-v1",
                 object!({"operation":"checkout-index-issue","flags":checkout.index_flags}),
@@ -1243,7 +1313,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4c1ea86e5818fe83a798760f3bd6c4f2a5fbc72ed6e492a1a9d7fe07c45e4ef7 Project native tool and endpoint sets into extra_selection and registered_program, then apply closure_record, include_nodes and carry_owners to the FILEMAP reply.
+// verus-boundary 98cc36927c2c8e2e9256be4ad9d51576ed53c5108b7ed22979ee612d5463a415 Supply both operation maps to changed_bound_tools, project native endpoint differences and apply closure_record, include_nodes and carry_owners to the FILEMAP reply.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1272,23 +1342,14 @@ fn ci_impact(
         if !changed_tools.is_empty() || changed_environment {
             for s in [old, new] {
                 for (test, ops) in &s.policy.bindings {
-                    if extra_selection(changed_environment, || {
-                        ops.iter().any(|op| {
-                            s.operations
-                                .get(op)
-                                .is_some_and(|(_, tool, _, _)| changed_tools.contains(tool))
-                        })
-                    }) {
+                    let changed = changed_bound_tools(ops, &s.operations, &changed_tools);
+                    if extra_selection(changed_environment, || !changed.is_empty()) {
                         let reasons = extras.entry(test.clone()).or_default();
                         if changed_environment {
                             reasons.insert("changed environment".into());
                         }
-                        for tool in &changed_tools {
-                            if ops.iter().any(|op| {
-                                s.operations.get(op).is_some_and(|(_, t, _, _)| t == tool)
-                            }) {
-                                reasons.insert(format!("changed bound tool: {tool}"));
-                            }
+                        for tool in changed {
+                            reasons.insert(format!("changed bound tool: {tool}"));
                         }
                     }
                 }
@@ -1306,8 +1367,9 @@ fn ci_impact(
             .map(|tool| tool["program"].as_str()),
     )
     .ok_or("invalid registered chrono-judge-filemap program")?;
-    let query = Query::scoped(root, &new.policy)?;
-    let closure: impact_query::Reachability = query.read(
+    let mut graph = Query::scoped(root, &new.policy)?;
+    graph.invoke = query.invoke;
+    let closure: impact_query::Reachability = graph.read(
         program,
         "closure-v1",
         &object!({
@@ -1452,22 +1514,23 @@ pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
 }
 // Shared DELTA planning. Collection acquisition consumes requirements, never an admission result.
 #[cfg(not(verus_keep_ghost))]
-struct Inventory {
+#[doc(hidden)]
+pub struct Inventory {
     config: CheckConfig,
     p: Policy,
     new: Snapshot,
     previous: String,
-    paths: BTreeSet<String>,
+    pub paths: BTreeSet<String>,
     selected: BTreeSet<String>,
-    global_selected: BTreeSet<String>,
-    selection_explanation: Value,
-    blocked: Vec<String>,
-    removed: BTreeMap<String, Option<String>>,
+    pub global_selected: BTreeSet<String>,
+    pub selection_explanation: Value,
+    pub blocked: Vec<String>,
+    pub removed: BTreeMap<String, Option<String>>,
     retirement_context: Value,
     conversion: Value,
     reused: BTreeMap<String, crate::route_wire::Tool>,
-    environment: BTreeMap<String, String>,
-    environment_policy: Value,
+    pub environment: BTreeMap<String, String>,
+    pub environment_policy: Value,
     declarations: Value,
     methods: BTreeMap<String, Vec<route_wire::Method>>,
 }
@@ -1501,7 +1564,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1ef56c573e74dc355265a87297103795130ce7db2110ac21520a6ab4d0a095fb Bind the runner on disk, request the registered selection and send reader close status and the collection result to closed_observation.
+// verus-boundary c1003e3fcc97a233ee33d3e05b03abccccdb8e7c7d96aa19eda234e087f64397 Bind the runner on disk, request the registered selection and send reader close status and the collection result to closed_observation.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1517,6 +1580,8 @@ fn full_collection_at(
         candidate,
         object!({"mode":"prepared-collection","config":profile,"base":base,"candidate":candidate,
             "context":context,"scope":scope,"judge":"routes"}),
+        HOST.spawn_git,
+        HOST.wait_git,
     )?;
     let original = header["request"].take();
     let req = full_registration::Coordinates::deserialize(&original).map_err(|e| e.to_string())?;
@@ -1575,25 +1640,19 @@ fn full_collection_at(
             None,
         )?;
         let facts = reader.observation()?;
+        let (before, after) = SourceEndpoint::registered(
+            root,
+            (&req.base.commit, old),
+            (&req.candidate.commit, r),
+            runtime_session::Session::query,
+        )?;
         route_query::source_plan(
             &query,
             "chrono-judge-routes",
             profile,
             None,
-            Some(route_query::SourceEndpoint::registered(
-                root,
-                &req.base.commit,
-                &old.config,
-                &old.filemap,
-                &old.projects,
-            )?),
-            route_query::SourceEndpoint::registered(
-                root,
-                &req.candidate.commit,
-                &r.config,
-                &r.filemap,
-                &r.projects,
-            )?,
+            Some(before),
+            after,
             &impact.reached,
             &routes.methods,
             &routes.operations,
@@ -1613,7 +1672,7 @@ fn full_collection_at(
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
 /// External effective-input changes remain the final full collection owner's obligation.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ecacbe1adfcae99b34ca5e6759edfe91e80f4b84cbe75a0992ff3cb6499b74b8 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
+// verus-boundary 6ca21d703686e70a469aa76bad14fda42b87129e258cd5025d296182c722ea81 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
 pub fn full_scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1677,25 +1736,19 @@ pub fn full_scheduling_requirements(
         &selected,
         Some(&block),
     )?;
+    let (before, after) = SourceEndpoint::registered(
+        root,
+        (base, old),
+        (candidate, current),
+        runtime_session::Session::query,
+    )?;
     route_query::source_plan(
         &query,
         "chrono-judge-routes",
         profile,
         None,
-        Some(route_query::SourceEndpoint::registered(
-            root,
-            base,
-            &old.config,
-            &old.filemap,
-            &old.projects,
-        )?),
-        route_query::SourceEndpoint::registered(
-            root,
-            candidate,
-            &current.config,
-            &current.filemap,
-            &current.projects,
-        )?,
+        Some(before),
+        after,
         &impact.reached,
         &routes.methods,
         &routes.operations,
@@ -1711,7 +1764,7 @@ pub fn full_scheduling_requirements(
 /// Scheduling uses the same scoped inventory without requiring a materialized host checkout.
 /// Registry bytes are still bound to the fixed candidate; this grants no check admission.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a03c9aedcb0042cf955e219668f0a34477b8255d762d6c917deaaa76482622a4 Load the scheduling profile, query inventory and encode the units selected through required_selection.
+// verus-boundary 5eca873589991f50b2e8f7f69fd0cd4370b1a0e2c76575474a100d8f722a4e05 Load the scheduling profile, query inventory and encode the units selected through required_selection.
 pub fn scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1735,6 +1788,7 @@ pub fn scheduling_requirements(
     let mut evidence = source_observations::GitEvidence::default();
     let i = inventory(
         &req,
+        &HOST,
         &mut reader,
         &mut evidence,
         &mut String::new(),
@@ -1753,7 +1807,7 @@ pub fn scheduling_requirements(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a1880a06407051e8c45d3ad167f23e6e4e56e294413bbeb8a19a215c3e80a0bb Read collection inventory, run required_selection and check the checkout before encoding the result.
+// verus-boundary b2815d036e3356e0319853bb4c2d0a2cde98ae19473538973a28c0c1bdd06ea6 Read collection inventory, run required_selection and check the checkout before encoding the result.
 pub fn collection_requirements(
     root: &Path,
     profile: &str,
@@ -1780,6 +1834,7 @@ pub fn collection_requirements(
     let mut evidence = source_observations::GitEvidence::default();
     let i = inventory(
         &req,
+        &HOST,
         &mut reader,
         &mut evidence,
         &mut String::new(),
@@ -1793,7 +1848,7 @@ pub fn collection_requirements(
         |units| units::required(root, units, &i.global_selected),
         || format!("blocked global obligations: {:?}", i.blocked),
     )?;
-    clean(&reader, root, &req.candidate, &i.p)?;
+    clean(&reader, root, &req.candidate, &i.p, HOST.index)?;
     Ok(
         object!({"required_units":required,"global_selected":i.global_selected,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}),
     )
@@ -1833,10 +1888,12 @@ impl Profile {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary a5fe1fc3d9cf73d371e90f0a21b524a412cf712b396cd29887ca8288f5370f74 Load the native profile before passing it to inventory_profile.
-fn inventory(
+#[doc(hidden)]
+// verus-boundary ba725c7958c45588a90c963a6c05e7a38f6a26c87ebcd95a9ef6edcf679a8692 Load the native profile before passing it to inventory_profile.
+pub fn inventory<I: Write, O: Read, C>(
     req: &Request,
-    reader: &mut Reader,
+    commands: &ScopedCommands<'_, I, O, C>,
+    reader: &mut Connected<I, O, C>,
     evidence: &mut source_observations::GitEvidence,
     scope: &mut String,
     admit_entry: bool,
@@ -1844,6 +1901,7 @@ fn inventory(
 ) -> Result<Inventory, String> {
     inventory_profile(
         req,
+        commands,
         reader,
         evidence,
         scope,
@@ -1902,7 +1960,8 @@ impl<T> TransitionReply<T> {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlanningEndpoint {
+#[doc(hidden)]
+pub struct PlanningEndpoint {
     config: Value,
     filemap: Value,
     projects: Value,
@@ -1970,10 +2029,11 @@ pub fn registered_environment(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ec37e7c566b48128817ecd25c58c7d6107267c340f1fa4ac5b96cef0caae149e Load fixed Git objects for scoped_base, same_registries, adopted_base_matches, first_registration and initial_parent_allowed.
+// verus-boundary 3bc31a1a5de8968ac75e47b6e389242cd9c160a2f1720fea1fed785c720f7f3f Load fixed Git objects for scoped_base, same_registries, adopted_base_matches, first_registration and initial_parent_allowed.
 fn previous_snapshot(
     req: &Request,
-    reader: &Reader,
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
     p: &Policy,
     query: &Query<'_>,
     program: &str,
@@ -2033,6 +2093,7 @@ fn previous_snapshot(
             let base_tools = endpoint_tools(reader, root, base, &op)?;
             Some(snapshot(
                 reader,
+                runner,
                 root,
                 (base, base_tree),
                 original_profile
@@ -2058,10 +2119,10 @@ fn previous_snapshot(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2c4016805c65420255d6db85d7ca68cd9e1917b9bdabe3975642f5d6972c5797 Read changed FILEMAP documents from both commits for forward_file_registration, registration_document_additions and repair_declarations.
+// verus-boundary 05964fb8d11d0c0d773d7daa2e79063f18da5798560e2f9eca5213e9631b4afd Use forward_file_registration on fixed tree and FILEMAP values, then validate_repair on the ordered raw document reads before comparing project and unit declarations.
 fn repaired_inventory(
     req: &Request,
-    reader: &Reader,
+    reader: &Connected<impl Write, impl Read, impl Sized>,
     p: &Policy,
     base: Option<&str>,
     old: Option<&Snapshot>,
@@ -2069,34 +2130,36 @@ fn repaired_inventory(
 ) -> Result<BTreeSet<String>, String> {
     let root = &req.host_root;
     let repaired_files = if let Some(old) = old.filter(|old| old.files.len() != old.tree.len()) {
+        let previous = base.ok_or("missing previous commit")?;
         let repaired = forward_file_registration(
-            base.ok_or("missing previous commit")?,
+            previous,
             &p.filemap,
             &old.tree,
             &old.filemap,
             &new.tree,
             &new.filemap,
         )?;
-        if !repaired.is_empty() {
-            let previous = base.ok_or("missing previous commit")?;
-            for path in changed(&old.tree, &new.tree) {
-                let before = json(&at(reader, root, previous, &path)?)?;
-                let candidate = json(&at(reader, root, &req.candidate, &path)?)?;
-                registration_document_additions(before, candidate, &repaired).map_err(
-                    |reason| {
-                        format!("forward registration denied at {previous} in {path}: {reason}")
-                    },
-                )?;
-            }
-        }
-        if !repair_declarations(
+        let paths: Vec<_> = if repaired.is_empty() {
+            Vec::new()
+        } else {
+            changed(&old.tree, &new.tree).into_iter().collect()
+        };
+        if !validate_repair(
             repaired.len(),
+            &paths,
+            |path| json(&at(reader, root, previous, path)?),
+            |path| json(&at(reader, root, &req.candidate, path)?),
+            |path, before, candidate| {
+                registration_document_additions(before, candidate, &repaired).map_err(|reason| {
+                    format!("forward registration denied at {previous} in {path}: {reason}")
+                })
+            },
             || old.registry == new.registry,
             || old.policy.units == new.policy.units,
-        ) {
+        )? {
             return Err(format!(
                 "unregistered tracked path at {}: {}; forward registration denied: projects or CI unit declarations changed",
-                base.ok_or("missing previous commit")?,
+                previous,
                 repaired.first().ok_or("missing repaired path")?
             ));
         }
@@ -2194,10 +2257,11 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f50bdc5a8e5c96a8cf9d6b4122928b7d24e99599d7ae9cc648f6b33d9271d22e Send admit_registration requests and a native transition, then resolve missing_plans, retirement_binding and apply_retirement.
+// verus-boundary f32145512d291cf0017d4ee076a8bac8f700d3e0de1d1a484ec69b3f4c0c911d Send admit_registration requests and a native transition, then resolve missing_plans, retirement_binding and apply_retirement.
 fn registration_inputs(
     req: &Request,
-    reader: &Reader,
+    reader: &Connected<impl Write, impl Read, impl Sized>,
+    runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
     evidence: &mut source_observations::GitEvidence,
     admit_entry: bool,
     verify_checkout: bool,
@@ -2243,7 +2307,7 @@ fn registration_inputs(
                     )
                 },
                 || {
-                    crate::runtime_session::Session::one::<()>(
+                    runner(
                         root,
                         "check-invocation-v1",
                         &object!({"mode":"scoped-request","request":req,"config":cfg,"admit_entry":admit_entry}),
@@ -2284,7 +2348,7 @@ fn registration_inputs(
                 )
             },
             || {
-                crate::runtime_session::Session::one::<()>(
+                runner(
                     root,
                     "check-invocation-v1",
                     &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
@@ -2337,10 +2401,11 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4fc15453641fcf373d294663c717de64aa6c4ea013b494c352860ae424a65581 Open Git and wire admit_candidate, scoped_base, repaired_inventory, adoption_issue and include_nodes to registrations, project pairs and source planning.
-fn inventory_profile(
+// verus-boundary 154f00d7e5f00246b47500fcca50c016644c49668838cfa0565f99f37636f21a Bind Git, query and runner channels to admit_candidate, checked snapshots, repairs, registration and validate_source_plan before returning selected inventory.
+fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
-    reader: &mut Reader,
+    commands: &ScopedCommands<'_, I, O, C>,
+    reader: &mut Connected<I, O, C>,
     evidence: &mut source_observations::GitEvidence,
     scope: &mut String,
     admit_entry: bool,
@@ -2358,9 +2423,11 @@ fn inventory_profile(
         units::report_path(root, &config, scope)?;
     }
     full_oid(&req.candidate)?;
-    let (opened, header) = Reader::open(
+    let (opened, header) = Connected::open(
         root, req.base.as_deref(), &req.candidate,
         object!({"mode":"scoped","config":p.facts_config,"base":req.base,"candidate":req.candidate}),
+        commands.spawn_git,
+        commands.wait_git,
     ).map_err(|error| {
         if let Ok(failure) = serde_json::from_str::<Value>(&error) {
             if let Some(message) = failure["message"].as_str() {
@@ -2381,18 +2448,20 @@ fn inventory_profile(
         || verify_oid(reader, root, &req.candidate),
         || at(reader, root, &req.candidate, &req.config_path).map(|actual| actual == bytes),
         verify_checkout,
-        || clean(reader, root, &req.candidate, &p),
+        || clean(reader, root, &req.candidate, &p, commands.index),
     )?;
     let candidate_tools = endpoint_tools(reader, root, &req.candidate, &p)?;
     let program =
         route_query::installed(root, &candidate_tools.tools, "chrono-judge-registration")?;
     let program = program.to_str().ok_or("non-UTF8 registration executable")?;
-    let query = Query::scoped(root, &p)?;
+    let mut query = Query::scoped(root, &p)?;
+    query.invoke = commands.invoke;
     let base = crate::wire::scoped_base(req.initial, req.base.as_deref())?;
     let (previous, old, unregistered_base) =
-        previous_snapshot(req, reader, &p, &query, program, base)?;
+        previous_snapshot(req, reader, commands.runner, &p, &query, program, base)?;
     let new = snapshot(
         reader,
+        commands.runner,
         root,
         (&req.candidate, tree(reader, root, &req.candidate)?),
         Some((&req.config_path, &json(&bytes)?)),
@@ -2488,7 +2557,7 @@ fn inventory_profile(
             std::env::var("PATH").map_err(|error| error.to_string())?,
             p.operation_timeout_seconds,
             p.operation_output_limit_bytes,
-            |command, input| impact_query::run_bound(root, command.clone(), input),
+            |command, input| (commands.invoke)(root, command.clone(), input),
         )?;
     }
     let RegistrationInputs {
@@ -2502,6 +2571,7 @@ fn inventory_profile(
     } = registration_inputs(
         req,
         reader,
+        commands.runner,
         evidence,
         admit_entry,
         verify_checkout,
@@ -2534,35 +2604,42 @@ fn inventory_profile(
         })
         .collect();
     let global_selected = selected.clone();
-    if verified_collection::can_validate_selected_plan(&blocked) {
-        // Validate the complete obligation graph before selecting any unit.
-        let program = route_query::installed(root, &new.tools, "chrono-judge-routes")?;
-        let operations = route_query::Graph {
-            selected: &global_selected,
-            plans: &new.plans,
-            methods: &methods,
-            execute: &new.execute,
-        }
-        .ordered(root, &program, None)?
-        .operations;
-        let query = Query::scoped(root, &p)?;
-        route_query::source_plan(
-            &query,
-            program.to_str().ok_or("non-UTF8 routes executable")?,
-            p.facts_config.as_deref().unwrap_or(&req.config_path),
-            adoption,
-            req.base
-                .as_deref()
-                .zip(old.as_ref())
-                .map(|(oid, snapshot)| route_query::SourceEndpoint::scoped(oid, snapshot)),
-            route_query::SourceEndpoint::scoped(&req.candidate, &new),
-            &affected,
-            &methods,
-            &operations,
-            &reader.observation()?,
-            evidence,
-        )?;
-    }
+    verified_collection::validate_source_plan(
+        &blocked,
+        || {
+            // Validate the complete obligation graph before selecting any unit.
+            let program = route_query::installed(root, &new.tools, "chrono-judge-routes")?;
+            let operations = route_query::Graph {
+                selected: &global_selected,
+                plans: &new.plans,
+                methods: &methods,
+                execute: &new.execute,
+            }
+            .ordered(root, &program, None, commands.ordered)?
+            .operations;
+            Ok((program, operations))
+        },
+        |(program, operations)| {
+            let mut query = Query::scoped(root, &p)?;
+            query.invoke = commands.invoke;
+            route_query::source_plan(
+                &query,
+                program.to_str().ok_or("non-UTF8 routes executable")?,
+                p.facts_config.as_deref().unwrap_or(&req.config_path),
+                adoption,
+                req.base
+                    .as_deref()
+                    .zip(old.as_ref())
+                    .map(|(oid, snapshot)| route_query::SourceEndpoint::scoped(oid, snapshot)),
+                route_query::SourceEndpoint::scoped(&req.candidate, &new),
+                &affected,
+                &methods,
+                &operations,
+                &reader.observation()?,
+                evidence,
+            )
+        },
+    )?;
     let mut p = p;
     p.units.clone_from(&new.policy.units);
     Ok(Inventory {
@@ -2667,7 +2744,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 78a93d8e0a6fde5a18bc9c75e34ec0f45c4e4f7a3fde087df225f3742f14102f Dispatch native collection or execution via evaluation and admitted_plan, then serialize replay_outputs, failed_replacement, outside, post_snapshot and response_status.
+// verus-boundary 070570d7ee028180093a4d257651ea669cbcb1ce1b5be95d4db94464804321a6 Dispatch native collection or execution via evaluation and admitted_plan, then serialize replay_outputs, failed_replacement, outside, post_snapshot and response_status.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2699,7 +2776,7 @@ fn evaluate(
             event_id = "ci.phase_started",
             "validating inventory and selected inputs"
         );
-        inventory_profile(req, reader, evidence, scope, true, true, profile)
+        inventory_profile(req, &HOST, reader, evidence, scope, true, true, profile)
     })?;
     let root = &req.host_root;
     let (unit, prepare) = match wire::evaluation(&req.scope, blocked.len()) {
@@ -2717,7 +2794,7 @@ fn evaluate(
                 &declarations,
                 &environment_policy,
             )?;
-            clean(reader, root, &req.candidate, &p)?;
+            clean(reader, root, &req.candidate, &p, HOST.index)?;
             response.evidence["changed_paths"] = object!(paths);
             response.evidence["selection_explanation"] = selection_explanation;
             response.evidence["removed"] = object!(removed);
@@ -2819,7 +2896,7 @@ fn evaluate(
             event_id = "ci.phase_started",
             "validating post-execution snapshot"
         );
-        clean(reader, root, &req.candidate, &p)
+        clean(reader, root, &req.candidate, &p, HOST.index)
     });
     verified_collection::post_snapshot(&mut results, checked);
     let mut response = Response {
@@ -3314,6 +3391,51 @@ pub fn repair_rows<F: FnOnce() -> bool>(regular: bool, preserved: F) -> (result:
     Ok(())
 }
 
+pub fn validate_repair<'a,T,E,A:Fn(&'a String)->Result<T,E>,B:Fn(&'a String)->Result<T,E>,
+    F:Fn(&'a String,T,T)->Result<(),E>,R:FnOnce()->bool,U:FnOnce()->bool>(
+    count:usize, paths:&'a [String], before:A, after:B, validate:F, registry:R, units:U,
+) -> (result:Result<bool,E>)
+    requires
+        forall|i:int| 0 <= i < paths.len() ==> before.requires((&paths@[i],)),
+        forall|i:int| 0 <= i < paths.len() ==> after.requires((&paths@[i],)),
+        forall|i:int,a:T,b:T| 0 <= i < paths.len() ==> validate.requires((&paths@[i],a,b)),
+        count > 0 ==> registry.requires(()),
+        count > 0 && registry.ensures((),true) ==> units.requires(()),
+    ensures if count == 0 { result == Ok(true) } else {
+        match result {
+            Err(e) => exists|i:int| 0 <= i < paths.len() &&
+                repair_step(&paths@[i],before,after,validate,Err(e)) &&
+                forall|j:int| 0 <= j < i ==> repair_step(&paths@[j],before,after,validate,Ok(())),
+            Ok(accepted) => (forall|j:int| 0 <= j < paths.len() ==> repair_step(&paths@[j],before,after,validate,Ok(())))
+                && ((registry.ensures((),false) && !accepted) || (registry.ensures((),true) && units.ensures((),accepted))),
+        }
+    },
+{
+    if count == 0 { return Ok(true); }
+    for i in 0..paths.len()
+        invariant count > 0, registry.requires(()), registry.ensures((),true) ==> units.requires(()),
+            forall|k:int| 0 <= k < paths.len() ==> before.requires((&paths@[k],)),
+            forall|k:int| 0 <= k < paths.len() ==> after.requires((&paths@[k],)),
+            forall|k:int,a:T,b:T| 0 <= k < paths.len() ==> validate.requires((&paths@[k],a,b)),
+            forall|j:int| 0 <= j < i ==> repair_step(&paths@[j],before,after,validate,Ok(())),
+    {
+        let path = &paths[i];
+        let a = before(path)?;
+        let b = after(path)?;
+        validate(path,a,b)?;
+    }
+    Ok(repair_declarations(count,registry,units))
+}
+
+#[verifier::prophetic]
+pub open spec fn repair_step<'a,T,E,A:Fn(&'a String)->Result<T,E>,B:Fn(&'a String)->Result<T,E>,
+    F:Fn(&'a String,T,T)->Result<(),E>>(path:&'a String, before:A,after:B,validate:F, out:Result<(),E>) -> bool {
+    (out matches Err(e) && before.ensures((path,),Err(e))) ||
+    exists|a:T| before.ensures((path,),Ok(a)) &&
+        ((out matches Err(e) && after.ensures((path,),Err(e))) ||
+        exists|b:T| after.ensures((path,),Ok(b)) && validate.ensures((path,a,b),out))
+}
+
 pub fn repair_declarations<A: FnOnce() -> bool, B: FnOnce() -> bool>(count: usize, registry: A, units: B)
     -> (ok: bool)
     requires count > 0 ==> registry.requires(()),
@@ -3336,6 +3458,39 @@ pub fn admitted_plan<T,E,F: FnOnce() -> Result<T,E>>(prepare: bool, make: F)
     ensures match result { Some(plan) => prepare && make.ensures((), plan), None => !prepare },
 {
     if prepare { Some(make()) } else { None }
+}
+
+pub open spec fn bound_tool<T>(operations:&std::collections::BTreeMap<String,(String,String,Vec<String>,T)>,
+    op:Seq<char>,tool:Seq<char>) -> bool {
+    exists|k:String| #[trigger] operations@.contains_key(k) && k@ == op && operations@[k].1@ == tool
+}
+
+/// Each changed tool is reported once, even if several operations invoke it.
+pub fn changed_bound_tools<T>(bindings:&[String],
+    operations:&std::collections::BTreeMap<String,(String,String,Vec<String>,T)>,
+    changed:&std::collections::BTreeSet<String>) -> (hits:std::collections::BTreeSet<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(operations),
+    ensures vstd::std_specs::btree::btree_set_inv(&hits),
+        forall|tool:Seq<char>| #[trigger] hits.deep_view().contains(tool) <==>
+            changed.deep_view().contains(tool) && exists|j:int| 0 <= j < bindings.len() &&
+                bound_tool(operations,bindings@[j]@,tool),
+{
+    let mut hits = std::collections::BTreeSet::new();
+    for i in 0..bindings.len()
+        invariant
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(operations),
+            vstd::std_specs::btree::btree_set_inv(&hits),
+            forall|tool:Seq<char>| #[trigger] hits.deep_view().contains(tool) <==>
+                changed.deep_view().contains(tool) && exists|j:int| 0 <= j < i &&
+                    bound_tool(operations,bindings@[j]@,tool),
+    {
+        if let Some((_,tool,_,_)) = operations.get(&bindings[i]) {
+            if changed.contains(tool) { hits.insert(tool.clone()); }
+        }
+    }
+    hits
 }
 
 pub fn extra_selection<F: FnOnce() -> bool>(environment: bool, changed_tool: F) -> (selected: bool)

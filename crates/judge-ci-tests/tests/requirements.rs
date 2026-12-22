@@ -1249,6 +1249,718 @@ fn collector_sends_raw_original_only_after_size_admission() {
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registered_source_endpoints_keep_each_document_and_stop_on_the_first_error() {
+    use chrono_judge_ci::{PlanningEndpoint, SourceEndpoint};
+    use serde_json::json;
+    use std::{cell::RefCell, path::Path};
+
+    let document = |id: &str| -> PlanningEndpoint {
+        serde_json::from_value(json!({
+            "config":{"profile":id}, "filemap":{"files":[id]}, "projects":{"owner":id}
+        }))
+        .unwrap()
+    };
+    let old = document("old");
+    let new = document("new");
+    for failure in [None, Some("old"), Some("new")] {
+        let calls = RefCell::new(Vec::new());
+        let result = SourceEndpoint::registered(
+            Path::new("checkout"),
+            ("base", &old),
+            ("head", &new),
+            |root, service, request| {
+                assert_eq!(root, Path::new("checkout"));
+                assert_eq!(service, "judge-evidence-v1");
+                let id = request["config"]["profile"].as_str().unwrap();
+                assert_eq!(
+                    request,
+                    json!({"operation":"artifact-directories","config":{"profile":id}})
+                );
+                calls.borrow_mut().push(id.to_owned());
+                if failure == Some(id) {
+                    Err(format!("refused {id}"))
+                } else {
+                    Ok(vec![format!("out/{id}")])
+                }
+            },
+        );
+        let expected = if failure == Some("old") {
+            vec!["old"]
+        } else {
+            vec!["old", "new"]
+        };
+        assert_eq!(calls.into_inner(), expected);
+        if let Some(id) = failure {
+            assert_eq!(result.err().unwrap(), format!("refused {id}"));
+        } else {
+            assert_eq!(
+                serde_json::to_value(result.unwrap()).unwrap(),
+                json!([
+                    {"commit":"base","filemap":{"files":["old"]},"projects":{"owner":"old"},"artifacts":["out/old"]},
+                    {"commit":"head","filemap":{"files":["new"]},"projects":{"owner":"new"},"artifacts":["out/new"]}
+                ])
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+mod scoped_chain {
+    use chrono_judge_ci::{GitEvidence, Inventory, ScopedCommands, inventory, wire::Request};
+    use serde_json::{Value, json};
+    use std::{cell::RefCell, fs, os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    const MAP: &str = ".chrono-harness/FILEMAP.json";
+    const SHARD: &str = ".chrono-harness/filemap.app.json";
+    const CONFIG: &str = ".chrono-harness/config.json";
+    const FILE: &str = "src/app.rs";
+    const PROJECTS: &str = "projects";
+    const PROFILE: &str = "profile";
+    const TEST: &str = "test:check";
+
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    enum Case {
+        Repair,
+        EditedFile,
+        EditedShard,
+        DuplicateEdge,
+        DuplicateTool,
+        BadAction,
+        ChangedTools,
+        Environment,
+        Blocked,
+        ScheduleError,
+        BadInvocation,
+        OrderDrift,
+        SourceError,
+        First,
+    }
+
+    // Use original Git frames and command inputs. Only the process replies are supplied here.
+    fn run(case: Case) -> Result<Inventory, String> {
+        use Case::*;
+        let first = case == First;
+        let transition = matches!(case, ChangedTools | Blocked | ScheduleError);
+        let execute = case != ChangedTools;
+        let repair = !first && !transition && case != Environment;
+        let invalid_base = matches!(case, DuplicateTool | BadAction);
+        let base = "a".repeat(40);
+        let head = "b".repeat(40);
+        let root = std::env::temp_dir().join(format!("judge-ci-{:?}-{}", case, std::process::id()));
+        fs::create_dir(&root).unwrap();
+        // Inert regular files for candidate program resolution, never executed.
+        for name in ["routes", "registration"] {
+            fs::write(root.join(name), []).unwrap();
+        }
+        let mut profile = json!({
+            "schema":"chrono-ci-check/v3","judge":{"program":"judge","timeout_seconds":7,"output_limit_bytes":4096},
+            "report_path":".chrono-harness/state/main",
+            "policy":{"filemap":MAP,"projects":PROJECTS,"registration_config":CONFIG,"facts_config":CONFIG,
+                "environment":{"A":"local"},"artifacts":[".chrono-harness/state/"],"required_inputs":[],
+                "operation_timeout_seconds":7,"operation_output_limit_bytes":4096,
+                "units":{"ci":{"tests":[TEST,"test:tool","test:stable"],"report_path":".chrono-harness/state/ci"}},
+                "shared_operations":{}}
+        });
+        if first {
+            profile["policy"]["adoption_base"] = json!(base);
+        }
+        let bytes = serde_json::to_vec(&profile).unwrap();
+        let mut old_profile = profile.clone();
+        if transition {
+            old_profile["policy"]["units"]["ci"]["tests"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("test:old"));
+        } else if case == Environment {
+            old_profile["policy"]["environment"]["A"] = json!("previous");
+        }
+        let old_bytes = serde_json::to_vec(&old_profile).unwrap();
+        fs::write(root.join(PROFILE), &bytes).unwrap();
+        let request:Request = serde_json::from_value(json!({
+            "protocol":"chrono-ci-judge/v1","request_id":"ci","host_root":root,
+            "config_path":PROFILE,"config_sha256":super::digest(&bytes),"base":base,"candidate":head,"initial":false
+        })).unwrap();
+
+        let operation = |id: &str, tool: &str| json!({"operation":id,"tool":tool,"argv":[id]});
+        let mut projects = json!({"schema_version":2,"owners":["app"],"projects":[{"id":"app",
+            "actions":{"check":operation("build","rust"),"lint":operation("lint","fmt"),
+                "unchanged":operation("docs","text"),"old":operation("old","fmt")}}],"scripts":[]});
+        if case == BadAction {
+            // A missing tool must win over a malformed argument on the same action.
+            projects["projects"][0]["actions"]["check"]["tool"] = json!("missing");
+            projects["projects"][0]["actions"]["check"]["argv"] = json!(["bad\0argument"]);
+        }
+        let plan =
+            |id: &str| json!({"operations":[id],"timeout_seconds":4,"output_limit_bytes":512});
+        let files = [MAP, SHARD, CONFIG, PROJECTS, PROFILE, "judges", FILE];
+        let mut map = json!({"schema_version":2,"project_edges":[],"files":[],
+            "execution_plans":{(TEST):plan("build"),"test:tool":plan("lint"),"test:stable":plan("docs")}});
+        for path in &files[..files.len() - 1] {
+            map["files"].as_array_mut().unwrap().push(json!({
+                "path":path,"owner":"app","surface":"product","cost":"unknown","edges":[]}));
+        }
+        let edge = json!({"kind":"test-execution","to":TEST});
+        let row =
+            json!({"path":FILE,"owner":"app","surface":"product","cost":"unknown","edges":[edge]});
+        let mut shard = json!({"files":[row]});
+        if case == DuplicateEdge {
+            shard["files"][0]["edges"] = json!([edge, edge]);
+        }
+        if case == EditedShard {
+            shard["extra"] = json!("changed");
+        }
+        let old_shard = if repair {
+            json!({"files":[]})
+        } else {
+            shard.clone()
+        };
+        let mut old_map = map.clone();
+        if transition {
+            old_map["execution_plans"]["test:old"] = plan("old");
+            old_map["execution_scheduling"] = json!({"max_running":1,"resources":[],"claims":{}});
+        }
+        let config = json!({"schema_version":5,"registries":{"filemap":MAP,"judges":"judges"},
+            "tools":[{"id":"chrono-judge-registration","program":"./registration"},
+                {"id":"chrono-judge-routes","program":"./routes"},
+                {"id":"chrono-judge-filemap","program":"filemap"},
+                {"id":"rust","program":"compiler"},{"id":"fmt","program":"fmt-new"},{"id":"text","program":"docs"}],
+            "artifacts":[{"path":".chrono-harness/state/"}],
+            "environment":{"inputs":[],"inherit":[],"values":{"A":"registered","B":"fixed"}}});
+        let mut old_config = config.clone();
+        if transition {
+            old_config["tools"][4]["program"] = json!("fmt-old");
+        } else if case == DuplicateTool {
+            old_config["tools"][5]["id"] = json!("fmt");
+        }
+        let docs = |cfg: &Value, fm: &Value, part: &Value| {
+            json!({
+                (CONFIG):cfg,(MAP):fm,(SHARD):part,(PROJECTS):projects,"judges":{"judges":[]}
+            })
+        };
+        let before = docs(&old_config, &old_map, &old_shard);
+        let after = docs(&config, &map, &shard);
+        let tree = |candidate: bool| {
+            let mut tree = json!({});
+            for path in files {
+                if first && !candidate && path != FILE {
+                    continue;
+                }
+                let touched = (repair && path == SHARD)
+                    || (case == EditedFile && path == FILE)
+                    || (path == PROFILE && old_profile != profile)
+                    || (transition && matches!(path, MAP | CONFIG));
+                tree[path] = json!({"mode":"100644","kind":"blob","oid":if candidate && touched {&head} else {&base}});
+            }
+            tree
+        };
+        let facts = json!({"config":"fixed","processes":["reader"]});
+        let mut expected = Vec::new();
+        let mut replies = String::new();
+        let mut frame = |input: Value, reply: Value| {
+            expected.push(input);
+            replies.push_str(&format!("{}\n", json!({"Ok":reply})));
+        };
+        let verify = json!({"op":"verify-config","candidate":head});
+        let blob =
+            |commit: &str, path: &str| json!({"op":"blob-bytes","commit":commit,"path":path});
+        let registry =
+            |endpoint: &str| json!({"op":"registry-at","endpoint":endpoint,"config":CONFIG});
+        let view = |endpoint: &str| json!({"op":"tree-entries","endpoint":endpoint,"retain_output_modes":endpoint=="candidate"});
+        frame(
+            json!({"mode":"scoped","config":CONFIG,"base":base,"candidate":head}),
+            json!({"bound":true}),
+        );
+        frame(verify.clone(), Value::Null);
+        frame(
+            json!({"op":"verify-tree","endpoint":"candidate"}),
+            json!("head-tree"),
+        );
+        frame(blob(&head, PROFILE), json!(bytes));
+        if execute {
+            frame(
+                json!({"op":"checkout-excluding","artifacts":[".chrono-harness/state/"]}),
+                json!({"head":head,"tracked":[],"untracked":[".chrono-harness/state/report"],"index_flags":["index"]}),
+            );
+        }
+        frame(
+            registry("candidate"),
+            json!({"effective_path":CONFIG,"values":after}),
+        );
+        frame(
+            json!({"op":"verify-tree","endpoint":"base"}),
+            json!("base-tree"),
+        );
+        frame(view("base"), tree(false));
+        if !first {
+            frame(blob(&base, PROFILE), json!(old_bytes));
+            frame(
+                registry("base"),
+                json!({"effective_path":CONFIG,"values":before}),
+            );
+        }
+        if !invalid_base {
+            frame(view("candidate"), tree(true));
+        }
+        if repair && !invalid_base && !matches!(case, EditedFile | DuplicateEdge) {
+            frame(
+                blob(&base, SHARD),
+                json!(serde_json::to_vec(&old_shard).unwrap()),
+            );
+            frame(
+                blob(&head, SHARD),
+                json!(serde_json::to_vec(&shard).unwrap()),
+            );
+        }
+        let reached_selection = !invalid_base
+            && !matches!(
+                case,
+                EditedFile | EditedShard | DuplicateEdge | ScheduleError
+            );
+        if reached_selection {
+            if !first {
+                frame(blob(&base, PROFILE), json!(old_bytes));
+            }
+            frame(blob(&head, PROFILE), json!(bytes));
+            if !first && case != BadInvocation {
+                frame(verify, Value::Null);
+                frame(json!({"op":"observation"}), facts.clone());
+            }
+            if !matches!(case, BadInvocation | Blocked | OrderDrift) {
+                frame(json!({"op":"observation"}), facts.clone());
+            }
+        }
+        frame(json!({"op":"observation"}), facts.clone());
+        let mut sent = Vec::new();
+        let writer = RefCell::new(Some(&mut sent));
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let selected = if first || case == Environment {
+            vec![TEST, "test:stable", "test:tool"]
+        } else if transition {
+            vec![TEST, "test:tool"]
+        } else {
+            vec![TEST]
+        };
+        let bound = json!({"config":CONFIG,"git_facts":{"config":"fixed"}});
+        let mut reader = Default::default();
+        let mut evidence = GitEvidence::default();
+        let commands = ScopedCommands {
+            spawn_git: &|cmd| {
+                assert_eq!(cmd.get_program(), "chrono-harness");
+                assert_eq!(cmd.get_current_dir(), Some(root.as_path()));
+                assert_eq!(
+                    cmd.get_args().collect::<Vec<_>>(),
+                    ["exec-with-descriptors-v1", "chrono-harness", "git-facts-v1"]
+                );
+                Ok((writer.borrow_mut().take(), replies.as_bytes(), ()))
+            },
+            wait_git: |_| Ok(ExitStatus::from_raw(0)),
+            index: &|dir, service, request| {
+                assert_eq!(dir, root);
+                assert_eq!(service, "judge-evidence-v1");
+                assert_eq!(
+                    request,
+                    json!({"operation":"checkout-index-issue","flags":["index"]})
+                );
+                calls.lock().unwrap().push("index".into());
+                Ok(None)
+            },
+            runner: &|dir, op, input| {
+                assert_eq!(dir, root);
+                assert_eq!(op, "check-invocation-v1");
+                assert_eq!(
+                    input,
+                    &json!({"mode":"scoped-request","request":request,"config":config,"admit_entry":execute})
+                );
+                calls.lock().unwrap().push(op.into());
+                if case == BadInvocation {
+                    Err("invalid invocation".into())
+                } else {
+                    Ok(())
+                }
+            },
+            invoke: &|dir, cmd, stdin| {
+                assert_eq!(dir, root);
+                let [op] = cmd.args.as_slice() else {
+                    panic!("unexpected query arguments")
+                };
+                assert_eq!(cmd.timeout_seconds, 7);
+                assert_eq!(
+                    cmd.output_limit_bytes,
+                    if matches!(op.as_str(), "closure-v1" | "source-plan-v1") {
+                        67108864
+                    } else {
+                        4096
+                    }
+                );
+                let input: Value = serde_json::from_slice(stdin).unwrap();
+                calls.lock().unwrap().push(op.clone());
+                let reply = match op.as_str() {
+                    "filemap-view-v1" => {
+                        assert!(cmd.program.ends_with("/registration"));
+                        assert_eq!(input["path"], MAP);
+                        assert_eq!(input["projects_path"], PROJECTS);
+                        assert_eq!(input["config_path"], PROFILE);
+                        let docs = &input["documents"];
+                        let before = !first
+                            && calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|s| *s == "filemap-view-v1")
+                                .count()
+                                == 1;
+                        assert_eq!(&docs[PROFILE], if before { &old_profile } else { &profile });
+                        assert_eq!(docs[PROJECTS], projects);
+                        let mut fm = docs[MAP].clone();
+                        fm["files"]
+                            .as_array_mut()
+                            .unwrap()
+                            .extend(docs[SHARD]["files"].as_array().unwrap().clone());
+                        json!({"projects":projects,"filemap":fm,"config":docs[PROFILE]})
+                    }
+                    "scoped-execution-v1" => {
+                        let mut bindings = json!({});
+                        for (key, plan) in input["filemap"]["execution_plans"].as_object().unwrap()
+                        {
+                            bindings[key] =
+                                json!([{"operation":plan["operations"][0],"owner":"project:app"}]);
+                        }
+                        bindings
+                    }
+                    "check-unit-assignments-v1" => {
+                        assert!(cmd.program.ends_with("/routes"));
+                        let endpoint = if input["plans"].get("test:old").is_some() {
+                            &old_profile
+                        } else {
+                            &profile
+                        };
+                        assert_eq!(
+                            input["execution_units"]["units"],
+                            endpoint["policy"]["units"]
+                        );
+                        assert_eq!(input["plans"][TEST], plan("build"));
+                        Value::Null
+                    }
+                    "scheduling-tests-v1" => {
+                        assert_eq!(input[0]["operations"]["test:old"], json!(["old"]));
+                        assert!(input[1]["operations"].get("test:old").is_none());
+                        assert_eq!(input[0]["scheduling"]["max_running"], 1);
+                        assert!(input[1]["scheduling"].is_null());
+                        if case == ScheduleError {
+                            json!(["test:ghost"])
+                        } else {
+                            json!(["test:old"])
+                        }
+                    }
+                    "closure-v1" => {
+                        assert_eq!(cmd.program, "filemap");
+                        assert_eq!(input["reachable_only"], false);
+                        let seeds = input["seeds"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|s| s["node"].as_str().unwrap())
+                            .collect::<Vec<_>>();
+                        if repair {
+                            assert_eq!(
+                                seeds,
+                                ["file:.chrono-harness/filemap.app.json", "file:src/app.rs"]
+                            );
+                            assert_eq!(input["base"], json!([]));
+                        } else if transition {
+                            assert_eq!(
+                                seeds,
+                                [
+                                    "file:.chrono-harness/FILEMAP.json",
+                                    "file:.chrono-harness/config.json",
+                                    "file:profile"
+                                ]
+                            );
+                            assert_eq!(input["base"], input["candidate"]);
+                        } else if case == Environment {
+                            assert_eq!(seeds, ["file:profile"]);
+                            assert_eq!(input["base"], input["candidate"]);
+                        } else {
+                            assert_eq!(seeds.len(), files.len());
+                        }
+                        assert_eq!(
+                            input["candidate"],
+                            json!([{"from":"file:src/app.rs","kind":"test-execution","to":TEST}])
+                        );
+                        let hits = if transition || case == Environment {
+                            json!([])
+                        } else if first {
+                            json!(selected)
+                        } else {
+                            json!([TEST])
+                        };
+                        json!({"selected_tests":hits,"reached":["file:src/app.rs"],"edges":input["candidate"],"closure":{"fixed":true}})
+                    }
+                    "check-pairs-v1" => {
+                        assert_eq!(input["registry"], projects);
+                        assert_eq!(input["owners"], json!(["file:src/app.rs", "project:app"]));
+                        return Ok((0, vec![], vec![]));
+                    }
+                    "check-documents-v1" => {
+                        assert_eq!(input["entry"], CONFIG);
+                        assert_eq!(input["documents"][SHARD], shard);
+                        json!(CONFIG)
+                    }
+                    "ci-transition-v1" => {
+                        assert_eq!(input["base"], base);
+                        assert_eq!(input["candidate"], head);
+                        assert_eq!(input["git"], bound);
+                        assert_eq!(input["documents"][0][SHARD], old_shard);
+                        assert_eq!(input["documents"][1][SHARD], shard);
+                        assert_eq!(input["documents"][0][CONFIG], old_config);
+                        assert_eq!(input["documents"][1][CONFIG], config);
+                        assert_eq!(input["documents"][0][PROFILE], old_profile);
+                        assert_eq!(input["documents"][1][PROFILE], profile);
+                        if execute {
+                            assert_eq!(
+                                input["mode"],
+                                json!({"execute":{"environment":{"A":"local","B":"fixed"}}})
+                            );
+                        } else {
+                            assert_eq!(input["mode"], "schedule");
+                        }
+                        let mut retired = json!({});
+                        if transition {
+                            assert_eq!(input["retired"], json!(["test:old"]));
+                            retired["test:old"] = json!({"replacement":if case==Blocked {"test:absent"} else {TEST},"context":"retired"});
+                        } else {
+                            assert_eq!(input["retired"], json!([]));
+                        }
+                        json!({"previous":base,"candidate":head,
+                            "git_facts":{"config":"fixed","processes":["transition"]},
+                            "result":{"Ok":{"tools":config["tools"],"reused":{},"conversion":null,"retirements":retired}}})
+                    }
+                    "source-plan-v1" => {
+                        assert!(cmd.program.ends_with("/routes"));
+                        assert_eq!(input["git"], bound);
+                        assert_eq!(input["candidate"]["commit"], head);
+                        assert_eq!(input["candidate"]["projects"], projects);
+                        assert_eq!(
+                            input["candidate"]["artifacts"],
+                            profile["policy"]["artifacts"]
+                        );
+                        assert_eq!(
+                            input["candidate"]["filemap"]["files"]
+                                .as_array()
+                                .unwrap()
+                                .last(),
+                            Some(&row)
+                        );
+                        if first {
+                            assert!(input["previous"].is_null());
+                            assert_eq!(input["adoption"], json!({"base":base,"profile":PROFILE}));
+                        } else {
+                            assert!(input.get("adoption").is_none());
+                            assert_eq!(input["previous"]["commit"], base);
+                            assert_eq!(
+                                input["previous"]["filemap"]["files"]
+                                    .as_array()
+                                    .unwrap()
+                                    .len(),
+                                if repair { 6 } else { 7 }
+                            );
+                        }
+                        assert_eq!(input["affected"], json!(["file:src/app.rs", "project:app"]));
+                        assert_eq!(
+                            input["operations"].as_array().unwrap().len(),
+                            selected.len()
+                        );
+                        assert_eq!(
+                            input["operations"][0]["method"],
+                            input["methods"]["build"][0]
+                        );
+                        json!({"previous":if first{Value::Null}else{json!(base)},"candidate":head,
+                            "error":if case==SourceError {Some("source rejected")}else{None},
+                            "git_facts":{"config":"fixed","processes":["source"]}})
+                    }
+                    _ => panic!("unexpected command {op}"),
+                };
+                Ok((0, serde_json::to_vec(&reply).unwrap(), Vec::new()))
+            },
+            ordered: &|dir, path, op, input| {
+                assert_eq!(dir, root);
+                assert_eq!(path, root.join("routes"));
+                assert_eq!(op, "scoped-operations-v1");
+                assert_eq!(input["graph"]["selected"], json!(selected));
+                assert_eq!(
+                    input["graph"]["methods"]["build"][0]["owner"],
+                    "project:app"
+                );
+                assert_eq!(input["graph"]["execute"][TEST], "build");
+                calls.lock().unwrap().push(op.into());
+                let mut result = json!({"selected":{},"operations":[]});
+                for test in &selected {
+                    let plan = &map["execution_plans"][*test];
+                    let id = plan["operations"][0].as_str().unwrap();
+                    result["selected"][*test] = plan.clone();
+                    result["operations"].as_array_mut().unwrap().push(json!({
+                        "method":input["graph"]["methods"][id][0],"predecessors":[],
+                        "timeout_seconds":4,"output_limit_bytes":512
+                    }));
+                }
+                if case == OrderDrift {
+                    result["selected"][TEST]["timeout_seconds"] = json!(5);
+                }
+                serde_json::from_value(result).map_err(|e| e.to_string())
+            },
+        };
+        let result = inventory(
+            &request,
+            &commands,
+            &mut reader,
+            &mut evidence,
+            &mut String::new(),
+            execute,
+            execute,
+        );
+        let observed = evidence.finish(reader.finish().unwrap());
+        let frames = String::from_utf8(sent)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(frames, expected, "{case:?} {:?}", result.as_ref().err());
+        let mut anticipated = Vec::new();
+        if execute {
+            anticipated.push("index");
+        }
+        let snapshots = if case == DuplicateTool {
+            0
+        } else if first || case == BadAction {
+            1
+        } else {
+            2
+        };
+        for _ in 0..snapshots {
+            anticipated.extend(["filemap-view-v1", "scoped-execution-v1"]);
+        }
+        if !invalid_base && !matches!(case, EditedFile | EditedShard | DuplicateEdge) {
+            anticipated.extend(vec!["check-unit-assignments-v1"; if first { 1 } else { 2 }]);
+            if transition {
+                anticipated.push("scheduling-tests-v1");
+            }
+        }
+        let mut history = vec!["reader"];
+        if reached_selection {
+            anticipated.extend([
+                "closure-v1",
+                "check-pairs-v1",
+                "check-documents-v1",
+                "check-invocation-v1",
+            ]);
+            if case != BadInvocation {
+                if !first {
+                    anticipated.push("ci-transition-v1");
+                    history.push("transition");
+                }
+                if case != Blocked {
+                    anticipated.push("scoped-operations-v1");
+                    if case != OrderDrift {
+                        anticipated.push("source-plan-v1");
+                        history.push("source");
+                    }
+                }
+            }
+        }
+        assert_eq!(calls.into_inner().unwrap(), anticipated);
+        assert_eq!(observed["processes"], json!(history));
+        for path in ["routes", "registration", PROFILE] {
+            fs::remove_file(root.join(path)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+        result
+    }
+
+    #[test]
+    fn repaired_shard_supplies_only_the_candidate_edge_and_preserves_history() {
+        let i = run(Case::Repair).unwrap();
+        assert_eq!(json!(i.paths), json!([SHARD]));
+        assert_eq!(json!(i.global_selected), json!([TEST]));
+        assert_eq!(
+            i.selection_explanation["forward_file_registration"]["original_unregistered_files"],
+            json!([FILE])
+        );
+        assert_eq!(i.selection_explanation["extra_selections"], json!({}));
+        assert_eq!(json!(i.environment), json!({"A":"local","B":"fixed"}));
+        assert_eq!(i.environment_policy["values"], json!(i.environment));
+    }
+
+    #[test]
+    fn old_only_plan_and_changed_tool_reach_the_admitted_order_after_retirement() {
+        let i = run(Case::ChangedTools).unwrap();
+        assert_eq!(json!(i.global_selected), json!([TEST, "test:tool"]));
+        assert_eq!(i.removed["test:old"].as_deref(), Some(TEST));
+        let extras = &i.selection_explanation["extra_selections"];
+        assert_eq!(extras["test:tool"], json!(["changed bound tool: fmt"]));
+        assert!(extras.get("test:stable").is_none());
+        let old = extras["test:old"].as_array().unwrap();
+        for reason in [
+            "changed execution scheduling declaration",
+            "changed unit assignment: ci",
+            "changed bound tool: fmt",
+        ] {
+            assert!(old.contains(&json!(reason)), "{old:?}");
+        }
+        let blocked = run(Case::Blocked).unwrap();
+        assert_eq!(blocked.blocked, ["affected binding removed: test:absent"]);
+    }
+
+    #[test]
+    fn environment_change_alone_selects_every_binding_and_passes_the_effective_values() {
+        let i = run(Case::Environment).unwrap();
+        assert_eq!(json!(i.paths), json!([PROFILE]));
+        let tests = [TEST, "test:stable", "test:tool"];
+        assert_eq!(json!(i.global_selected), json!(tests));
+        for name in tests {
+            assert_eq!(
+                i.selection_explanation["extra_selections"][name],
+                json!(["changed environment"])
+            );
+        }
+        assert_eq!(json!(i.environment), json!({"A":"local","B":"fixed"}));
+    }
+
+    #[test]
+    fn first_registration_forwards_only_the_exact_adoption_and_actual_git_delta() {
+        let i = run(Case::First).unwrap();
+        assert_eq!(i.paths.len(), 6);
+        assert!(!i.paths.contains(FILE));
+        assert_eq!(
+            i.selection_explanation["registration_adoption"]["base_files"],
+            1
+        );
+        assert_eq!(i.global_selected.len(), 3);
+    }
+
+    #[test]
+    fn scoped_failures_stop_at_the_first_invalid_document_query_or_order() {
+        use Case::*;
+        for (case, expected) in [
+            (EditedFile, "non-FILEMAP bytes or file mode changed"),
+            (EditedShard, "non-file FILEMAP declaration changed"),
+            (DuplicateTool, "duplicate registered tool fmt"),
+            (BadAction, "unknown tool missing"),
+            (
+                DuplicateEdge,
+                "duplicate edge file:src/app.rs -> test:check",
+            ),
+            (ScheduleError, "scheduling returned an unregistered test"),
+            (BadInvocation, "invalid invocation"),
+            (OrderDrift, "E_PLAN_BINDING"),
+            (SourceError, "source rejected"),
+        ] {
+            let error = run(case).err().unwrap();
+            assert!(error.contains(expected), "{case:?}: {error}");
+        }
+    }
+}
 #[cfg(verus_keep_ghost)]
 verus! {
 pub fn registry_reuse_requires_the_selected_root() {

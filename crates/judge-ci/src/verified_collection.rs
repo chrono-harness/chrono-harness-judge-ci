@@ -265,6 +265,20 @@ pub fn can_validate_selected_plan(blocked: &[String]) -> (ready: bool)
     blocked.is_empty()
 }
 
+/// A blocked replacement must not be routed. Only the admitted order feeds source planning.
+pub fn validate_source_plan<T,O:FnOnce()->Result<T,String>,S:FnOnce(T)->Result<(),String>>(
+    blocked:&[String], order:O, source:S,
+) -> (result:Result<(),String>)
+    requires blocked.len() == 0 ==> order.requires(()),
+        forall|v:T| blocked.len() == 0 && order.ensures((),Ok(v)) ==> source.requires((v,)),
+    ensures if blocked.len() > 0 { result == Ok(()) }
+        else { (result matches Err(e) && order.ensures((),Err(e))) ||
+            exists|v:T| order.ensures((),Ok(v)) && source.ensures((v,),result) },
+{
+    if !can_validate_selected_plan(blocked) { return Ok(()); }
+    source(order()?)
+}
+
 /// Both scoped consumers reject blocked obligations before consulting the unit registry.
 pub fn required_selection<U,T,F:FnOnce(U)->Result<T,String>,B:FnOnce()->String>(
     blocked:&[String], units:Option<U>, missing:&str, select:F, explain:B,
