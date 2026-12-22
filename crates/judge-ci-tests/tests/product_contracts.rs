@@ -492,6 +492,26 @@ mod publication {
         assert_eq!(failure["unverified_units"], json!(["runner"]));
         assert_eq!(failure["rejected_report"]["unit"], "runner");
         assert_eq!(count(&calls, "expand-record"), 2);
+        let policy =
+            f.data["startup"][".chrono-harness/ci/check.json"]["policy"]["causal_consumption"]
+                .clone();
+        let mut shared = policy.clone();
+        let mut first = shared["shared_startup"][0].clone();
+        first["id"] = json!("also-runner");
+        shared["shared_startup"].as_array_mut().unwrap().push(first);
+        f.policy("causal_consumption", shared);
+        let (verified, calls) = f.judge(&f.request, "");
+        assert_eq!(verified["status"], "passed", "{verified}");
+        let evidence = &verified["evidence"];
+        assert_eq!(
+            evidence["selection_explanation"]["causal_consumption"],
+            json!({"checked":["also-runner","runner-startup"],"historical":[],"required_tests":[EVIDENCE]})
+        );
+        assert_eq!(evidence["selected"], json!([EVIDENCE]));
+        assert_eq!(evidence["operations"], json!([RUN]));
+        assert_eq!(count(&calls, "source-evidence"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.policy("causal_consumption", policy);
         let startup = ".chrono-harness/ci/bootstrap-shared.json";
         f.data["startup"][startup]["profiles"]["core"]["build"] = json!(false);
         let (failed, calls) = f.judge(&f.request, "");
