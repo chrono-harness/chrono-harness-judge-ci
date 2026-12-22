@@ -53,7 +53,8 @@ pub mod unit_admission;
 pub mod unit_admission {
     pub use crate::collect::{
         FileRejection, after_success, bind_receipt, check_environment, decode_unit_input,
-        expand_record, file_read_cap, restore_input, restore_reference, restore_stream,
+        expand_batch, expand_record, file_read_cap, outside, restore_input, restore_reference,
+        restore_stream, supplied_receipts, take_error, tool_consumers, tools_match,
         unique_declaration, verify_in_order,
     };
 }
@@ -122,6 +123,7 @@ pub mod registration_reply {
 pub mod route_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod route_reply {
+    pub use crate::route_query::{ReceiptChecks, Replay, check_receipts};
     pub use crate::route_query::{
         ReplyMismatch, adoption_allowed, plan_identity, prepared_plan, receipt_header,
         receipt_operations, required_units, selected_plans,

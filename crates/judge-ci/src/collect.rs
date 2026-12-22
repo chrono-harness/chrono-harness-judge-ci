@@ -65,6 +65,71 @@ pub fn expand_record<T, F: FnOnce() -> Result<T,String>>(duplicate: bool, encode
     }
 }
 
+/// Expansion is exhaustive even when a row fails. Report row errors only
+/// after the session closes and the route reply has been checked.
+pub fn expand_batch<T,E,F:Fn(usize)->Result<T,E>>(count: usize, expand: F)
+    -> (out: Vec<Result<T,E>>)
+    requires forall|i:usize| i < count ==> expand.requires((i,)),
+    ensures out.len() == count,
+        forall|i:usize| i < count ==> expand.ensures((i,),out@[i as int]),
+{
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count
+        invariant out.len() == i, forall|j:usize| j < count ==> expand.requires((j,)),
+            forall|j:usize| j < i ==> expand.ensures((j,),out@[j as int]),
+    {
+        out.push(expand(i));
+    }
+    out
+}
+
+pub open spec fn supplied_prefix<T,E>(ops: Seq<&str>, receipts: Seq<Result<T,E>>, n: nat)
+    -> Seq<(&str,&T)>
+    decreases n,
+{
+    if n == 0 { Seq::empty() }
+    else {
+        let prior = supplied_prefix(ops,receipts,(n-1) as nat);
+        match receipts[n-1] {
+            Ok(r) => prior.push((ops[n-1],&r)),
+            Err(_) => prior,
+        }
+    }
+}
+
+/// Keep the operation at its original index, including after failed expansions.
+pub fn supplied_receipts<'a,T,E>(ops: &[&'a str], rows: &'a [Result<T,E>])
+    -> (out: Vec<(&'a str,&'a T)>)
+    requires ops.len() == rows.len(),
+    ensures out@ == supplied_prefix(ops@,rows@,rows.len() as nat),
+{
+    let mut out = Vec::new();
+    for i in 0..rows.len()
+        invariant ops.len() == rows.len(),
+            out@ == supplied_prefix(ops@,rows@,i as nat),
+    {
+        if let Ok(receipt) = &rows[i] {
+            out.push((ops[i],receipt));
+        }
+        assert(out@ == supplied_prefix(ops@,rows@,(i+1) as nat));
+    }
+    out
+}
+
+/// Consume a routed diagnostic at most once, in the caller's operation order.
+pub fn take_error(checks: &mut std::collections::BTreeMap<String, Option<String>>,
+    operation: &String) -> (out: Option<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(checks)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(checks)),
+        final(checks).deep_view() == old(checks).deep_view().remove(operation@),
+        out.deep_view() == if old(checks).deep_view().contains_key(operation@) {
+            old(checks).deep_view()[operation@]
+        } else { None },
+{
+    match checks.remove(operation) { Some(reason) => reason, None => None }
+}
+
 /// Every preceding check must have succeeded at the point of rejection.
 pub fn verify_in_order<E, F: Fn(usize) -> Option<E>>(count: usize, check: F)
     -> (out: Result<(), (usize,E)>)
@@ -758,6 +823,101 @@ pub fn missing_reports<'a>(required: &[&'a str], supplied: &BTreeSet<&str>)
     missing
 }
 
+/// Filter the supplied plan order, both globally and within a scoped unit.
+pub fn outside<'a>(names: &[&'a String], selected: &BTreeSet<String>) -> (out: Vec<&'a str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(selected),
+    ensures out@.map_values(|s:&str| s@) == names@.map_values(|s:&String| s@)
+        .filter(|s:Seq<char>| !selected.deep_view().contains(s)),
+{
+    let mut out: Vec<&str> = Vec::new();
+    let ghost absent = |s:Seq<char>| !selected.deep_view().contains(s);
+    for i in 0..names.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(selected),
+            absent == (|s:Seq<char>| !selected.deep_view().contains(s)),
+            out@.map_values(|s:&str| s@) == names@.take(i as int).map_values(|s:&String| s@).filter(absent),
+    {
+        let name = names[i];
+        let ghost before = names@.take(i as int).map_values(|s:&String| s@);
+        proof {
+            assert(names@.take(i+1).map_values(|s:&String| s@) =~= before.push(name@));
+            before.lemma_filter_push(name@,absent);
+        }
+        if !selected.contains(name) {
+            out.push(name.as_str());
+            assert(out@.map_values(|s:&str| s@) =~= before.filter(absent).push(name@));
+        }
+    }
+    assert(names@.take(names.len() as int) =~= names@);
+    out
+}
+
+pub open spec fn has_tool<V>(declared: &std::collections::BTreeMap<String,V>, name: Seq<char>) -> bool {
+    exists|key:String| #[trigger] declared@.contains_key(key) && key@ == name
+}
+
+/// A tool can serve multiple operations. Count distinct tools, not consumers.
+pub fn tools_match<V>(steps: &[(&String,&str)], declared: &std::collections::BTreeMap<String,V>)
+    -> (ok: bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(declared),
+        vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures ok == (steps@.map_values(|p:(&String,&str)| p.0@).to_set().len() == declared@.len()
+        && forall|i:int| 0 <= i < steps.len() ==> has_tool(declared,steps@[i].0@)),
+{
+    let mut seen = BTreeSet::new();
+    let mut distinct = 0usize;
+    assert(seen.deep_view() =~= Set::<Seq<char>>::empty());
+    for i in 0..steps.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(declared),
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&seen),
+            distinct == seen.deep_view().len(), distinct <= i,
+            seen.deep_view() == steps@.take(i as int).map_values(|p:(&String,&str)| p.0@).to_set(),
+            forall|j:int| 0 <= j < i ==> has_tool(declared,steps@[j].0@),
+    {
+        let id = steps[i].0;
+        let present = declared.contains_key(id);
+        proof {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+            assert(present == has_tool(declared,id@));
+        }
+        if !present { return false; }
+        if seen.insert(id.as_str()) { distinct += 1; }
+        proof {
+            let names = steps@.take(i as int).map_values(|p:(&String,&str)| p.0@);
+            assert(steps@.take(i+1).map_values(|p:(&String,&str)| p.0@) =~= names.push(id@));
+            extend_names(names,id@);
+        }
+    }
+    assert(steps@.take(steps.len() as int) =~= steps@);
+    distinct == declared.len()
+}
+
+pub fn tool_consumers<'a>(steps: &[(&String,&'a str)], tool: &str) -> (out: Vec<&'a str>)
+    ensures out@ == steps@.filter(|p:(&String,&str)| p.0@ == tool@).map_values(|p:(&String,&str)| p.1),
+{
+    let ghost uses = |p:(&String,&str)| p.0@ == tool@;
+    let mut out = Vec::new();
+    for i in 0..steps.len()
+        invariant uses == (|p:(&String,&str)| p.0@ == tool@),
+            out@ == steps@.take(i as int).filter(uses).map_values(|p:(&String,&str)| p.1),
+    {
+        let row = steps[i];
+        proof {
+            assert(steps@.take(i+1) =~= steps@.take(i as int).push(row));
+            steps@.take(i as int).lemma_filter_push(row,uses);
+        }
+        if equal_text(row.0.as_str(),tool) { out.push(row.1); }
+        assert(out@ =~= steps@.take(i+1).filter(uses).map_values(|p:(&String,&str)| p.1));
+    }
+    assert(steps@.take(steps.len() as int) =~= steps@);
+    out
+}
+
 pub enum VersionCheck { Failed, Accept, Replay, Mismatch }
 
 spec fn version_field(name: &str) -> bool {
@@ -1243,7 +1403,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 41e45ad468f54f79116af49fbf5aa1d158628f764006e4da44d8400c51c2090b Project the inventory, failed originals and plan into inspect_collection, original_failure, Partition and same_execution_plan. Sequence tool and receipt replay with after_success and serialize the terminal evidence.
+// verus-boundary 9a837c4cf0c43ae38e1f87c94cc22b8930c5311691f1040b00917f38e3691e0c Pass ordered plan names through outside for both partitions, bind native JSON to Partition and same_execution_plan, retain original_failure and serialize the collection verdict.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -1269,12 +1429,8 @@ fn collect_checked(
         "manifest_bytes",
         limits.manifest_bytes,
     );
-    let not_required: Vec<_> = snapshot
-        .plans
-        .keys()
-        .filter(|t| !selected.contains(*t))
-        .cloned()
-        .collect();
+    let not_required = outside(&snapshot.plans.keys().collect::<Vec<_>>(), selected);
+    let selected_names: Vec<_> = selected.iter().collect();
     let mut results = vec![CheckResult {
         id: "ci.inventory".into(),
         status: Status::Passed,
@@ -1328,8 +1484,7 @@ fn collect_checked(
             owned: e["selected"] == object!(owned),
             global: e["global_selected"] == object!(selected),
             required: e["required_units"] == object!(required),
-            other: e["assigned_elsewhere"]
-                == object!(selected.difference(&owned).collect::<Vec<_>>()),
+            other: e["assigned_elsewhere"] == object!(outside(&selected_names, &owned)),
             excluded: e["not_required"] == object!(not_required),
             unblocked: e["blocked"] == object!([]),
         };
@@ -1587,7 +1742,7 @@ pub fn check_environment(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b7563c9d12592b0c3475e7dd071ed7f446268833c210d0b73a3c194da3b0f115 Compare native plan tool sets, locate each unique_declaration and supply the captured process to VersionBinding and check_unit_version with its route query.
+// verus-boundary 83a7f2b762db4c17d8b55f5d67503e6075839087144781b97ec5aea261c766d6 Borrow ordered tool and operation names for tools_match and tool_consumers, then supply each unique_declaration and VersionBinding to the version and feature replay.
 fn replay_tools(
     req: &Request,
     routes: &Path,
@@ -1595,8 +1750,11 @@ fn replay_tools(
     operations: &[crate::route_wire::Operation],
     declarations: &Value,
 ) -> Result<(), String> {
-    let tool_ids: BTreeSet<_> = operations.iter().map(|o| o.method.tool.clone()).collect();
-    if plan.tools.keys().cloned().collect::<BTreeSet<_>>() != tool_ids {
+    let steps: Vec<_> = operations
+        .iter()
+        .map(|op| (&op.method.tool, op.method.operation.as_str()))
+        .collect();
+    if !tools_match(&steps, &plan.tools) {
         return Err("unit tool set differs from plan".into());
     }
     for (id, tool) in &plan.tools {
@@ -1631,11 +1789,7 @@ fn replay_tools(
             tool.version.exit_code,
             tool.version.failure.as_deref(),
             |requirements| {
-                let consumers: Vec<_> = operations
-                    .iter()
-                    .filter(|op| op.method.tool == *id)
-                    .map(|op| &op.method.operation)
-                    .collect();
+                let consumers = tool_consumers(&steps, id);
                 let reply: Value = super::route_query::read(
                     &req.host_root,
                     &routes,
@@ -1658,7 +1812,7 @@ fn replay_tools(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ade733d48b932dd0222dd34ecb975254cfba6da2cd9c846d1af9b321f2feaf6d Expand and close the evidence session, batch successful receipts through routes, then supply checks and source observations to verify_in_order, bind_receipt, after_success, operation_accepted and coverage_accepted.
+// verus-boundary 11f04bb5842b69498924b4480e567d93b37d60e078700e102d26df207d8c9e3b Pass runner observations to expand_batch and send supplied_receipts after a successful close. Use take_error and bind_receipt in plan order before final coverage.
 fn replay_receipts(
     req: &Request,
     reader: &Reader,
@@ -1667,7 +1821,7 @@ fn replay_receipts(
     plan: &Execution,
     operations: &[crate::route_wire::Operation],
     unit_results: &Vec<CheckResult>,
-    not_required: &Vec<String>,
+    not_required: &Vec<&str>,
     e: &Value,
 ) -> Result<(), String> {
     let expected_ops: Vec<_> = operations
@@ -1677,7 +1831,6 @@ fn replay_receipts(
     let expected_ids = verified_collection::borrow_texts(&expected_ops);
     let binding =
         source_binding::Binding::prepare(reader, &req.host_root, operations, &snapshot.filemap)?;
-    let not_required_ids = verified_collection::borrow_texts(not_required);
     let executed = e["executed"].as_array().ok_or("unit executions missing")?;
     if let Some(error) = verified_collection::execution_error(
         e["operations"] == object!(expected_ops),
@@ -1688,34 +1841,32 @@ fn replay_receipts(
         return Err(error.into());
     }
     let program = crate::observed::installed(&req.host_root)?;
-    let mut evidence =
-        crate::runtime_session::Session::open(&req.host_root, &program, "judge-evidence-v1")?;
-    let receipts: Vec<_> = executed
-        .iter()
-        .map(|row| expanded_receipt(&mut evidence, row))
-        .collect();
-    evidence.close()?;
-    let supplied = operations
-        .iter()
-        .zip(&receipts)
-        .filter_map(|(op, result)| {
-            result
-                .as_ref()
-                .ok()
-                .map(|receipt| (op.method.operation.as_str(), receipt))
-        })
-        .collect();
-    let checks = std::cell::RefCell::new(super::route_query::check_receipts(
+    let evidence = std::cell::RefCell::new(crate::runtime_session::Session::open(
         &req.host_root,
-        routes,
-        plan,
-        supplied,
+        &program,
+        "judge-evidence-v1",
     )?);
+    let receipts = expand_batch(executed.len(), |i| {
+        expanded_receipt(&mut evidence.borrow_mut(), &executed[i])
+    });
+    let checks = std::cell::RefCell::new(after_success(evidence.into_inner().close(), || {
+        let supplied = supplied_receipts(&expected_ids, &receipts);
+        super::route_query::check_receipts(
+            plan,
+            &plan.identity,
+            &plan.operations,
+            |op| op.method.operation.as_str(),
+            supplied,
+            |operation, request| {
+                super::route_query::read(&req.host_root, routes, operation, request)
+            },
+        )
+    })?);
     let verified = verify_in_order(operations.len(), |i| {
         let operation = &operations[i].method.operation;
         bind_receipt(
             receipts[i].as_ref().map_err(Clone::clone),
-            || checks.borrow_mut().remove(operation).flatten(),
+            || take_error(&mut checks.borrow_mut(), operation),
             |receipt| {
                 after_success(binding.check("passed", operation, Some(receipt)), || {
                     if !verified_collection::operation_accepted(
@@ -1735,7 +1886,7 @@ fn replay_receipts(
     });
     // Successful replacement markers are not emitted by the scoped producer.
     after_success(verified.map_err(|(_, error)| error), || {
-        if !verified_collection::coverage_accepted(unit_results, &expected_ids, &not_required_ids) {
+        if !verified_collection::coverage_accepted(unit_results, &expected_ids, not_required) {
             return Err("unit result coverage differs from plan".into());
         }
         Ok(())

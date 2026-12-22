@@ -1,6 +1,6 @@
 //! Read scoped operation declarations and tool observations from the host's routes release.
 #[cfg(not(verus_keep_ghost))]
-use super::route_wire::{Execution, Operation, Receipt};
+use super::route_wire::{Execution, Operation};
 #[cfg(not(verus_keep_ghost))]
 use crate::Snapshot;
 #[cfg(not(verus_keep_ghost))]
@@ -184,37 +184,42 @@ pub(super) fn check_scoped_plan(
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReceiptChecks {
+pub struct ReceiptChecks {
     plan: String,
     operations: BTreeMap<String, Option<String>>,
 }
 
+#[cfg(not(verus_keep_ghost))]
+#[derive(Serialize)]
+pub struct Replay<'a, P, T> {
+    plan: &'a P,
+    receipts: BTreeMap<&'a str, &'a T>,
+}
+
 /// One replay for all receipts. The caller still reports the first error in plan order.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3c86aaad2e1e637cf114bac218ad69fac1ca59338205c701091ad0fa0a7567b8 Read the typed replay and supply native operation-key lookup to receipt_operations.
-pub(super) fn check_receipts(
-    root: &Path,
-    program: &Path,
-    plan: &Execution,
-    receipts: BTreeMap<&str, &Receipt>,
+// verus-boundary c559f129d4ca73589a80b412f715aa782b799b867e8aa2b69950795ea5f0a60d Collect successful pairs into the wire map, request one typed replay and supply its plan and every key lookup to receipt_operations.
+pub fn check_receipts<'a, P, T, S>(
+    plan: &'a P,
+    identity: &str,
+    operations: &[S],
+    name: impl Fn(&S) -> &str,
+    receipts: Vec<(&'a str, &'a T)>,
+    query: impl FnOnce(&str, &Replay<'a, P, T>) -> Result<ReceiptChecks, String>,
 ) -> Result<BTreeMap<String, Option<String>>, String> {
-    #[derive(Serialize)]
-    struct Replay<'a> {
-        plan: &'a Execution,
-        receipts: BTreeMap<&'a str, &'a Receipt>,
-    }
-    let reply: ReceiptChecks = read(
-        root,
-        program,
+    let reply = query(
         "check-plan-receipts-v1",
-        &Replay { plan, receipts },
+        &Replay {
+            plan,
+            receipts: receipts.into_iter().collect(),
+        },
     )?;
     receipt_operations(
-        &plan.identity,
+        identity,
         &reply.plan,
-        &plan.operations,
+        operations,
         reply.operations.len(),
-        |op| reply.operations.contains_key(&op.method.operation),
+        |op| reply.operations.contains_key(name(op)),
     )
     .map_err(ReplyMismatch::message)?;
     Ok(reply.operations)
