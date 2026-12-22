@@ -571,7 +571,8 @@ fn session(
                 assert_eq!(q["methods"][0]["operation"], "build");
                 assert_eq!(q["methods"][1]["operation"], "check");
             }
-            assert_eq!(q["registry"], f["documents"]["map"]);
+            let expected = f.get("expected_filemap").unwrap_or(&f["documents"]["map"]);
+            assert_eq!(&q["registry"], expected);
             Value::Null
         }
         "bind-operation-output" => {
@@ -732,10 +733,9 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             assert_eq!(q["previous"]["commit"], f["base"]);
             assert_eq!(q["candidate"]["commit"], f["head"]);
             assert_eq!(q["operations"][1]["method"]["operation"], "check");
-            if let Some(expected) = f.get("expected_project_edges") {
+            if let Some(expected) = f.get("expected_filemap") {
                 for side in ["previous", "candidate"] {
-                    assert_eq!(&q[side]["filemap"]["project_edges"], expected);
-                    assert!(q[side]["filemap"].get("configuration_edges").is_none());
+                    assert_eq!(&q[side]["filemap"], expected);
                 }
             }
             if !f["runner_order"].is_null() {

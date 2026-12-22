@@ -857,7 +857,10 @@ mod publication {
         f.data["documents"]["map"]["project_edges"] = json!([derived]);
         reject(&f, "", "duplicate edge project:app -> file:src.rs");
         f.data["documents"]["map"]["project_edges"] = json!([declared]);
-        f.data["expected_project_edges"] = json!([declared, derived]);
+        let mut expected = f.data["documents"]["map"].clone();
+        expected.as_object_mut().unwrap().remove("configuration_edges");
+        expected["project_edges"] = json!([declared, derived]);
+        f.data["expected_filemap"] = expected;
         f.data["expected_graph"] = json!([declared,
             {"from":"file:src.rs","kind":"test-execution","to":"test:app"},derived]);
         let (passed, calls) = f.judge(&f.request, "");
