@@ -229,11 +229,25 @@ fn mock() {
                 serde_json::to_vec(&observe(&fixture, op, &request)).unwrap()
             };
             assert!(data.len() as u64 <= command["output_limit_bytes"].as_u64().unwrap());
+            let (exit, stderr) = match (op, fault) {
+                ("configuration-edges-v1", "configuration-error") => {
+                    (7, b"edge expansion refused\n".to_vec())
+                }
+                ("check-pairs-v1", "pair-error") => (9, b"project ownership refused\n".to_vec()),
+                _ => (0, Vec::new()),
+            };
             let terminal = json!({"launcher_pid":std::process::id(),"child_pid":1,"sha256":hash(&[]),
-                "exit_code":0,"failure":null,"stdout_size":data.len(),"stderr_size":0,
-                "stdout_sha256":hash(&data),"stderr_sha256":hash(&[])});
+                "exit_code":exit,"failure":null,"stdout_size":data.len(),"stderr_size":stderr.len(),
+                "stdout_sha256":hash(&data),"stderr_sha256":hash(&stderr)});
             let mut stdout = io::stdout().lock();
-            for (tag, frame) in [(b'O', data), (b'T', serde_json::to_vec(&terminal).unwrap())] {
+            for (tag, frame) in [
+                (b'O', data),
+                (b'E', stderr),
+                (b'T', serde_json::to_vec(&terminal).unwrap()),
+            ] {
+                if tag == b'E' && frame.is_empty() {
+                    continue;
+                }
                 stdout.write_all(&[tag]).unwrap();
                 stdout
                     .write_all(&(frame.len() as u64).to_be_bytes())
@@ -610,6 +624,11 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
         "filemap-view-v1" => {
             json!({"filemap":q["documents"]["map"],"projects":docs["projects"],"config":q["documents"]["profile"]})
         }
+        "configuration-edges-v1" => {
+            assert_eq!(q["effective_config"], "config");
+            assert_eq!(q["filemap"], docs["map"]);
+            f["expanded_edges"].clone()
+        }
         "scoped-execution-v1" => {
             let mut bindings = json!({"test:app":[{"operation":"build","owner":"project:app"}]});
             if !q["filemap"]["execution_plans"]["test:alpha"].is_null() {
@@ -664,6 +683,10 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             if f["fault"] == "affected" {
                 reached.push("file:effective");
             }
+            if let Some(graph) = f.get("expected_graph") {
+                assert_eq!(&q["base"], graph);
+                assert_eq!(&q["candidate"], graph);
+            }
             if f["fault"] == "missing-closure" {
                 let graph = json!([{"from":"file:src.rs","kind":"test-execution","to":"test:app"}]);
                 assert_eq!(q["base"], graph);
@@ -709,6 +732,12 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             assert_eq!(q["previous"]["commit"], f["base"]);
             assert_eq!(q["candidate"]["commit"], f["head"]);
             assert_eq!(q["operations"][1]["method"]["operation"], "check");
+            if let Some(expected) = f.get("expected_project_edges") {
+                for side in ["previous", "candidate"] {
+                    assert_eq!(&q[side]["filemap"]["project_edges"], expected);
+                    assert!(q[side]["filemap"].get("configuration_edges").is_none());
+                }
+            }
             if !f["runner_order"].is_null() {
                 assert_eq!(
                     q["operations"][2]["method"]["operation"],

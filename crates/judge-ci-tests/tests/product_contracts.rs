@@ -794,6 +794,87 @@ mod publication {
     }
 
     #[test]
+    fn project_names_and_pair_refusals_stop_before_registration() {
+        let mut f = Fixture::new("project-guard");
+        let reject = |f: &Fixture, expected: &str, checks: usize| {
+            let (failed, calls) = f.judge(&f.request, "pair-error");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{expected} {failed}"
+            );
+            assert_eq!(count(&calls, "configuration-edges-v1"), 0);
+            assert_eq!(count(&calls, "check-pairs-v1"), checks);
+            for op in [
+                "check-documents-v1",
+                "check-invocation-v1",
+                "ci-transition-v1",
+                "source-plan-v1",
+                "execute-plan-v1",
+            ] {
+                assert_eq!(count(&calls, op), 0, "{calls:?}");
+            }
+        };
+        // No actions field. Declaration errors must be returned first.
+        f.data["documents"]["projects"]["scripts"] = json!([{"id":"ghost"}]);
+        reject(&f, "undeclared owner ghost", 0);
+        f.data["documents"]["projects"]["scripts"] = json!([{"id":"app"}]);
+        reject(&f, "duplicate project/script app", 0);
+        f.data["documents"]["projects"]["scripts"] = json!([]);
+        reject(&f, "project ownership refused", 1);
+        // The same refusal cannot affect a v1 caller, which skips the service.
+        f.data["documents"]["projects"]["schema_version"] = json!(1);
+        let (passed, calls) = f.judge(&f.request, "pair-error");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "check-pairs-v1"), 0);
+        assert_eq!(count(&calls, "ci-transition-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
+    fn configuration_query_precedes_graph_errors_and_preserves_both_edge_sources() {
+        let mut f = Fixture::new("config-edges");
+        let declared = json!({"from":"file:profile","kind":"compile","to":"project:app"});
+        let derived = json!({"from":"project:app","kind":"runtime-input","to":"file:src.rs"});
+        f.data["documents"]["map"]["configuration_edges"] = json!([]);
+        f.data["documents"]["map"]["project_edges"] = Value::Null;
+        f.data["expanded_edges"] = json!([derived]);
+        let reject = |f: &Fixture, fault: &str, cause: &str| {
+            let (failed, calls) = f.judge(&f.request, fault);
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(cause),
+                "{cause} {failed}"
+            );
+            assert_eq!(count(&calls, "configuration-edges-v1"), 1);
+            for op in ["closure-v1", "check-pairs-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, op), 0, "{calls:?}");
+            }
+        };
+        reject(&f, "configuration-error", "edge expansion refused");
+        reject(&f, "", "expected FILEMAP project_edges array");
+        f.data["documents"]["map"]["project_edges"] = json!([derived]);
+        reject(&f, "", "duplicate edge project:app -> file:src.rs");
+        f.data["documents"]["map"]["project_edges"] = json!([declared]);
+        f.data["expected_project_edges"] = json!([declared, derived]);
+        f.data["expected_graph"] = json!([declared,
+            {"from":"file:src.rs","kind":"test-execution","to":"test:app"},derived]);
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "configuration-edges-v1"), 2);
+        for op in [
+            "closure-v1",
+            "check-pairs-v1",
+            "source-plan-v1",
+            "execute-plan-v1",
+        ] {
+            assert_eq!(count(&calls, op), 1, "{calls:?}");
+        }
+        f.finish();
+    }
+
+    #[test]
     fn checkout_order_and_endpoint_inventory_stop_before_graph_queries() {
         let mut f = Fixture::new("inventory-order");
         f.policy("artifacts", json!([".chrono-harness/state/", "report"]));

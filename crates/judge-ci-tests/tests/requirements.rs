@@ -1329,6 +1329,7 @@ mod scoped_chain {
         DuplicateTool,
         BadAction,
         ChangedTools,
+        ToolsAndEnvironment,
         ActionArgs,
         MovedAction,
         NewSchema,
@@ -1345,7 +1346,10 @@ mod scoped_chain {
     fn run(case: Case) -> Result<Inventory, String> {
         use Case::*;
         let first = case == First;
-        let transition = matches!(case, ChangedTools | Blocked | ScheduleError);
+        let transition = matches!(
+            case,
+            ChangedTools | ToolsAndEnvironment | Blocked | ScheduleError
+        );
         let execute = case != ChangedTools;
         let action = matches!(case, ActionArgs | MovedAction | NewSchema);
         let repair = !first && !transition && case != Environment && !action;
@@ -1377,7 +1381,8 @@ mod scoped_chain {
                 .as_array_mut()
                 .unwrap()
                 .push(json!("test:old"));
-        } else if case == Environment {
+        }
+        if matches!(case, Environment | ToolsAndEnvironment) {
             old_profile["policy"]["environment"]["A"] = json!("previous");
         }
         let old_bytes = serde_json::to_vec(&old_profile).unwrap();
@@ -1396,7 +1401,7 @@ mod scoped_chain {
             projects["projects"][0]["actions"]["check"]["tool"] = json!("missing");
             projects["projects"][0]["actions"]["check"]["argv"] = json!(["bad\0argument"]);
         }
-        if case == NewSchema {
+        if first || case == NewSchema {
             projects["owners"] = json!(["app", "launcher"]);
             projects["scripts"] = json!([{"id":"launcher","actions":{}}]);
         }
@@ -1566,7 +1571,13 @@ mod scoped_chain {
         let mut sent = Vec::new();
         let writer = RefCell::new(Some(&mut sent));
         let calls = std::sync::Mutex::new(Vec::<String>::new());
-        let selected = if first || case == Environment {
+        let expected_owners = if first {
+            // No selected test belongs to this script. Initial inventory still covers it.
+            json!(["file:src/app.rs", "project:app", "script:launcher"])
+        } else {
+            json!(["file:src/app.rs", "project:app"])
+        };
+        let selected = if first || matches!(case, Environment | ToolsAndEnvironment) {
             vec![TEST, "test:stable", "test:tool"]
         } else if transition || case == MovedAction {
             vec![TEST, "test:tool"]
@@ -1765,7 +1776,7 @@ mod scoped_chain {
                     }
                     "check-pairs-v1" => {
                         assert_eq!(input["registry"], projects);
-                        assert_eq!(input["owners"], json!(["file:src/app.rs", "project:app"]));
+                        assert_eq!(input["owners"], expected_owners);
                         return Ok((0, vec![], vec![]));
                     }
                     "check-documents-v1" => {
@@ -1835,7 +1846,7 @@ mod scoped_chain {
                                 if repair { 6 } else { 7 }
                             );
                         }
-                        assert_eq!(input["affected"], json!(["file:src/app.rs", "project:app"]));
+                        assert_eq!(input["affected"], expected_owners);
                         assert_eq!(
                             input["operations"].as_array().unwrap().len(),
                             selected.len()
@@ -1978,6 +1989,25 @@ mod scoped_chain {
         }
         let blocked = run(Case::Blocked).unwrap();
         assert_eq!(blocked.blocked, ["affected binding removed: test:absent"]);
+    }
+
+    #[test]
+    fn simultaneous_environment_and_tool_changes_preserve_old_and_current_consumers() {
+        let result = run(Case::ToolsAndEnvironment).unwrap();
+        assert_eq!(
+            json!(result.global_selected),
+            json!([TEST, "test:stable", "test:tool"])
+        );
+        let reasons = &result.selection_explanation["extra_selections"];
+        assert_eq!(reasons["test:stable"], json!(["changed environment"]));
+        assert_eq!(
+            reasons["test:tool"],
+            json!(["changed bound tool: fmt", "changed environment"])
+        );
+        let old = reasons["test:old"].as_array().unwrap();
+        assert!(old.contains(&json!("changed bound tool: fmt")));
+        assert!(old.contains(&json!("changed environment")));
+        assert_eq!(result.removed["test:old"].as_deref(), Some(TEST));
     }
 
     #[test]

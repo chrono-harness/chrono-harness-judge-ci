@@ -614,7 +614,7 @@ fn read_file_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b7654d674cdb58e27710b3fef71f4c6743e2bb600682b3eb7b8db71cf6700f8b Index native JSON and query compiler contracts. Use first_declaration, owner_namespace, action_issue, test_binding and bound_operation for actions.
+// verus-boundary e429b4d08dedc9ea1d0885645405457a6735ff12c22bf8f9db7d22fc41c8cb4e Decode registry and action fields. Supply the owner set and project table to declare_project, and compiler observations and bindings to the action checks.
 fn read_operations(
     root: &Path,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -673,13 +673,18 @@ fn read_operations(
         for entry in array(pr, collection)? {
             let name = text(entry, "id")?;
             id(name)?;
-            if !owners.contains(name) {
-                return Err(format!("undeclared owner {name}"));
-            }
-            if !first_declaration(&mut projects, name.to_owned(), entry.clone()) {
-                return Err(format!("duplicate project/script {name}"));
-            }
-            let prefix = owner_namespace(pr["schema_version"] == 2, collection);
+            let prefix = declare_project(
+                owners,
+                &mut projects,
+                name.to_owned(),
+                entry.clone(),
+                pr["schema_version"].as_u64(),
+                collection,
+            )
+            .map_err(|reason| match reason {
+                ProjectIssue::Owner => format!("undeclared owner {name}"),
+                ProjectIssue::Duplicate => format!("duplicate project/script {name}"),
+            })?;
             owner_nodes.insert(name.to_owned(), format!("{prefix}:{name}"));
             nodes.insert(format!("script:{name}"));
             nodes.insert(format!("project:{name}"));
@@ -800,7 +805,7 @@ fn seed_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a6f80b93d326b08bd0f891692faf2371869751e2912809f99b989c40501c635 Translate plan_change and changed_assignments into reasons and send the admitted_plan scheduling query, checking registered_test.
+// verus-boundary e2358c5ad913b451325116f9ae6251d4c6c18c7a157dcf137a56efa13649adfc Project plan and unit differences into reasons. Supply the scheduling reply and both plan tables to check_scheduled before recording the returned tests.
 fn plan_changes(
     query: &Query<'_>,
     registration: &str,
@@ -839,10 +844,8 @@ fn plan_changes(
         query.read::<BTreeSet<String>>(registration, "scheduling-tests-v1", &object!(endpoints))
     });
     if let Some(tests) = scheduling.transpose()? {
+        check_scheduled(&tests.iter().collect::<Vec<_>>(), &old.plans, &new.plans)?;
         for test in tests {
-            if !registered_test(old.plans.contains_key(&test), new.plans.contains_key(&test)) {
-                return Err("E_PLAN_BINDING: scheduling returned an unregistered test".into());
-            }
             extras
                 .entry(test)
                 .or_default()
@@ -867,7 +870,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3964ee2674fdfa9fae1f2932e6cb1ee20fbd185d5bc31a9ebaae3fa599c3db07 Project the fixed registry pair and query startup or execution bindings. Use registry_versions, adoption_binding, filemap_plans, sole_binding and owner_registry before indexing.
+// verus-boundary 750a703d5fa3812d8beb5a26ca2b24ed23dd0364271129e6a692d24efad20454 Project the fixed registry pair, configuration edge declaration and mutable JSON array for configuration_edges and append_edges. Query startup or execution bindings before indexing.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -919,20 +922,21 @@ fn snapshot(
                 .map_err(|e| format!("projected CI units: {e}"))?,
         );
     }
-    if fm.get("configuration_edges").is_some() {
+    if let Some(extra) = configuration_edges(fm.get("configuration_edges"), || {
         let effective_config = registration.as_ref().map(|s| s.effective_path.as_str());
-        let extra: Vec<Value> = query.read(
+        query.read(
             program,
             "configuration-edges-v1",
             &object!({"filemap":fm, "effective_config":effective_config}),
-        )?;
+        )
+    })? {
         fm.as_object_mut()
             .ok_or("expected FILEMAP object")?
             .remove("configuration_edges");
-        fm["project_edges"]
+        let edges = fm["project_edges"]
             .as_array_mut()
-            .ok_or("expected FILEMAP project_edges array")?
-            .extend(extra);
+            .ok_or("expected FILEMAP project_edges array")?;
+        append_edges(edges, extra);
     }
     if !registry_versions(fm["schema_version"].as_u64(), pr["schema_version"].as_u64()) {
         return Err("unsupported registry version".into());
@@ -1129,11 +1133,13 @@ fn clean(
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ecfabdf0386431dfac7e2bd816849128e1f614b7830d78793b2df55b24c00b47 Enumerate both native BTreeMap key ranges and pass the two lookups and value comparator to endpoint_change.
+// verus-boundary ecd032f82d11a231f399958f8a7d8eae87f156f9be964e48f32544340d3edfdf Project the two native key lists and endpoint_change observations. Materialize the selected_keys result as an ordered set.
 fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BTreeSet<String> {
-    a.keys()
-        .chain(b.keys())
-        .filter(|k| endpoint_change(a.get(*k), b.get(*k), |left, right| left == right))
+    let changed = |k: &String| endpoint_change(a.get(k), b.get(k), |left, right| left == right);
+    let before = a.keys().map(|key| (key, changed(key))).collect::<Vec<_>>();
+    let after = b.keys().map(|key| (key, changed(key))).collect::<Vec<_>>();
+    selected_keys(&before, &after)
+        .into_iter()
         .cloned()
         .collect()
 }
@@ -1269,22 +1275,21 @@ pub fn registration_document_additions(
 }
 /// Include changed row identities even when only a FILEMAP shard changed in Git.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b6c60d029d5f773b5c7764d6b9e80b3d9c18705f00ca00a33a59253d2fd084f8 Union the changed row keys with Git paths in a BTreeSet using the verified file_seed name.
+// verus-boundary 0b790e56ef90d12c73a110a1c9cc23507fa6e6097f4841238cc187d424df942b Supply the Git path keys and changed FILEMAP keys to file_seed_union.
 pub fn file_row_seeds(
     paths: &BTreeSet<String>,
     before_rows: &BTreeMap<String, Value>,
     candidate_rows: &BTreeMap<String, Value>,
 ) -> BTreeSet<String> {
-    paths
-        .iter()
-        .cloned()
-        .chain(changed(before_rows, candidate_rows))
-        .map(|path| file_seed(&path))
-        .collect()
+    let rows = changed(before_rows, candidate_rows);
+    file_seed_union(
+        &paths.iter().collect::<Vec<_>>(),
+        &rows.iter().collect::<Vec<_>>(),
+    )
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2623e1516b0ce40772897937d0087ffc13ac25756135576420bf165ecd1da8ef Supply both operation maps to changed_bound_tools, project endpoint differences and send the request from query_closure. Feed its mode and reply to closure_record, include_nodes and carry_owners.
+// verus-boundary c8f7d7c598bfcf6ad0c9814a3f620a0cb405e945b9646735ebc658849f4ce924 Supply both endpoint binding tables, operations and environment comparisons to binding_changes. Render reasons, send the query_closure request and pass the reply to closure_record and owner projection.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1308,22 +1313,26 @@ fn ci_impact(
         seed_changes(old, new, &mut seeds, &mut extras);
         plan_changes(query, registration, old, new, &mut extras)?;
         let changed_tools = changed(&old.tools, &new.tools);
-        let changed_environment = old.policy.environment != new.policy.environment
-            || old.policy.inherit_environment != new.policy.inherit_environment;
-        if !changed_tools.is_empty() || changed_environment {
-            for s in [old, new] {
-                for (test, ops) in &s.policy.bindings {
-                    let changed = changed_bound_tools(ops, &s.operations, &changed_tools);
-                    if extra_selection(changed_environment, || !changed.is_empty()) {
-                        let reasons = extras.entry(test.clone()).or_default();
-                        if changed_environment {
-                            reasons.insert("changed environment".into());
-                        }
-                        for tool in changed {
-                            reasons.insert(format!("changed bound tool: {tool}"));
-                        }
-                    }
-                }
+        let (environment, changes) = binding_changes(
+            &changed_tools,
+            old.policy.environment != new.policy.environment,
+            old.policy.inherit_environment != new.policy.inherit_environment,
+            &old.operations,
+            &new.operations,
+            || {
+                (
+                    old.policy.bindings.iter().collect(),
+                    new.policy.bindings.iter().collect(),
+                )
+            },
+        );
+        for (test, tools) in changes {
+            let reasons = extras.entry(test.clone()).or_default();
+            if environment {
+                reasons.insert("changed environment".into());
+            }
+            for tool in tools {
+                reasons.insert(format!("changed bound tool: {tool}"));
             }
         }
     }
@@ -1360,11 +1369,10 @@ fn ci_impact(
         explanation["representation"] = object!("reachable-graph/v1");
     }
     let mut affected = closure.reached;
-    if old.is_none() {
-        include_nodes(&mut affected, &new.owner_nodes.values().collect::<Vec<_>>());
-    }
-    carry_owners(
+    selected_owners(
         &mut affected,
+        old.is_some(),
+        || new.owner_nodes.values().collect(),
         &selected.iter().collect::<Vec<_>>(),
         &new.test_owners,
     );
@@ -2376,7 +2384,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 154f00d7e5f00246b47500fcca50c016644c49668838cfa0565f99f37636f21a Bind Git, query and runner channels to admit_candidate, checked snapshots, repairs, registration and validate_source_plan before returning selected inventory.
+// verus-boundary 0a5e984b2c6e42afb467eae35dba5f838b2aa4866efcdeb75f7563e305575fcc Pass Git, query and runner observations to candidate and inventory checks. Supply the schema and affected owners to check_before_registration before source planning.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2524,17 +2532,6 @@ fn inventory_profile<I: Write, O: Read, C>(
         &consumption.required_tests.iter().collect::<Vec<_>>(),
     );
     selection_explanation["causal_consumption"] = object!(consumption);
-    if new.registry["schema_version"] == 2 {
-        project_pairs::check(
-            &new.registry,
-            &affected,
-            new.tools.get("chrono-judge-projects"),
-            std::env::var("PATH").map_err(|error| error.to_string())?,
-            p.operation_timeout_seconds,
-            p.operation_output_limit_bytes,
-            |command, input| (commands.invoke)(root, command.clone(), input),
-        )?;
-    }
     let RegistrationInputs {
         declarations,
         reused,
@@ -2543,20 +2540,37 @@ fn inventory_profile<I: Write, O: Read, C>(
         retirement_context,
         environment,
         environment_policy,
-    } = registration_inputs(
-        req,
-        reader,
-        commands.runner,
-        evidence,
-        admit_entry,
-        verify_checkout,
-        &p,
-        &query,
-        program,
-        registered_base,
-        old.as_ref(),
-        &new,
-        &mut selected,
+    } = check_before_registration(
+        new.registry["schema_version"].as_u64(),
+        &affected,
+        |owners| {
+            project_pairs::check(
+                &new.registry,
+                owners,
+                new.tools.get("chrono-judge-projects"),
+                std::env::var("PATH").map_err(|error| error.to_string())?,
+                p.operation_timeout_seconds,
+                p.operation_output_limit_bytes,
+                |command, input| (commands.invoke)(root, command.clone(), input),
+            )
+        },
+        || {
+            registration_inputs(
+                req,
+                reader,
+                commands.runner,
+                evidence,
+                admit_entry,
+                verify_checkout,
+                &p,
+                &query,
+                program,
+                registered_base,
+                old.as_ref(),
+                &new,
+                &mut selected,
+            )
+        },
     )?;
     let blocked: Vec<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
         .into_iter()
@@ -2932,6 +2946,29 @@ pub fn first_declaration<V>(table:&mut std::collections::BTreeMap<String,V>, nam
     table.insert(name,value).is_none()
 }
 
+enum ProjectIssue { Owner, Duplicate }
+
+/// The two collections share a name table. Reject missing ownership before
+/// touching the table, and assign the namespace only to a fresh declaration.
+fn declare_project<T>(owners:&std::collections::BTreeSet<String>,
+    projects:&mut std::collections::BTreeMap<String,T>,name:String,row:T,
+    version:Option<u64>,collection:&str) -> (out:Result<&'static str,ProjectIssue>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(owners),vstd::std_specs::btree::btree_map_inv(old(projects)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(projects)),
+        if !owners.deep_view().contains(name@) {
+            out == Err(ProjectIssue::Owner) && final(projects)@ == old(projects)@
+        } else if plan_exists(old(projects),&name) { out == Err(ProjectIssue::Duplicate) }
+        else {
+            final(projects)@ == old(projects)@.insert(name,row) &&
+            out == Ok(if version == Some(2u64) && collection@ == "scripts"@ {"script"} else {"project"})
+        },
+{
+    if !owners.contains(&name) {return Err(ProjectIssue::Owner);}
+    if !first_declaration(projects,name,row) {return Err(ProjectIssue::Duplicate);}
+    Ok(owner_namespace(version == Some(2),collection))
+}
+
 pub fn owner_namespace(v2:bool, collection:&str) -> (prefix:&'static str)
     ensures prefix == if v2 && collection@ == "scripts"@ { "script" } else { "project" },
 {
@@ -3166,6 +3203,44 @@ pub fn retirement_binding(same_keys: bool) -> (admitted: Result<(), &'static str
     if same_keys { Ok(()) } else { Err("E_PLAN_BINDING: registration returned different retired tests") }
 }
 
+/// Presence, even of an empty or null declaration, requires the query.
+/// An absent declaration must leave the original graph alone.
+fn configuration_edges<T,Q:FnOnce()->Result<Vec<T>,String>>(declaration:Option<&T>,read:Q)
+    -> (out:Result<Option<Vec<T>>,String>)
+    requires declaration.is_some() ==> read.requires(()),
+    ensures if declaration.is_none() {out == Ok(None)}
+        else {match out {
+            Ok(Some(rows))=>read.ensures((),Ok(rows)),
+            Err(e)=>read.ensures((),Err(e)),
+            Ok(None)=>false,
+        }},
+{
+    if declaration.is_none() {return Ok(None);}
+    Ok(Some(read()?))
+}
+
+fn append_edges<T>(edges:&mut Vec<T>,mut extra:Vec<T>)
+    ensures final(edges)@ == old(edges)@ + extra@,
+{
+    edges.append(&mut extra);
+}
+
+/// A v2 refusal owns the error and prevents registration. Older registries
+/// proceed directly, without resolving a Projects program or PATH.
+fn check_before_registration<'a,T,C:FnOnce(&'a std::collections::BTreeSet<String>)->Result<(),String>,
+    R:FnOnce()->Result<T,String>>(version:Option<u64>,affected:&'a std::collections::BTreeSet<String>,
+    check:C,register:R) -> (out:Result<T,String>)
+    requires version == Some(2u64) ==> check.requires((affected,)),
+        (version != Some(2u64) || check.ensures((affected,),Ok(()))) ==> register.requires(()),
+    ensures if version == Some(2u64) {
+        (out matches Err(e) && check.ensures((affected,),Err(e))) ||
+        (check.ensures((affected,),Ok(())) && register.ensures((),out))
+    } else { register.ensures((),out) },
+{
+    if version == Some(2) {check(affected)?;}
+    register()
+}
+
 pub fn registry_versions(filemap: Option<u64>, projects: Option<u64>) -> (ok: bool)
     ensures ok == ((filemap == Some(1u64) || filemap == Some(2u64))
         && (projects == Some(1u64) || projects == Some(2u64))),
@@ -3229,6 +3304,28 @@ fn inventory_conflict<'a,T,F:Fn(&'a String)->bool>(
         if let Some(error)=issue {return Some((path,error));}
     }
     None
+}
+
+/// A scheduling reply may include retired tests, but cannot introduce a
+/// test unknown at both endpoints. No scheduling reason is used on failure.
+fn check_scheduled<T>(tests:&[&String],before:&std::collections::BTreeMap<String,T>,
+    after:&std::collections::BTreeMap<String,T>) -> (out:Result<(),&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(before),vstd::std_specs::btree::btree_map_inv(after),
+    ensures out == if forall|i:int| 0 <= i < tests.len() ==>
+        plan_exists(before,tests@[i]) || plan_exists(after,tests@[i]) {Ok(())}
+        else {Err("E_PLAN_BINDING: scheduling returned an unregistered test")},
+{
+    for i in 0..tests.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(before),vstd::std_specs::btree::btree_map_inv(after),
+            forall|j:int| 0 <= j < i ==> plan_exists(before,tests@[j]) || plan_exists(after,tests@[j]),
+    {
+        if !registered_test(before.contains_key(tests[i]),after.contains_key(tests[i])) {
+            return Err("E_PLAN_BINDING: scheduling returned an unregistered test");
+        }
+    }
+    Ok(())
 }
 
 pub fn registered_test(before: bool, after: bool) -> (valid: bool)
@@ -3321,6 +3418,31 @@ pub fn carry_owners(affected:&mut std::collections::BTreeSet<String>, keys:&[&St
         if let Some(owner) = owners.get(keys[i]) { affected.insert(owner.clone()); }
         i += 1;
     }
+}
+
+/// Only an initial inventory adds every project. Selected tests always
+/// contribute their candidate owners to the graph's reached nodes.
+fn selected_owners<'a,F:FnOnce()->Vec<&'a String>>(
+    affected:&mut std::collections::BTreeSet<String>,has_base:bool,all:F,
+    tests:&[&String],owners:&std::collections::BTreeMap<String,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(affected)),vstd::std_specs::btree::btree_map_inv(owners),
+        !has_base ==> all.requires(()),
+    ensures vstd::std_specs::btree::btree_set_inv(final(affected)),
+        if has_base {
+            forall|n:Seq<char>| #[trigger] final(affected).deep_view().contains(n) <==>
+                old(affected).deep_view().contains(n) ||
+                exists|i:int| 0 <= i < tests.len() && owners.deep_view().contains_pair(tests@[i]@,n)
+        } else {
+            exists|rows:Vec<&String>| all.ensures((),rows) &&
+                forall|n:Seq<char>| #[trigger] final(affected).deep_view().contains(n) <==>
+                    old(affected).deep_view().contains(n) ||
+                    (exists|i:int| 0 <= i < rows.len() && rows@[i]@ == n) ||
+                    (exists|i:int| 0 <= i < tests.len() && owners.deep_view().contains_pair(tests@[i]@,n))
+        },
+{
+    if !has_base {include_nodes(affected,&all());}
+    carry_owners(affected,tests,owners);
 }
 
 /// Re-read all owner nodes only on schema adoption. Otherwise seed each
@@ -3556,6 +3678,76 @@ pub fn endpoint_change<'a,T, F: FnOnce(&'a T, &'a T) -> bool>(before: Option<&'a
     },
 {
     match (before,after) { (None,None) => false, (Some(a),Some(b)) => !same(a,b), _ => true }
+}
+
+type ObservedKey<'a> = (&'a String,bool);
+
+pub(crate) open spec fn selected_rows<'a>(rows:Seq<ObservedKey<'a>>) -> Seq<&'a String> {
+    rows.filter(|row:ObservedKey| row.1).map_values(|row:ObservedKey| row.0)
+}
+
+fn append_selected<'a>(out:&mut Vec<&'a String>,rows:&[ObservedKey<'a>])
+    ensures final(out)@ == old(out)@ + selected_rows(rows@),
+{
+    let ghost keep=|row:ObservedKey| row.1;
+    for i in 0..rows.len()
+        invariant keep == (|row:ObservedKey| row.1),
+            out@ == old(out)@ + selected_rows(rows@.take(i as int)),
+    {
+        let row=rows[i];
+        proof {
+            assert(rows@.take(i+1) =~= rows@.take(i as int).push(row));
+            rows@.take(i as int).lemma_filter_push(row,keep);
+        }
+        if row.1 {out.push(row.0);}
+        assert(out@ =~= old(out)@ + selected_rows(rows@.take(i+1)));
+    }
+    assert(rows@.take(rows.len() as int) =~= rows@);
+}
+
+/// Preserve additions and removals. Deduplication belongs to the receiving set.
+pub(crate) fn selected_keys<'a>(before:&[ObservedKey<'a>],after:&[ObservedKey<'a>])
+    -> (out:Vec<&'a String>)
+    ensures out@ == selected_rows(before@) + selected_rows(after@),
+{
+    let mut out=Vec::new();
+    append_selected(&mut out,before);
+    append_selected(&mut out,after);
+    out
+}
+
+spec fn file_node(paths:Seq<&String>,name:Seq<char>)->bool {
+    exists|i:int| 0 <= i < paths.len() && name == "file:"@ + (#[trigger] paths[i])@
+}
+
+fn add_file_seeds(seeds:&mut std::collections::BTreeSet<String>,paths:&[&String])
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(seeds)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+            old(seeds).deep_view().contains(n) || file_node(paths@,n),
+{
+    for i in 0..paths.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(seeds),
+            forall|n:Seq<char>| #[trigger] seeds.deep_view().contains(n) <==>
+                old(seeds).deep_view().contains(n) ||
+                exists|j:int| 0 <= j < i && n == "file:"@ + (#[trigger] paths@[j])@,
+    {
+        seeds.insert(file_seed(paths[i].as_str()));
+    }
+}
+
+fn file_seed_union(git:&[&String],rows:&[&String])->(seeds:std::collections::BTreeSet<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+    ensures forall|n:Seq<char>| #[trigger] seeds.deep_view().contains(n) <==>
+        file_node(git@,n) || file_node(rows@,n),
+{
+    let mut seeds=std::collections::BTreeSet::new();
+    assert(seeds.deep_view() =~= Set::empty());
+    add_file_seeds(&mut seeds,git);
+    add_file_seeds(&mut seeds,rows);
+    seeds
 }
 
 pub fn file_seed(path: &str) -> (seed: String)
@@ -3834,25 +4026,116 @@ pub fn changed_bound_tools<T>(bindings:&[String],
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(operations),
     ensures vstd::std_specs::btree::btree_set_inv(&hits),
+        hits@.len() == 0 <==> hits.deep_view() == Set::empty(),
         forall|tool:Seq<char>| #[trigger] hits.deep_view().contains(tool) <==>
             changed.deep_view().contains(tool) && exists|j:int| 0 <= j < bindings.len() &&
                 bound_tool(operations,bindings@[j]@,tool),
 {
     let mut hits = std::collections::BTreeSet::new();
+    assert(hits.deep_view() =~= Set::empty());
     for i in 0..bindings.len()
         invariant
             vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
             vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(operations),
             vstd::std_specs::btree::btree_set_inv(&hits),
+            hits@.len() == 0 <==> hits.deep_view() == Set::empty(),
             forall|tool:Seq<char>| #[trigger] hits.deep_view().contains(tool) <==>
                 changed.deep_view().contains(tool) && exists|j:int| 0 <= j < i &&
                     bound_tool(operations,bindings@[j]@,tool),
     {
         if let Some((_,tool,_,_)) = operations.get(&bindings[i]) {
-            if changed.contains(tool) { hits.insert(tool.clone()); }
+            if changed.contains(tool) {
+                let key=tool.clone();
+                hits.insert(key);
+                assert(hits@.len() > 0);
+                assert(hits.deep_view().contains(tool@));
+            }
         }
     }
     hits
+}
+
+type OperationTable<T> = std::collections::BTreeMap<String,(String,String,Vec<String>,T)>;
+type Tools = std::collections::BTreeSet<String>;
+type BindingHit<'a> = (&'a String,Tools);
+
+spec fn hits_for<T>(row:TestOps,ops:&OperationTable<T>,changed:&Tools) -> Set<Seq<char>> {
+    changed.deep_view().filter(|tool:Seq<char>|
+        exists|j:int| 0 <= j < row.1.len() && bound_tool(ops,row.1@[j]@,tool))
+}
+
+spec fn binding_hits<'a,T>(rows:Seq<TestOps<'a>>,ops:&OperationTable<T>,changed:&Tools,
+    environment:bool) -> Seq<(&'a String,Set<Seq<char>>)> {
+    rows.filter(|row:TestOps| environment || hits_for(row,ops,changed) != Set::empty())
+        .map_values(|row:TestOps| (row.0,hits_for(row,ops,changed)))
+}
+
+spec fn hit_rows<'a>(hits:Seq<BindingHit<'a>>) -> Seq<(&'a String,Set<Seq<char>>)> {
+    hits.map_values(|hit:BindingHit| (hit.0,hit.1.deep_view()))
+}
+
+fn collect_bindings<'a,T>(out:&mut Vec<BindingHit<'a>>,rows:&[TestOps<'a>],
+    ops:&OperationTable<T>,changed:&Tools,environment:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(ops),
+    ensures hit_rows(final(out)@) == hit_rows(old(out)@) + binding_hits(rows@,ops,changed,environment),
+{
+    let ghost keep = |row:TestOps| environment || hits_for(row,ops,changed) != Set::empty();
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(ops),
+            keep == (|row:TestOps| environment || hits_for(row,ops,changed) != Set::empty()),
+            hit_rows(out@) == hit_rows(old(out)@) + binding_hits(rows@.take(i as int),ops,changed,environment),
+    {
+        let row=rows[i];
+        let hits=changed_bound_tools(row.1,ops,changed);
+        proof {
+            assert(rows@.take(i+1) =~= rows@.take(i as int).push(row));
+            rows@.take(i as int).lemma_filter_push(row,keep);
+            assert(hits.deep_view() =~= hits_for(row,ops,changed));
+            assert(hits@.len() == 0 <==> hits.deep_view() == Set::empty());
+        }
+        let has_tool=|| -> (yes:bool) ensures yes == (hits@.len() != 0), {hits.len() != 0};
+        let select=extra_selection(environment,has_tool);
+        assert(select == keep(row));
+        if select {
+            let ghost prior=hit_rows(out@);
+            out.push((row.0,hits));
+            assert(hit_rows(out@) =~= prior.push((row.0,hits.deep_view())));
+            assert(rows@.take(i+1).filter(keep) =~= rows@.take(i as int).filter(keep).push(row));
+            assert(binding_hits(rows@.take(i+1),ops,changed,environment) =~=
+                binding_hits(rows@.take(i as int),ops,changed,environment).push((row.0,hits.deep_view())));
+        }
+        assert(hit_rows(out@) =~= hit_rows(old(out)@) + binding_hits(rows@.take(i+1),ops,changed,environment));
+    }
+    assert(rows@.take(rows.len() as int) =~= rows@);
+}
+
+/// Skip both scans when neither tools nor environment changed. Otherwise
+/// retain each endpoint's matches, even for tests removed on the other side.
+fn binding_changes<'a,T,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
+    changed:&Tools,literals:bool,inherited:bool,before:&OperationTable<T>,after:&OperationTable<T>,read:F)
+    -> (out:(bool,Vec<BindingHit<'a>>))
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(before),
+        vstd::std_specs::btree::btree_map_inv(after),
+        changed@.len() > 0 || literals || inherited ==> read.requires(()),
+    ensures out.0 == (literals || inherited),
+        if changed@.len() == 0 && !literals && !inherited {out.1.len() == 0}
+        else {exists|a:Vec<TestOps>,b:Vec<TestOps>| #[trigger] read.ensures((),(a,b)) &&
+            hit_rows(out.1@) == binding_hits(a@,before,changed,out.0) + binding_hits(b@,after,changed,out.0)},
+{
+    let environment=literals || inherited;
+    let mut out=Vec::new();
+    if changed.len() != 0 || environment {
+        let (a,b)=read();
+        assert(hit_rows(out@) =~= Seq::empty());
+        collect_bindings(&mut out,&a,before,changed,environment);
+        assert(hit_rows(out@) =~= binding_hits(a@,before,changed,environment));
+        collect_bindings(&mut out,&b,after,changed,environment);
+        assert(read.ensures((),(a,b)));
+    }
+    (environment,out)
 }
 
 pub fn extra_selection<F: FnOnce() -> bool>(environment: bool, changed_tool: F) -> (selected: bool)
