@@ -794,6 +794,111 @@ mod publication {
     }
 
     #[test]
+    fn checkout_order_and_endpoint_inventory_stop_before_graph_queries() {
+        let mut f = Fixture::new("inventory-order");
+        f.policy("artifacts", json!([".chrono-harness/state/", "report"]));
+        let reject = |f: &Fixture, expected: &str, trees: usize| {
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{expected} {failed}"
+            );
+            assert_eq!(count(&calls, "tree-entries"), trees, "{calls:?}");
+            assert_eq!(count(&calls, "closure-v1"), 0);
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        };
+        f.data["untracked"] = json!(["report", ".chrono-harness/state/file", "z", "a"]);
+        reject(&f, "untracked nonartifact input: z", 0);
+        f.data["untracked"] = json!([".chrono-harness/state-other/file"]);
+        reject(
+            &f,
+            "untracked nonartifact input: .chrono-harness/state-other/file",
+            0,
+        );
+        f.data["untracked"] = json!(["report", ".chrono-harness/state/file"]);
+        // The base may defer missing declarations but never a tracked artifact.
+        f.data["extra_tracked"]["base"] = json!(["absent", "report"]);
+        reject(&f, "tracked path overlaps artifact exemption: report", 1);
+        f.data["extra_tracked"]["base"] = json!(["absent"]);
+        f.data["extra_tracked"]["candidate"] = json!(["z", "report"]);
+        reject(
+            &f,
+            &format!(
+                "unregistered tracked path at {}: report",
+                f.request["candidate"].as_str().unwrap()
+            ),
+            2,
+        );
+        f.data["extra_tracked"] = Value::Null;
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
+    fn owner_then_edges_then_requested_closure_control_execution() {
+        let mut f = Fixture::new("owner-graph");
+        let reject = |f: &Fixture, expected: &str| {
+            let (failed, calls) = f.judge(&f.request, "missing-closure");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{expected} {failed}"
+            );
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+            calls
+        };
+        let edge = |kind: &str, to: &str| json!([{"from":"file:src.rs","kind":kind,"to":to}]);
+        f.data["documents"]["map"]["project_edges"] = edge("judge-trigger", "judgex:ci");
+        f.data["documents"]["projects"]["owners"] = json!([]);
+        assert_eq!(count(&reject(&f, "empty owner registry"), "closure-v1"), 0);
+        f.data["documents"]["projects"]["owners"] = json!(["app"]);
+        assert_eq!(
+            count(
+                &reject(&f, "judge-trigger target requires judge namespace"),
+                "closure-v1"
+            ),
+            0
+        );
+        f.data["documents"]["map"]["project_edges"] = edge("compile", "test:app");
+        assert_eq!(
+            count(
+                &reject(&f, "test target requires test-execution edge"),
+                "closure-v1"
+            ),
+            0
+        );
+        f.data["documents"]["map"]["project_edges"] = edge("test-execution", "test:app");
+        assert_eq!(
+            count(
+                &reject(&f, "duplicate edge file:src.rs -> test:app"),
+                "closure-v1"
+            ),
+            0
+        );
+        f.data["documents"]["map"]["project_edges"] = edge("judge-trigger", "judge:ci");
+        assert_eq!(
+            count(&reject(&f, "missing full graph closure"), "full-graph"),
+            1
+        );
+        f.policy("selection_evidence", json!("reachable-graph/v1"));
+        let (passed, calls) = f.judge(&f.request, "missing-closure");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "reachable-only"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        let explanation = &passed["evidence"]["selection_explanation"];
+        assert_eq!(explanation["representation"], "reachable-graph/v1");
+        assert_eq!(
+            explanation["closure"],
+            json!({"schema":"chrono-ci-reachability/v1",
+            "reached":["file:src.rs"],"selected_tests":["test:app"]})
+        );
+        f.finish();
+    }
+
+    #[test]
     fn pinned_link_bytes_must_match_before_target_lookup_and_execution() {
         let mut f = Fixture::new("link-target");
         for side in ["base", "candidate"] {

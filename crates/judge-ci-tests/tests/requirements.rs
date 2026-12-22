@@ -2137,7 +2137,7 @@ fn book_skill_directory_and_guide_alias_use_the_fixed_git_tree() {
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn a_gitlink_has_no_regular_file_or_directory_alias() {
-    let tree = std::collections::BTreeMap::from([
+    let mut tree = std::collections::BTreeMap::from([
         ("vendor/module".into(), ("160000".into(), "a".repeat(40))),
         ("vendor/readme".into(), ("100644".into(), "b".repeat(40))),
     ]);
@@ -2148,6 +2148,12 @@ fn a_gitlink_has_no_regular_file_or_directory_alias() {
             "{target}"
         );
     }
+    tree.remove("vendor/module");
+    tree.insert("vendor/sub/link".into(), ("120000".into(), "c".repeat(40)));
+    assert!(chrono_judge_ci::check_tree_alias(&tree, "alias", "vendor").is_err());
+    tree.insert("vendor/sub/link".into(), ("100755".into(), "d".repeat(40)));
+    tree.insert("vendor2/link".into(), ("120000".into(), "e".repeat(40)));
+    assert!(chrono_judge_ci::check_tree_alias(&tree, "alias", "vendor").is_ok());
 }
 
 #[cfg(not(verus_keep_ghost))]

@@ -320,7 +320,7 @@ fn tree(
 }
 /// Validate a declared alias against this commit's flat tree inventory.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 634153d568ebb6031a3f6cd7d3a9abb6657828acc57ffa992a6ce9e332f686b6 Resolve parent components through std::path and feed Git tree mode lookups to regular_blob_mode and alias_directory.
+// verus-boundary 10788fe4fed5296b2f20d5ea13b41ea6592ef4ec8208d215097565b4990e9244 Resolve path components and project the exact tree mode and the bounded child range into alias_target.
 pub fn check_tree_alias(
     tree: &BTreeMap<String, (String, String)>,
     path: &str,
@@ -337,23 +337,14 @@ pub fn check_tree_alias(
     relative_path(suffix)?;
     let destination = parent.join(suffix);
     let destination = destination.to_str().ok_or("symlink target UTF-8")?;
-    if tree
-        .get(destination)
-        .is_some_and(|(mode, _)| regular_blob_mode(mode))
-    {
-        return Ok(());
-    }
-
-    // Git's recursive tree listing represents directories through their children.
-    // Admit a directory of regular blobs without following another alias.
-    let prefix = format!("{destination}/");
-    let mut children = tree
-        .range(prefix.clone()..)
-        .take_while(|(key, _)| key.starts_with(&prefix));
-    if alias_directory(
-        children.clone().next().is_some(),
-        children.all(|(_, (mode, _))| regular_blob_mode(mode)),
-    ) {
+    if alias_target(tree.get(destination).map(|(mode, _)| mode.as_str()), || {
+        // Git's recursive listing represents directories by their children.
+        let prefix = format!("{destination}/");
+        tree.range(prefix.clone()..)
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .map(|(_, (mode, _))| mode.as_str())
+            .collect()
+    }) {
         return Ok(());
     }
     Err(format!(
@@ -491,7 +482,7 @@ type Operations = BTreeMap<
 type TestBindings = BTreeMap<String, Vec<TestBinding>>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 322c26bdadb55862d3938bf8b0c32e444d6ef25894d5c76a34817caa4fde5198 Read JSON edge records into the native ordered graph with edge_action selecting the admission result and namespace diagnostic.
+// verus-boundary 05a99fab49ff7a1b9118eea27c8fe64a6958c4bc2517db9f8a9367a5962bf0f6 Supply JSON field values, endpoint membership and ordered graph insertion to record_edge. Format the rejected edge.
 fn read_edges(
     fm: &Value,
     files: &BTreeMap<String, Value>,
@@ -502,32 +493,30 @@ fn read_edges(
     let mut add = |from: &str, e: &Value| -> Result<(), String> {
         let kind = text(e, "kind")?;
         let to = text(e, "to")?;
-        match edge_action(
+        match record_edge(
             kind,
-            to.starts_with("judge:"),
-            to.starts_with("test:"),
+            to,
             nodes.contains(from),
             nodes.contains(to),
             p.bindings.contains_key(to),
+            || {
+                edges.insert(Edge {
+                    from: from.into(),
+                    kind: kind.into(),
+                    to: to.into(),
+                })
+            },
         ) {
-            EdgeAction::Unsupported => return Err(format!("unsupported edge kind {kind}")),
-            EdgeAction::WrongJudge => {
-                return Err("judge-trigger target requires judge namespace".into());
+            Some(EdgeAction::Trigger | EdgeAction::Insert) => Ok(()),
+            Some(EdgeAction::Unsupported) => Err(format!("unsupported edge kind {kind}")),
+            Some(EdgeAction::WrongJudge) => {
+                Err("judge-trigger target requires judge namespace".into())
             }
-            EdgeAction::Trigger => return Ok(()),
-            EdgeAction::Unresolved => return Err(format!("unresolved edge {from} -> {to}")),
-            EdgeAction::Unbound => return Err(format!("test edge lacks active binding: {to}")),
-            EdgeAction::WrongTest => return Err("test target requires test-execution edge".into()),
-            EdgeAction::Insert => {}
+            Some(EdgeAction::Unresolved) => Err(format!("unresolved edge {from} -> {to}")),
+            Some(EdgeAction::Unbound) => Err(format!("test edge lacks active binding: {to}")),
+            Some(EdgeAction::WrongTest) => Err("test target requires test-execution edge".into()),
+            None => Err(format!("duplicate edge {from} -> {to}")),
         }
-        if !edges.insert(Edge {
-            from: from.into(),
-            kind: kind.into(),
-            to: to.into(),
-        }) {
-            return Err(format!("duplicate edge {from} -> {to}"));
-        }
-        Ok(())
     };
     for (path, f) in files {
         for e in array(f, "edges")? {
@@ -542,7 +531,7 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 84f7fb2a0b4b795e62e846fdaa9cd3605a0d68f473b753e1a6f8995521ee82c8 Project FILEMAP fields for file_declaration and provide Git bytes, UTF-8 decoding and tree lookups to verify_link. Pass the pinned tree, input list and registry paths to missing_required_file.
+// verus-boundary 44a049dbf82f1076bf119061cdb10c7f46f7e0caad6fc0d86c0d4d529936bbb0 Project FILEMAP fields for file_declaration and provide Git bytes, UTF-8 decoding and tree lookups to verify_link. Supply ordered Git keys to inventory_conflict and the tree and policy inputs to missing_required_file.
 fn read_file_rows(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
@@ -576,18 +565,16 @@ fn read_file_rows(
         })?;
         nodes.insert(format!("file:{path}"));
     }
-    for path in tree.keys() {
-        match tracked_issue(defer_missing_inventory, files.contains_key(path), || {
-            p.is_declared_artifact(path)
-        }) {
-            Some(TrackedIssue::Missing) => {
-                return Err(format!("unregistered tracked path at {oid}: {path}"));
-            }
-            Some(TrackedIssue::Artifact) => {
-                return Err(format!("tracked path overlaps artifact exemption: {path}"));
-            }
-            None => {}
-        }
+    if let Some((path, issue)) = inventory_conflict(
+        &tree.keys().collect::<Vec<_>>(),
+        &files,
+        defer_missing_inventory,
+        |path| p.is_declared_artifact(path),
+    ) {
+        return Err(match issue {
+            TrackedIssue::Missing => format!("unregistered tracked path at {oid}: {path}"),
+            TrackedIssue::Artifact => format!("tracked path overlaps artifact exemption: {path}"),
+        });
     }
     for (path, f) in &files {
         let (mode, _) = tree
@@ -880,7 +867,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5d4a8e35f2e957ce05b421616f3a8c51066f55848810a5122bdb11a5b412f634 Project the fixed registry pair and query startup or execution bindings. Apply registry_versions, adoption_binding, filemap_plans and sole_binding before indexing.
+// verus-boundary 3964ee2674fdfa9fae1f2932e6cb1ee20fbd185d5bc31a9ebaae3fa599c3db07 Project the fixed registry pair and query startup or execution bindings. Use registry_versions, adoption_binding, filemap_plans, sole_binding and owner_registry before indexing.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -1038,10 +1025,7 @@ fn snapshot(
         test_owners.insert(test.clone(), binding.owner);
         execute.insert(test, binding.operation);
     }
-    let owners: BTreeSet<_> = strings(&pr["owners"])?.into_iter().collect();
-    if owners.is_empty() {
-        return Err("empty owner registry".into());
-    }
+    let owners = owner_registry(strings(&pr["owners"])?.into_iter().collect())?;
     let (projects, owner_nodes, ops, mut nodes) = read_operations(
         root,
         runner,
@@ -1105,7 +1089,7 @@ fn snapshot(
     Ok(snapshot)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b74394abc4bfc235d2f191c1ae84f696b90d9f78a781b22fc9a6a446b1049a64 Supply checkout observations, index query and the untracked artifact search to checked_checkout.
+// verus-boundary a501252eae81434f73671ba084c15b9b0822a40a903616699eee1fd502a3897a Pass the Git checkout and index query to checked_checkout and the original untracked path order to first_untracked.
 fn clean(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
@@ -1133,12 +1117,7 @@ fn clean(
             )
         },
         checkout.tracked.len(),
-        || {
-            checkout
-                .untracked
-                .into_iter()
-                .find(|path| !p.is_declared_artifact(path))
-        },
+        || first_untracked(&checkout.untracked, &p.artifacts),
     )? {
         Some(CheckoutError::Index(issue)) => Err(format!(
             "unsupported index flags ({}): {}",
@@ -1305,7 +1284,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 98cc36927c2c8e2e9256be4ad9d51576ed53c5108b7ed22979ee612d5463a415 Supply both operation maps to changed_bound_tools, project native endpoint differences and apply closure_record, include_nodes and carry_owners to the FILEMAP reply.
+// verus-boundary 2623e1516b0ce40772897937d0087ffc13ac25756135576420bf165ecd1da8ef Supply both operation maps to changed_bound_tools, project endpoint differences and send the request from query_closure. Feed its mode and reply to closure_record, include_nodes and carry_owners.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1351,7 +1330,6 @@ fn ci_impact(
     let empty = BTreeSet::new();
     let before = old.map(|s| &s.edges).unwrap_or(&empty);
     let seeds: Vec<_> = seeds.into_iter().map(|node| object!({"id":node,"node":node,"reference":node,"reason":"scoped CI path, registration or operation seed"})).collect();
-    let replay = new.policy.selection_evidence.as_deref() == Some("reachable-graph/v1");
     let program = route_query::registered_program(
         "chrono-judge-filemap",
         new.tools
@@ -1361,13 +1339,15 @@ fn ci_impact(
     .ok_or("invalid registered chrono-judge-filemap program")?;
     let mut graph = Query::scoped(root, &new.policy)?;
     graph.invoke = query.invoke;
-    let closure: impact_query::Reachability = graph.read(
-        program,
-        "closure-v1",
-        &object!({
-            "base":before,"candidate":new.edges,"seeds":seeds,"reachable_only":replay
-        }),
-    )?;
+    let (replay, closure) = query_closure(new.policy.selection_evidence.as_deref(), |reachable| {
+        graph.read::<impact_query::Reachability>(
+            program,
+            "closure-v1",
+            &object!({
+                "base":before,"candidate":new.edges,"seeds":seeds,"reachable_only":reachable
+            }),
+        )
+    })?;
     let closure_evidence = closure_record(
         replay,
         closure.closure,
@@ -3213,6 +3193,44 @@ pub fn tracked_issue<F:FnOnce()->bool>(defer:bool, present:bool, artifact:F)
     if artifact() { Some(TrackedIssue::Artifact) } else { None }
 }
 
+#[verifier::prophetic]
+spec fn tracked_row<'a,T,F:Fn(&'a String)->bool>(path:&'a String,
+    files:&std::collections::BTreeMap<String,T>,defer:bool,artifact:&F,issue:Option<TrackedIssue>)->bool {
+    if !defer && !plan_exists(files,path) { issue == Some(TrackedIssue::Missing) }
+    else { (artifact.ensures((path,),true) && issue == Some(TrackedIssue::Artifact))
+        || (artifact.ensures((path,),false) && issue == None) }
+}
+
+/// The historical repair path defers absent rows only. Artifact collisions
+/// still fail in the same path order at both endpoints.
+fn inventory_conflict<'a,T,F:Fn(&'a String)->bool>(
+    paths:&[&'a String],files:&std::collections::BTreeMap<String,T>,defer:bool,artifact:F)
+    -> (out:Option<(&'a String,TrackedIssue)>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(files),
+        forall|p:&'a String| artifact.requires((p,)),
+    ensures match out {
+        None=>forall|i:int| 0 <= i < paths.len() ==> tracked_row(paths@[i],files,defer,&artifact,None),
+        Some((path,issue))=>exists|i:int| 0 <= i < paths.len() && path == paths@[i] &&
+            tracked_row(path,files,defer,&artifact,Some(issue)) &&
+            forall|j:int| 0 <= j < i ==> tracked_row(paths@[j],files,defer,&artifact,None),
+    },
+{
+    for i in 0..paths.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(files),
+            forall|p:&'a String| artifact.requires((p,)),
+            forall|j:int| 0 <= j < i ==> tracked_row(paths@[j],files,defer,&artifact,None),
+    {
+        let path=paths[i];
+        let is_artifact=|| -> (yes:bool) ensures artifact.ensures((path,),yes), {artifact(path)};
+        let issue=tracked_issue(defer,files.contains_key(path),is_artifact);
+        assert(tracked_row(path,files,defer,&artifact,issue));
+        if let Some(error)=issue {return Some((path,error));}
+    }
+    None
+}
+
 pub fn registered_test(before: bool, after: bool) -> (valid: bool)
     ensures valid == (before || after),
 {
@@ -3444,6 +3462,23 @@ fn effective_environment(env:&mut Environment,literals:&mut Environment,register
 {
     write_layer(env,literals,registered);
     write_layer(env,literals,local);
+}
+
+/// The request flag and the evidence mode must describe the same query.
+fn query_closure<T,F:FnOnce(bool)->Result<T,String>>(policy:Option<&str>,read:F)
+    -> (out:Result<(bool,T),String>)
+    requires read.requires((policy matches Some(s) && s@ == "reachable-graph/v1"@,)),
+    ensures ({
+        let reachable=policy matches Some(s) && s@ == "reachable-graph/v1"@;
+        match out {
+            Err(e)=>read.ensures((reachable,),Err(e)),
+            Ok((flag,reply))=>flag == reachable && read.ensures((reachable,),Ok(reply)),
+        }
+    }),
+{
+    let reachable=matches!(policy,Some(s) if s == "reachable-graph/v1");
+    let reply=read(reachable)?;
+    Ok((reachable,reply))
 }
 
 pub fn closure_record<T,F:FnOnce()->T>(replay:bool, full:Option<T>, reachable:F)
@@ -3905,6 +3940,44 @@ pub fn operation_bounds(timeout: u64, output: usize) -> (ok: bool)
     timeout != 0 && output != 0 && output <= 64 * 1024 * 1024
 }
 
+fn owner_registry(owners:std::collections::BTreeSet<String>)
+    -> (out:Result<std::collections::BTreeSet<String>,&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(&owners),
+    ensures out == if owners@.len() == 0 { Err("empty owner registry") } else { Ok(owners) },
+{
+    if owners.len() == 0 { return Err("empty owner registry"); }
+    Ok(owners)
+}
+
+spec fn regular_mode(mode:&str)->bool {
+    mode@ == "100644"@ || mode@ == "100755"@
+}
+
+fn regular_children(rows:&[&str])->(ok:bool)
+    ensures ok == forall|i:int| 0 <= i < rows.len() ==> regular_mode(rows@[i]),
+{
+    for i in 0..rows.len()
+        invariant forall|j:int| 0 <= j < i ==> regular_mode(rows@[j]),
+    {
+        if !regular_blob_mode(rows[i]) {return false;}
+    }
+    true
+}
+
+/// An exact regular file wins. Otherwise require a nonempty directory
+/// with no gitlink, symlink or other nonregular descendant.
+fn alias_target<'a,F:FnOnce()->Vec<&'a str>>(mode:Option<&str>,children:F)->(ok:bool)
+    requires !(mode matches Some(m) && regular_mode(m)) ==> children.requires(()),
+    ensures if mode matches Some(m) && regular_mode(m) {ok}
+        else {exists|rows:Vec<&str>| children.ensures((),rows) &&
+            ok == (rows.len() > 0 && forall|i:int| 0 <= i < rows.len() ==> regular_mode(rows@[i]))},
+{
+    if matches!(mode,Some(m) if regular_blob_mode(m)) {return true;}
+    let rows=children();
+    alias_directory(rows.len() > 0,regular_children(&rows))
+}
+
 pub fn alias_directory(children: bool, regular: bool) -> (valid: bool)
     ensures valid == (children && regular),
 {
@@ -4059,23 +4132,27 @@ fn verify_link<'a,R:FnOnce()->Result<String,String>,V:FnOnce(&'a str)->Result<()
     };
     if actual.as_str() != target {return Err(LinkIssue::Mismatch);}
     match validate(target) {
-        Ok(value)=>{assert(validate.ensures((target,),Ok(value))); Ok(())},
+        Ok(_value)=>{assert(validate.ensures((target,),Ok(_value))); Ok(())},
         Err(e)=>Err(LinkIssue::Observation(e)),
     }
 }
 
 pub enum EdgeAction { Unsupported, WrongJudge, Trigger, Unresolved, Unbound, WrongTest, Insert }
 
-pub fn edge_action(kind: &str, judge: bool, test: bool, source: bool, target: bool, bound: bool)
-    -> (action: EdgeAction)
-    ensures action == if kind@ == "judge-trigger"@ {
+pub open spec fn edge_policy(kind:&str,judge:bool,test:bool,source:bool,target:bool,bound:bool)->EdgeAction {
+    if kind@ == "judge-trigger"@ {
         if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }
     } else if kind@ != "compile"@ && kind@ != "build-input"@ && kind@ != "runtime-input"@ && kind@ != "test-execution"@ {
         EdgeAction::Unsupported
     } else if !source || !target { EdgeAction::Unresolved }
     else if kind@ == "test-execution"@ && (!test || !bound) { EdgeAction::Unbound }
     else if kind@ != "test-execution"@ && test { EdgeAction::WrongTest }
-    else { EdgeAction::Insert },
+    else { EdgeAction::Insert }
+}
+
+pub fn edge_action(kind: &str, judge: bool, test: bool, source: bool, target: bool, bound: bool)
+    -> (action: EdgeAction)
+    ensures action == edge_policy(kind,judge,test,source,target,bound),
 {
     if kind == "judge-trigger" { return if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }; }
     let execution = kind == "test-execution";
@@ -4086,6 +4163,47 @@ pub fn edge_action(kind: &str, judge: bool, test: bool, source: bool, target: bo
     if execution && (!test || !bound) { return EdgeAction::Unbound; }
     if !execution && test { return EdgeAction::WrongTest; }
     EdgeAction::Insert
+}
+
+spec fn edge_namespace(to:Seq<u8>,prefix:Seq<u8>)->bool {
+    prefix.len() <= to.len() && to.take(prefix.len() as int) == prefix
+}
+
+fn has_namespace(to:&[u8],prefix:&[u8])->(ok:bool)
+    ensures ok == edge_namespace(to@,prefix@),
+{
+    if prefix.len() > to.len() {return false;}
+    for i in 0..prefix.len()
+        invariant prefix.len() <= to.len(),
+            forall|j:int| 0 <= j < i ==> prefix@[j] == to@[j],
+    {
+        if prefix[i] != to[i] {
+            assert(to@.take(prefix.len() as int)[i as int] == to@[i as int]);
+            return false;
+        }
+    }
+    assert(prefix@ =~= to@.take(prefix.len() as int));
+    true
+}
+
+/// Triggers are consumed outside the dependency graph. Only a normal
+/// admissible edge gets an insertion attempt, with None denoting a duplicate.
+fn record_edge<F:FnOnce()->bool>(kind:&str,to:&str,source:bool,target:bool,bound:bool,insert:F)
+    -> (out:Option<EdgeAction>)
+    requires insert.requires(()),
+    ensures ({
+        let action=edge_policy(kind,edge_namespace(to.spec_bytes(),b"judge:"@),
+            edge_namespace(to.spec_bytes(),b"test:"@),source,target,bound);
+        if action is Insert {
+            (insert.ensures((),true) && out == Some(EdgeAction::Insert))
+                || (insert.ensures((),false) && out == None)
+        } else {out == Some(action)}
+    }),
+{
+    let action=edge_action(kind,has_namespace(to.as_bytes(),b"judge:"),has_namespace(to.as_bytes(),b"test:"),
+        source,target,bound);
+    if matches!(action,EdgeAction::Insert) && !insert() {return None;}
+    Some(action)
 }
 
 pub open spec fn id_char(c: u8) -> bool {
@@ -4131,6 +4249,34 @@ pub fn artifact_declared(entries: &[String], path: &str, directory: bool) -> (ok
         i += 1;
     }
     false
+}
+
+spec fn artifact_path(entries:Seq<String>,path:&String) -> bool {
+    exists|p:&str| p@ == path@ && exists|j:int| 0 <= j < entries.len() &&
+        artifact_string((#[trigger] entries[j])@,p,false)
+}
+
+/// Preserve the reader's ordering. Return exactly the first path that
+/// matches neither an exact artifact nor a declared artifact directory.
+fn first_untracked(paths:&[String],entries:&[String]) -> (out:Option<String>)
+    ensures match out {
+        None=>forall|i:int| 0 <= i < paths.len() ==> artifact_path(entries@,&paths@[i]),
+        Some(p)=>exists|i:int| 0 <= i < paths.len() && p@ == paths@[i]@ &&
+            !artifact_path(entries@,&paths@[i]) &&
+            forall|j:int| 0 <= j < i ==> artifact_path(entries@,&paths@[j]),
+    },
+{
+    for i in 0..paths.len()
+        invariant forall|j:int| 0 <= j < i ==> artifact_path(entries@,&paths@[j]),
+    {
+        let path=paths[i].as_str();
+        if !artifact_declared(entries,path,false) {
+            assert forall|s:&str| s@ == path@ implies s.spec_bytes() == path.spec_bytes() by {}
+            return Some(paths[i].clone());
+        }
+        assert(artifact_path(entries@,&paths@[i as int]));
+    }
+    None
 }
 
 spec fn replacement_missing(target: &Option<String>, selected: &std::collections::BTreeSet<String>,
