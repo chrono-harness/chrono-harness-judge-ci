@@ -175,12 +175,12 @@ pub(super) fn git_facts_reference(
     Ok(Some(original))
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug, Serialize, Deserialize), serde(deny_unknown_fields))]
 pub struct ArtifactTransport {
     pub source_directory: String,
     pub directory: String,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -199,9 +199,8 @@ pub struct Manifest {
     pub reports: Vec<ReportInput>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize), serde(deny_unknown_fields))]
 pub struct ReportInput {
     pub unit: String,
     pub path: String,
@@ -209,6 +208,7 @@ pub struct ReportInput {
     pub runner_sha256: String,
     pub judge_sha256: String,
     pub artifacts: Option<ArtifactTransport>,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
