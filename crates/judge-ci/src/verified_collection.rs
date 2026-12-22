@@ -35,7 +35,10 @@ pub mod file_counts {
 pub mod output_contracts;
 #[cfg(not(verus_keep_ghost))]
 pub mod output_contracts {
-    pub use crate::source_binding::{BindingMethod, compiler_outputs, native_original};
+    pub use crate::source_binding::{
+        BindingMethod, compiler_outputs, compiler_required, native_original, native_outputs,
+        output_original,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -123,6 +126,10 @@ pub mod registration_reply {
 pub mod route_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod route_reply {
+    pub use crate::route_query::{
+        PlanIdentity, accept_preparation, accept_reply, admit_ordered, check_scoped_plan,
+        registered_program, selection_rows,
+    };
     pub use crate::route_query::{ReceiptChecks, Replay, check_receipts};
     pub use crate::route_query::{
         ReplyMismatch, adoption_allowed, plan_identity, prepared_plan, receipt_header,

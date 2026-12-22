@@ -1403,7 +1403,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9a837c4cf0c43ae38e1f87c94cc22b8930c5311691f1040b00917f38e3691e0c Pass ordered plan names through outside for both partitions, bind native JSON to Partition and same_execution_plan, retain original_failure and serialize the collection verdict.
+// verus-boundary aa92e3f06f16f0bf5834abec0a6e07cdf696f65b5dea2270efb917f90e58fa74 Pass ordered plan names through outside for both partitions, bind native JSON to Partition and same_execution_plan, retain original_failure and serialize the collection verdict.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -1496,11 +1496,13 @@ fn collect_checked(
         let routes =
             super::route_query::installed(&req.host_root, &snapshot.tools, "chrono-judge-routes")?;
         super::route_query::check_scoped_plan(
-            &req.host_root,
-            &routes,
             &plan,
+            &plan.identity,
             &super::scoped_binding(&original),
             &super::report_path(&req.host_root, &original, config)?,
+            |operation, request| {
+                super::route_query::read(&req.host_root, &routes, operation, request)
+            },
         )?;
         if plan.root != original.host_root {
             return Err("unit plan binding mismatch".into());

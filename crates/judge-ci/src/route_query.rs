@@ -82,53 +82,48 @@ pub(super) fn full_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4bfd92b0c488806511ad19197ae971d3cb855070ed7498b1a0fece466b99e16e Read the optional registered program from JSON and resolve it in the host filesystem.
+// verus-boundary 94869396ef464c2e94fb8c84a239e14bf41114c4f64045db6343a6f51779e30f Supply optional JSON registration to registered_program and resolve the accepted executable on the host.
 pub(super) fn installed(
     root: &Path,
     tools: &BTreeMap<String, Value>,
     name: &str,
 ) -> Result<PathBuf, String> {
-    let program = match tools.get(name) {
-        Some(tool) => tool["program"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| format!("invalid registered {name} program"))?,
-        None => name,
-    };
+    let program = registered_program(name, tools.get(name).map(|tool| tool["program"].as_str()))
+        .ok_or_else(|| format!("invalid registered {name} program"))?;
     crate::files::resolve_program(root, program, None)
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl Graph<'_> {
-    // verus-boundary 833dcdbf1640ec0498a754888d47f2aead02fd185012dd0a99b6c3ae0876b6dc Compare ordered map keys and native Plan values for selected_plans.
+    // verus-boundary 65bb63afe8dc6bb0577a6f29847cd438cc6d39d540fa69bbf58e0205b380687b Project ordered map keys and typed Plan equality into selection_rows.
     fn check_selection(&self, selected: &BTreeMap<String, Plan>) -> Result<(), ReplyMismatch> {
-        let keys_match = selected.keys().eq(self.selected.iter());
-        let plans_match = keys_match
-            && selected
-                .iter()
-                .all(|(id, plan)| self.plans.get(id) == Some(plan));
-        selected_plans(keys_match, plans_match)
+        let expected: Vec<_> = self.selected.iter().map(String::as_str).collect();
+        let actual: Vec<_> = selected.iter().collect();
+        selection_rows(&expected, &actual, |id, plan| {
+            self.plans.get(id) == Some(plan)
+        })
     }
 
-    // verus-boundary fc8eafbd368eaffe8758647dac7d222c16d6e9d3bf14d1a025b650c00e678e36 Read scoped operations from the installed routes process and call check_selection on its native plan map.
+    // verus-boundary 2955108f456df3a88458ccf6b344a3936d19e35b57f4b3a753d1241170fce716 Request scoped operations and return the reply through admit_ordered after checking selection.
     pub fn ordered(
         &self,
         root: &Path,
         program: &Path,
         binding: Option<&Value>,
     ) -> Result<Ordered, String> {
-        let result: Ordered = read(
+        let result: Result<Ordered, String> = read(
             root,
             program,
             "scoped-operations-v1",
             &json!({"graph":self,"binding":binding}),
-        )?;
-        self.check_selection(&result.selected)
-            .map_err(ReplyMismatch::message)?;
-        Ok(result)
+        );
+        admit_ordered(result, |reply| {
+            self.check_selection(&reply.selected)
+                .map_err(|error| error.message().to_string())
+        })
     }
 
-    // verus-boundary 727feffb93926c599ac6f7af5ee0da1651e09262c7fed6fb1033498afacb1458 Encode the scheduling request, replay the scoped plan, and pass canonical Path and native plan comparisons to prepared_plan.
+    // verus-boundary 16c539acc0dbfe3ee3cbba9e306ddb206cd1ba1109f7686a25597d7bf7d74170 Encode the scheduling request and replay its identity before accept_preparation consults the canonical host root, selection and scheduling.
     pub fn prepare(
         &self,
         root: &Path,
@@ -143,15 +138,18 @@ impl Graph<'_> {
         let request = json!({"graph":self,"binding":binding,"report_path":report_path,"declarations":declarations,
             "environment":environment,"reused":reused,"scheduling":snapshot.scheduling});
         let plan: Execution = read(root, &program, "prepare-scoped-plan-v1", &request)?;
-        check_scoped_plan(root, &program, &plan, &binding, report_path)?;
-        let root_matches = plan.root == root.canonicalize().map_err(|e| e.to_string())?;
-        let selection_matches = root_matches && self.check_selection(&plan.selected).is_ok();
-        prepared_plan(
-            root_matches,
-            selection_matches,
+        accept_preparation(
+            check_scoped_plan(
+                &plan,
+                &plan.identity,
+                &binding,
+                report_path,
+                |operation, request| read(root, &program, operation, request),
+            ),
+            || Ok(plan.root == root.canonicalize().map_err(|e| e.to_string())?),
+            || self.check_selection(&plan.selected).is_ok(),
             plan.scheduling == snapshot.scheduling,
-        )
-        .map_err(ReplyMismatch::message)?;
+        )?;
         Ok(plan)
     }
 }
@@ -159,26 +157,24 @@ impl Graph<'_> {
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlanIdentity {
+pub struct PlanIdentity {
     plan: String,
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2eb25b64c28297931d8a59223faa75732ec6e45d0672bbb065b02e8b9e8c1b61 Decode the route process replay and translate plan_identity to its protocol message.
-pub(super) fn check_scoped_plan(
-    root: &Path,
-    program: &Path,
-    plan: &Execution,
+// verus-boundary 1cb9a893b4c0fbb4d6fce9c7628e778dd2837933df62d65fbfbf7a24f41bfd56 Pass the serialized plan, binding and report path to the scoped replay query and translate plan_identity to its protocol error.
+pub fn check_scoped_plan(
+    plan: &impl Serialize,
+    identity: &str,
     binding: &Value,
     report_path: &str,
+    query: impl FnOnce(&str, &Value) -> Result<PlanIdentity, String>,
 ) -> Result<(), String> {
-    let reply: PlanIdentity = read(
-        root,
-        program,
+    let reply = query(
         "check-scoped-plan-v1",
         &json!({"plan":plan, "binding":binding, "report_path":report_path}),
     )?;
-    plan_identity(&plan.identity, &reply.plan).map_err(|error| error.message().into())
+    plan_identity(identity, &reply.plan).map_err(|error| error.message().into())
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -226,7 +222,7 @@ pub fn check_receipts<'a, P, T, S>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 92208d04981d28447875459161d62511788b91150c9004765fa03ad642181330 Capture the executable identity, run the routes process with a concurrent JSON writer and decode its response.
+// verus-boundary b47c53a7f7c1febaae5f01858a94b3924209e03b369cefb7bc491e370fdd9eef Spawn the registered routes process, join the concurrent JSON writer and supply process, identity and decoder observations to accept_reply.
 pub(super) fn read<T: serde::de::DeserializeOwned>(
     root: &Path,
     program: &Path,
@@ -253,20 +249,24 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
         (child.wait_with_output(), writer.join())
     });
     let output = output.map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        let reason = String::from_utf8_lossy(&output.stderr);
-        return Err(if reason.is_empty() {
-            format!("routes {operation} {}", output.status)
-        } else {
-            reason.strip_suffix('\n').unwrap_or(&reason).to_owned()
-        });
-    }
-    sent.map_err(|_| "routes request writer panicked")?
-        .map_err(|e| e.to_string())?;
-    if !equal_text(&crate::files::file_identity(program)?.0, &digest) {
-        return Err("E_PLAN_BINDING: routes executable changed".into());
-    }
-    crate::codec::decode(&output.stdout)
+    accept_reply(
+        output.status.success(),
+        || {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            if reason.is_empty() {
+                format!("routes {operation} {}", output.status)
+            } else {
+                reason.strip_suffix('\n').unwrap_or(&reason).to_owned()
+            }
+        },
+        || {
+            sent.map_err(|_| "routes request writer panicked")?
+                .map_err(|e| e.to_string())
+        },
+        &digest,
+        || Ok(crate::files::file_identity(program)?.0),
+        || crate::codec::decode(&output.stdout),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -391,6 +391,115 @@ pub enum ReplyMismatch {
     PreparedPlan,
     PlanIdentity,
     ReceiptOperations,
+}
+
+/// Only an absent registration permits lookup by the default name.
+pub fn registered_program<'a>(name:&'a str, registered:Option<Option<&'a str>>) -> (out:Option<&'a str>)
+    ensures out == match registered {
+        None => Some(name),
+        Some(Some(value)) if value@ != ""@ => Some(value),
+        _ => None,
+    },
+{
+    match registered {
+        None => Some(name),
+        Some(Some(value)) if !equal_text(value,"") => Some(value),
+        _ => None,
+    }
+}
+
+/// Only an accepted selection can return the operations from this very reply.
+pub fn admit_ordered<T,F:FnOnce(&T)->Result<(),String>>(reply:Result<T,String>, check:F)
+    -> (out:Result<T,String>)
+    requires forall|v:&T| reply == Ok(*v) ==> check.requires((v,)),
+    ensures match reply {
+        Err(e) => out == Err::<T,String>(e),
+        Ok(v) => (check.ensures((&v,),Ok(())) && out == Ok(v)) ||
+            (out matches Err(e) && check.ensures((&v,),Err(e))),
+    },
+{
+    let value = reply?;
+    check(&value)?;
+    Ok(value)
+}
+
+/// Compare all ordered keys before invoking the typed plan comparisons.
+pub fn selection_rows<'a,P,F:Fn(&'a String,&'a P)->bool>(
+    expected: &[&str], actual: &[(&'a String,&'a P)], same: F,
+) -> (out: Result<(),ReplyMismatch>)
+    requires forall|i:int| 0 <= i < actual.len() ==> same.requires((actual@[i].0,actual@[i].1)),
+    ensures match out {
+        Ok(()) => expected.len() == actual.len() && forall|i:int| 0 <= i < actual.len()
+            ==> actual@[i].0@ == expected@[i]@ && same.ensures((actual@[i].0,actual@[i].1),true),
+        Err(ReplyMismatch::Selection) => expected.len() != actual.len() ||
+            (exists|i:int| 0 <= i < actual.len() && actual@[i].0@ != expected@[i]@)
+            || (exists|i:int| 0 <= i < actual.len() && same.ensures((actual@[i].0,actual@[i].1),false)),
+        _ => false,
+    },
+{
+    if expected.len() != actual.len() { return Err(ReplyMismatch::Selection); }
+    for i in 0..actual.len()
+        invariant expected.len() == actual.len(),
+            forall|j:int| 0 <= j < i ==> actual@[j].0@ == expected@[j]@,
+    {
+        if !equal_text(actual[i].0.as_str(),expected[i]) { return Err(ReplyMismatch::Selection); }
+    }
+    for i in 0..actual.len()
+        invariant expected.len() == actual.len(),
+            forall|j:int| 0 <= j < actual.len() ==> actual@[j].0@ == expected@[j]@,
+            forall|j:int| 0 <= j < actual.len() ==> same.requires((actual@[j].0,actual@[j].1)),
+            forall|j:int| 0 <= j < i ==> same.ensures((actual@[j].0,actual@[j].1),true),
+    {
+        if !same(actual[i].0,actual[i].1) { return Err(ReplyMismatch::Selection); }
+    }
+    Ok(())
+}
+
+pub fn accept_preparation<R:FnOnce()->Result<bool,String>, S:FnOnce()->bool>(
+    replay: Result<(),String>, root:R, selection:S, scheduling:bool,
+) -> (out:Result<(),String>)
+    requires replay is Ok ==> root.requires(()),
+        replay is Ok && root.ensures((),Ok(true)) ==> selection.requires(()),
+    ensures match replay {
+        Err(e) => out == Err(e),
+        Ok(()) => (out matches Err(e) && root.ensures((),Err(e)))
+            || (out == Ok(()) && root.ensures((),Ok(true)) && selection.ensures((),true) && scheduling)
+            || ((out matches Err(e) && e@ == "E_PLAN_BINDING: prepared plan differs from request"@)
+                && (root.ensures((),Ok(false)) || (root.ensures((),Ok(true))
+                    && (selection.ensures((),false) || !scheduling)))),
+    },
+{
+    replay?;
+    let matched = root()?;
+    match prepared_plan(matched,matched && selection(),scheduling) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e.message().to_string()),
+    }
+}
+
+/// Preserve process, writer and replacement failures in their original order.
+pub fn accept_reply<T,F:FnOnce()->String,W:FnOnce()->Result<(),String>,
+    I:FnOnce()->Result<String,String>,D:FnOnce()->Result<T,String>>(
+    success:bool, reason:F, sent:W, digest:&str, observed:I, decode:D,
+) -> (out:Result<T,String>)
+    requires !success ==> reason.requires(()), success ==> sent.requires(()),
+        success && sent.ensures((),Ok(())) ==> observed.requires(()),
+        forall|s:String| success && sent.ensures((),Ok(())) && observed.ensures((),Ok(s))
+            && s@ == digest@ ==> decode.requires(()),
+    ensures if !success { out matches Err(e) && reason.ensures((),e) }
+        else { (out matches Err(e) && sent.ensures((),Err(e))) ||
+            (sent.ensures((),Ok(())) && ((out matches Err(e) && observed.ensures((),Err(e)))
+                || (exists|s:String| observed.ensures((),Ok(s)) && if s@ == digest@ {
+                    decode.ensures((),out)
+                } else { out matches Err(e) && e@ == "E_PLAN_BINDING: routes executable changed"@ }))) },
+{
+    if !success { return Err(reason()); }
+    sent()?;
+    let actual = observed()?;
+    if !equal_text(actual.as_str(),digest) {
+        return Err("E_PLAN_BINDING: routes executable changed".to_string());
+    }
+    decode()
 }
 
 /// The native adapters compare keys from ordered collections and the typed plans they decoded.
