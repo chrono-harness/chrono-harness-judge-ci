@@ -463,14 +463,32 @@ fn scoped_environment_overlays_registered_values_and_preserves_the_effective_pol
         json!({"inherit":["PATH"],"values":{"PATH":"pinned","A":"local","B":"second"}})
     );
     assert_eq!(json!(env), stored["values"]);
+    cfg["environment"]["values"] = json!({"A":"registered","C":"fixed"});
+    let (env, stored) = registered_environment(&cfg, &p).unwrap();
+    assert_eq!(
+        json!(env),
+        json!({"PATH":std::env::var("PATH").unwrap(),"A":"local","B":"second","C":"fixed"})
+    );
+    assert_eq!(
+        stored,
+        json!({"inherit":["PATH"],"values":{"A":"local","B":"second","C":"fixed"}})
+    );
+    cfg["environment"]["values"]["PATH"] = json!("pinned");
+    let mut override_path = p;
+    override_path
+        .environment
+        .insert("PATH".into(), "final".into());
+    let (env, stored) = registered_environment(&cfg, &override_path).unwrap();
+    assert_eq!(env["PATH"], "final");
+    assert_eq!(json!(env), stored["values"]);
     cfg["environment"]["values"] = json!({"A":null});
     assert_eq!(
-        registered_environment(&cfg, &p).unwrap_err(),
+        registered_environment(&cfg, &override_path).unwrap_err(),
         "environment value"
     );
     cfg["environment"]["inherit"] = json!([1]);
     assert_eq!(
-        registered_environment(&cfg, &p).unwrap_err(),
+        registered_environment(&cfg, &override_path).unwrap_err(),
         "environment key"
     );
 }
