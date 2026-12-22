@@ -1,13 +1,39 @@
+#![allow(unexpected_cfgs)]
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A later event and a finish attempt cannot replace an early terminal failure.
+pub fn terminal_event_owns_the_diagnostic_result(record:u8) {
+    use super::policy::diagnostic_status::{Reply, event_reply, advance, finish_session};
+    let mut errors = Vec::new();
+    errors.push(record);
+    let first = event_reply(Reply::Finished(errors));
+    let later = advance(first, || event_reply(Reply::Accepted));
+    let result = finish_session(later, || Ok(Vec::new()));
+    assert(result matches Ok(rows) && rows.len() == 1 && rows@[0] == record);
+    let empty = event_reply(Reply::<u8>::Finished(Vec::new()));
+    assert(empty.is_err());
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[path = "../../judge-ci/src/trace_source.rs"]
 mod trace_source;
+#[cfg(not(verus_keep_ghost))]
 use serde_json::json;
+#[cfg(not(verus_keep_ghost))]
 use std::io::{self, Write};
+#[cfg(not(verus_keep_ghost))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(verus_keep_ghost))]
 use tracing_tunnel::{TracingEvent, TracingEventReceiver};
 
+#[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Default)]
 struct Pipe(Arc<Mutex<Vec<u8>>>);
 
+#[cfg(not(verus_keep_ghost))]
 impl Write for Pipe {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0.lock().unwrap().extend_from_slice(bytes);
@@ -18,6 +44,7 @@ impl Write for Pipe {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Pipe {
     fn frames(&self) -> Vec<serde_json::Value> {
         let data = self.0.lock().unwrap();
@@ -28,6 +55,7 @@ impl Pipe {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn diagnostics_relay_sink_io_and_stop_on_the_first_terminal_frame() {
     use chrono_judge_ci::verified_collection::diagnostic_status::session;
@@ -89,6 +117,7 @@ fn diagnostics_relay_sink_io_and_stop_on_the_first_terminal_frame() {
     assert_eq!(frames[2]["error"]["message"], "flush lost");
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn diagnostics_reject_wrong_phase_and_preserve_the_business_result() {
     use chrono_judge_ci::verified_collection::diagnostic_status::session;
@@ -145,6 +174,7 @@ fn diagnostics_reject_wrong_phase_and_preserve_the_business_result() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn span_metadata_precedes_use_and_the_last_handle_closes_the_span() {
     let sent = Arc::new(Mutex::new(Vec::new()));
@@ -183,6 +213,7 @@ fn span_metadata_precedes_use_and_the_last_handle_closes_the_span() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn successive_diagnostic_sessions_each_describe_replayed_project_metadata() {
     let site = json!({"new_call_site":{
@@ -212,10 +243,12 @@ fn successive_diagnostic_sessions_each_describe_replayed_project_metadata() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 fn receiver() -> TracingEventReceiver {
     TracingEventReceiver::new(Default::default(), Default::default(), Default::default())
 }
 
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn project_diagnostics_forward_only_original_coherent_wake_notices() {
     let base = json!({"schema":"chrono-maintenance-request/v1","reason":"retention-complete","accepted":true,"status":"requested",

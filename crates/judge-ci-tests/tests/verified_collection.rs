@@ -1486,6 +1486,10 @@ mod native_requirements;
 #[path = "impact_query.rs"]
 mod impact_query;
 
+#[cfg(verus_keep_ghost)]
+#[path = "trace_source.rs"]
+mod diagnostic_events;
+
 verus! {
 
 #[cfg_attr(not(verus_keep_ghost), test)]
