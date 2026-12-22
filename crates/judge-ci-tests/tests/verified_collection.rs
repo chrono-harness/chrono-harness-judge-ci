@@ -473,6 +473,23 @@ fn scoped_environment_overlays_registered_values_and_preserves_the_effective_pol
         stored,
         json!({"inherit":["PATH"],"values":{"A":"local","B":"second","C":"fixed"}})
     );
+    policy::unit_admission::check_environment(&stored, &env).unwrap();
+    let mut replay = env.clone();
+    replay.insert("EXTRA".into(), "foreign".into());
+    assert_eq!(
+        policy::unit_admission::check_environment(&stored, &replay).unwrap_err(),
+        "unit environment contains unregistered inherited input"
+    );
+    replay.insert("A".into(), "registered".into());
+    assert_eq!(
+        policy::unit_admission::check_environment(&stored, &replay).unwrap_err(),
+        "unit environment differs from registered literal values"
+    );
+    replay.remove("A");
+    assert_eq!(
+        policy::unit_admission::check_environment(&stored, &replay).unwrap_err(),
+        "unit environment differs from registered literal values"
+    );
     cfg["environment"]["values"]["PATH"] = json!("pinned");
     let mut override_path = p;
     override_path
