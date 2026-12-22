@@ -453,6 +453,68 @@ fn retired_contract_and_unknown_versions_fail_while_legacy_consumers_keep_meanin
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn startup_claims_and_runner_binding_precede_fallback_and_argument_decode() {
+    let reject = |s: &Endpoint| {
+        consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err()
+    };
+    let mut s = host();
+    let output = &mut s.documents.get_mut(CORE).unwrap()["install"][0];
+    output["destination"] = json!("other/tool");
+    let source = output["source"].take();
+    output["source"] = json!("absent/build");
+    assert!(reject(&s).ends_with("output absent/build lacks one declared producer claim"));
+    s.documents.get_mut(CORE).unwrap()["install"][0]["source"] = source;
+    assert!(reject(&s).ends_with("output other/tool is not a current registered tool"));
+
+    let mut s = host();
+    let runner = s.config["runner"]["path"].clone();
+    s.config["canonical_check"]["argv"] = json!(false);
+    s.documents.get_mut(UNITS).unwrap()["collection"]["runner"] = json!("other/runner");
+    assert!(reject(&s).ends_with("installed runner/current canonical check mismatch"));
+    s.documents.get_mut(UNITS).unwrap()["collection"]["runner"] = runner.clone();
+    assert!(reject(&s).contains("argv:"));
+    s.config["canonical_check"]["argv"] = json!([runner, "check", "extra"]);
+    assert!(reject(&s).ends_with("installed runner/current canonical check mismatch"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_confirmed_missing_base_profiles_allow_scoped_adoption() {
+    struct Missing(Result<bool, &'static str>);
+    impl consumption::ScopedDocuments for Missing {
+        fn read_json(&self, commit: &str, path: &str) -> Result<Value, String> {
+            assert_eq!(path, CHECK);
+            Err(format!("read {commit}"))
+        }
+        fn contains(&self, commit: &str, path: &str) -> Result<bool, String> {
+            assert_eq!((commit, path), ("base", CHECK));
+            self.0.map_err(str::to_owned)
+        }
+        fn configuration(&self, _: &str, _: &str) -> Result<(String, Value), String> {
+            panic!("unadopted profile must not read configuration")
+        }
+    }
+    let run = |present| {
+        let filemap = json!({});
+        consumption::check_scoped(
+            &Missing(present),
+            Some("base"),
+            "candidate",
+            |_| Some((&filemap, None)),
+            None,
+            CHECK,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap_err()
+    };
+    assert_eq!(run(Ok(false)), "read candidate");
+    assert_eq!(run(Ok(true)), "read base");
+    assert_eq!(run(Err("tree unavailable")), "tree unavailable");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_adapter_reads_only_the_requested_endpoints_and_preserves_failures() {
     struct Documents {
         base: BTreeMap<String, Value>,

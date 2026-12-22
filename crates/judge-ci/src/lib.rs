@@ -1482,21 +1482,19 @@ struct Inventory {
 /// Registration names the decoder test units; the collector reads DELTA-required
 /// reports separately after the shared selection owner returns its requirements.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5382ffa429936e166a79c92c6d3d5973366573f2d04fb514278915f87be42228 Pass the caller's native context path and original-report reader to full_collection_at.
+// verus-boundary d462c7bfd6132e9d5d31ef6f3f69422d0262b26e647c0cdb199e565fbe6834b8 Supply the prepared context and base to collection_inputs before converting the native path for full_collection_at.
 pub fn full_collection_requirements_with_inputs(
     root: &Path,
     profile: &str,
     prepared: &crate::originals::PreparedCheck,
     originals: &dyn Fn(&[String]) -> Result<crate::originals::FullManifest, String>,
 ) -> Result<Value, String> {
-    let context = prepared
-        .context
-        .as_ref()
-        .ok_or("full collection context missing")?;
+    let (context, base) =
+        full_registration::collection_inputs(prepared.context.as_ref(), prepared.base.as_deref())?;
     full_collection_at(
         root,
         profile,
-        prepared.base.as_deref().ok_or("full base missing")?,
+        base,
         &prepared.candidate,
         Path::new(&context.path),
         prepared.scope.clone(),
@@ -1505,7 +1503,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f2ad888c3d132f0e458ec5a297017eb708251acf66daa8e35c82c2b0f455cce0 Check collection_runner_binding against the filesystem, invoke the registered projection and route queries and serialize required units and observations.
+// verus-boundary 1ef56c573e74dc355265a87297103795130ce7db2110ac21520a6ab4d0a095fb Bind the runner on disk, request the registered selection and send reader close status and the collection result to closed_observation.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1611,8 +1609,7 @@ fn full_collection_at(
             object!({"required_units":units::required(root, &units, &selected)?,"global_selected":selected,"git_facts":git_facts,"filemap_git_facts":impact.git_facts}),
         )
     })();
-    reader.close()?;
-    result
+    scheduling_git::closed_observation(result, reader.close())
 }
 /// Full scheduling reads complete trees and registry/semantic blobs, never exports host sources,
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
@@ -1716,7 +1713,7 @@ pub fn full_scheduling_requirements(
 /// Scheduling uses the same scoped inventory without requiring a materialized host checkout.
 /// Registry bytes are still bound to the fixed candidate; this grants no check admission.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 873d66ebd8a8b45760b39ea355d737b633e4ad73cb069b98a045968835b25571 Read the profile, supply a schedule-only inventory request and encode the units admitted by can_validate_selected_plan.
+// verus-boundary a03c9aedcb0042cf955e219668f0a34477b8255d762d6c917deaaa76482622a4 Load the scheduling profile, query inventory and encode the units selected through required_selection.
 pub fn scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1746,17 +1743,19 @@ pub fn scheduling_requirements(
         false,
         false,
     )?;
-    if !verified_collection::can_validate_selected_plan(&i.blocked) {
-        return Err(format!("blocked global obligations: {:?}", i.blocked));
-    }
-    Ok(
-        object!({"required_units":units::required(root, i.p.units.as_ref().ok_or("scheduling requires registered units")?, &i.global_selected)?,
-        "global_selected":i.global_selected,"changed_paths":i.paths,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}),
-    )
+    let required = verified_collection::required_selection(
+        &i.blocked,
+        i.p.units.as_ref(),
+        "scheduling requires registered units",
+        |units| units::required(root, units, &i.global_selected),
+        || format!("blocked global obligations: {:?}", i.blocked),
+    )?;
+    Ok(object!({"required_units":required,
+        "global_selected":i.global_selected,"changed_paths":i.paths,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9ddd9209f70eb6629b91ec78635e3367ff4cbc27dfd44bed4a41144c8b531e18 Read the profile, supply a collection inventory request and check the checkout before encoding required units.
+// verus-boundary a1880a06407051e8c45d3ad167f23e6e4e56e294413bbeb8a19a215c3e80a0bb Read collection inventory, run required_selection and check the checkout before encoding the result.
 pub fn collection_requirements(
     root: &Path,
     profile: &str,
@@ -1789,15 +1788,12 @@ pub fn collection_requirements(
         false,
         true,
     )?;
-    if !verified_collection::can_validate_selected_plan(&i.blocked) {
-        return Err(format!("blocked global obligations: {:?}", i.blocked));
-    }
-    let required = units::required(
-        root,
-        i.p.units
-            .as_ref()
-            .ok_or("collection requires registered units")?,
-        &i.global_selected,
+    let required = verified_collection::required_selection(
+        &i.blocked,
+        i.p.units.as_ref(),
+        "collection requires registered units",
+        |units| units::required(root, units, &i.global_selected),
+        || format!("blocked global obligations: {:?}", i.blocked),
     )?;
     clean(&reader, root, &req.candidate, &i.p)?;
     Ok(

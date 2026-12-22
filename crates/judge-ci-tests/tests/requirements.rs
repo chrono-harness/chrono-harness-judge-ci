@@ -155,6 +155,27 @@ fn aggregate_impact_queries_have_separate_bounded_replies_in_both_schedulers() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn full_collection_requires_context_then_base_before_any_originals() {
+    use chrono_judge_ci::{full_collection_requirements_with_inputs, originals::PreparedCheck};
+    use serde_json::json;
+    let mut input = json!({
+        "schema":"prepared", "request_sha256":"digest", "source":"check", "profile":"profile",
+        "candidate":"candidate", "initial":false, "evidence":{}, "originals":[]
+    });
+    let reject = |value| {
+        let prepared: PreparedCheck = serde_json::from_value(value).unwrap();
+        full_collection_requirements_with_inputs(Path::new("."), "profile", &prepared, &|_| {
+            panic!("missing coordinates must precede migration")
+        })
+        .unwrap_err()
+    };
+    assert_eq!(reject(input.clone()), "full collection context missing");
+    input["context"] = json!({"path":"ctx", "raw":[], "sha256":"a", "semantic_digest":"b"});
+    assert_eq!(reject(input), "full base missing");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_query_rejects_an_outside_profile_before_reading_it() {
     let request =
         br#"{"operation":"schedule","profile":"../outside","candidate":"abc","initial":true}"#;

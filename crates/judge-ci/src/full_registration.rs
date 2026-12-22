@@ -79,7 +79,7 @@ pub fn final_projection<T>(outcome: Outcome<T>) -> (result: Result<T, String>)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 98edba540ccaef2e0df9fe7d6a1b74cc89d36854a5723d51aa5c1ad128195c14 Read both Git snapshots, call impact-views-v1 with projection_matches checks and supply migration_units and final_projection the decoded replies.
+// verus-boundary 29f2d953b8081184610480324f50c7edf9cddf4eb99012e11872373963b3a0ce Bind the registration reply to both snapshots and pass native set counts and one original-report lookup to finish_migration.
 pub(super) fn collection(
     request: &Coordinates,
     original: &Value,
@@ -119,17 +119,16 @@ pub(super) fn collection(
         evidence.record(&binding, offset, reply.git_facts)?;
         Ok(reply.outcome)
     };
-    let mut outcome = read_projection(&message)?;
-    let mut migration = Value::Null;
-    if let Outcome::Needed(units) = outcome {
-        if !migration_units(units.len(), units.iter().collect::<BTreeSet<_>>().len()) {
-            return Err("E_COLLECTION_INPUT: invalid migration unit selection".into());
-        }
-        migration = json!({"units":units, "originals":originals(&units)?});
-        message["operation"]["migration"] = migration.clone();
-        outcome = read_projection(&message)?;
-    }
-    Ok((final_projection(outcome)?, migration))
+    finish_migration(
+        read_projection(&message)?,
+        Value::Null,
+        |units| units.iter().collect::<BTreeSet<_>>().len(),
+        |units| {
+            let migration = json!({"units":units, "originals":originals(&units)?});
+            message["operation"]["migration"] = migration.clone();
+            Ok((read_projection(&message)?, migration))
+        },
+    )
 }
 
 #[cfg(verus_keep_ghost)]
@@ -139,6 +138,58 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+pub fn collection_inputs<C,B>(context:Option<C>, base:Option<B>)
+    -> (out:Result<(C,B),&'static str>)
+    ensures out == match (context,base) {
+        (None,_) => Err("full collection context missing"),
+        (Some(_),None) => Err("full base missing"),
+        (Some(c),Some(b)) => Ok((c,b)),
+    },
+{
+    let Some(c) = context else { return Err("full collection context missing"); };
+    let Some(b) = base else { return Err("full base missing"); };
+    Ok((c,b))
+}
+
+/// Only one nonempty, distinct request can obtain a second projection.
+pub fn finish_migration<T,M,U:FnOnce(&Vec<String>)->usize,
+    F:FnOnce(Vec<String>)->Result<(Outcome<T>,M),String>>(
+    first:Outcome<T>, empty:M, unique:U, migrate:F,
+) -> (out:Result<(T,M),String>)
+    requires forall|u:Vec<String>| first == Outcome::Needed(u) ==> unique.requires((&u,)),
+        forall|u:Vec<String>| first == Outcome::Needed(u) && u.len() > 0
+            && unique.ensures((&u,),u.len()) ==> migrate.requires((u,)),
+    ensures match first {
+        Outcome::Ready(plan) => out == Ok((plan,empty)),
+        Outcome::Error(e) => out == Err(e),
+        Outcome::Needed(u) => exists|n:usize| #[trigger] unique.ensures((&u,),n) &&
+            if u.len() == 0 || n != u.len() {
+                out matches Err(e) && e@ == "E_COLLECTION_INPUT: invalid migration unit selection"@
+            } else {
+                exists|reply:Result<(Outcome<T>,M),String>| #[trigger] migrate.ensures((u,),reply)
+                    && match reply {
+                        Err(e) => out == Err(e),
+                        Ok((Outcome::Ready(plan),m)) => out == Ok((plan,m)),
+                        Ok((Outcome::Error(e),_)) => out == Err(e),
+                        Ok((Outcome::Needed(_),_)) => out matches Err(e) &&
+                            e@ == "E_COLLECTION_INPUT: repeated migration request"@,
+                    }
+            },
+    },
+{
+    match first {
+        Outcome::Ready(plan) => Ok((plan,empty)),
+        Outcome::Error(e) => Err(e),
+        Outcome::Needed(units) => {
+            if !migration_units(units.len(),unique(&units)) {
+                return Err("E_COLLECTION_INPUT: invalid migration unit selection".to_string());
+            }
+            let (reply,manifest) = migrate(units)?;
+            Ok((final_projection(reply)?,manifest))
+        }
+    }
+}
+
 pub fn migration_units(requested: usize, unique: usize) -> (valid: bool)
     ensures valid == (requested > 0 && requested == unique),
 {
