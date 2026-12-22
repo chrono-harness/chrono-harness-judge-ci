@@ -43,6 +43,43 @@ fn only_successful_probes_with_supported_declarations_are_accepted() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn version_probe_precedes_invalid_fields_and_only_supported_features_replay() {
+    use chrono_judge_ci::check_unit_version;
+    use serde_json::{Value, json};
+    let features = json!([{"consumer":"compile","feature":"format","minimum":"2.1.0"}]);
+    let valid = json!({"id":"compiler","program":"tool","resolution":"PATH-once",
+        "version_argv":["--version"],"version_requirements":features});
+    let mut calls = 0;
+    check_unit_version(&valid, 0, None, |requested| {
+        calls += 1;
+        assert_eq!(requested, &features);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    let unused = |_: &Value| panic!("rejected tool must not replay");
+    for key in ["version_requirements ", "version", "z_identity"] {
+        let mut malformed = valid.clone();
+        malformed[key] = Value::Null;
+        assert_eq!(
+            check_unit_version(&malformed, 0, None, unused).unwrap_err(),
+            "unit tool version/binding mismatch"
+        );
+        assert_eq!(
+            check_unit_version(&malformed, 7, None, unused).unwrap_err(),
+            "unit tool version probe exited 7: None"
+        );
+    }
+    for value in [json!([]), Value::Null, json!("tool")] {
+        assert_eq!(
+            check_unit_version(&value, 0, None, unused).unwrap_err(),
+            "unit tool version/binding mismatch"
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn feature_replay_propagates_the_original_route_diagnostic() {
     use chrono_judge_ci::check_unit_version;
     use serde_json::json;
@@ -273,6 +310,48 @@ mod report_inventory {
     }
 
     #[test]
+    fn reserved_paths_and_schema_stop_the_manifest_before_inspection() {
+        use serde_json::json;
+        for reserved in ["manifest.json", "check.json"] {
+            let mut conflict = collection_entry("test");
+            conflict["path"] = json!(reserved);
+            conflict["runner_sha256"] = json!("bad");
+            let mut visited = Vec::new();
+            let (reason, evidence) = collect_reports(
+                Some(vec![
+                    collection_entry("build"),
+                    conflict,
+                    collection_entry("unknown"),
+                ]),
+                None,
+                &mut visited,
+            )
+            .unwrap_err();
+            assert!(visited.is_empty());
+            assert_eq!(reason, "colliding path in CI unit report: test");
+            assert_eq!(evidence["rejected_report"]["path"], reserved);
+            assert_eq!(evidence["unverified_units"], json!(["build", "test"]));
+            assert_eq!(evidence["reports"], json!([]));
+        }
+        let raw = serde_json::to_vec(&json!({
+            "schema":"chrono-ci-collection/v2","reports":[collection_entry("unknown")]
+        }))
+        .unwrap();
+        let (reason, evidence) = chrono_judge_ci::inspect_collection(
+            Ok(raw),
+            "manifest.json",
+            "check.json",
+            &Default::default(),
+            &["build".into()],
+            |_| panic!("wrong schema must not open any report"),
+        )
+        .unwrap_err();
+        assert_eq!(reason, "unsupported collection manifest");
+        assert!(evidence["rejected_report"].is_null());
+        assert_eq!(evidence["unverified_units"], json!(["build"]));
+    }
+
+    #[test]
     fn incomplete_manifest_reports_missing_units_before_any_report_is_used() {
         let mut visited = vec![];
         let (_, evidence) =
@@ -342,7 +421,11 @@ mod report_inventory {
                 assert_eq!(evidence["unverified_units"], serde_json::json!(["test"]));
             }
 
-            let good = collect_reports(Some(rows), None, &mut vec![]).unwrap();
+            let mut complete = Vec::new();
+            let good = collect_reports(Some(rows), None, &mut complete).unwrap();
+            assert_eq!(complete, [first, last]);
+            assert_eq!(good[0]["unit"], first);
+            assert_eq!(good[1]["unit"], last);
             let mut accepted: Vec<_> = good.iter().map(|x| x["unit"].as_str().unwrap()).collect();
             accepted.sort_unstable();
             assert_eq!(accepted, ["build", "test"]);
@@ -1748,6 +1831,27 @@ fn diagnostics_preserve_request_status_with_open_and_closed_writers() {
             code
         );
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn response_checks_the_first_bad_row_before_the_aggregate_exit() {
+    use chrono_judge_ci::unit_response;
+    use serde_json::json;
+    let first = json!({"id":"compile","status":"passed","cause":"ok","exit_code":0});
+    let second = json!({"id":"test","status":"passed","cause":"ok","exit_code":0});
+    let mut reply = json!({"protocol":"chrono-ci-judge/v2","request_id":"job","status":"passed",
+        "results":[first,second],"evidence":{"unit":"admission"}});
+    let accepted = unit_response(&reply, "job", 0).unwrap();
+    assert_eq!(accepted.results[1].id, "test");
+    let error = |input: &serde_json::Value| unit_response(input, "job", 9).err().unwrap();
+    assert_eq!(error(&reply), "judge exit/status/results disagreement");
+    reply["results"].as_array_mut().unwrap().push(first);
+    assert_eq!(error(&reply), "invalid/duplicate judge result");
+    reply["results"][1]["exit_code"] = json!(1);
+    assert_eq!(error(&reply), "passed result has failing exit");
+    reply["evidence"] = json!({});
+    assert_eq!(error(&reply), "empty or mismatched judge response");
 }
 
 #[cfg(not(verus_keep_ghost))]

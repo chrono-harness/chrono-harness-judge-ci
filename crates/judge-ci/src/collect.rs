@@ -30,6 +30,10 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
 use super as collection_policy;
+#[cfg(verus_keep_ghost)]
+use super::original_sizes::ReportInput;
+#[cfg(not(verus_keep_ghost))]
+use crate::originals::ReportInput;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection as collection_policy;
 
@@ -251,16 +255,19 @@ pub fn response_header(protocol: &str, reported: &str, expected: &str, count: us
     equal_text(protocol, SCOPED_PROTOCOL) && equal_text(reported, expected) && count > 0 && evidence
 }
 
-/// The set insertion is performed once by the reader, in original row order.
-pub fn row_error(row: &CheckResult, new_id: bool) -> (error: Option<&'static str>)
-    ensures error == if row.id@ == ""@ || row.cause@ == ""@ || !new_id {
+pub open spec fn row_problem(row: &CheckResult, new_id: bool) -> Option<&'static str> {
+    if row.id@ == ""@ || row.cause@ == ""@ || !new_id {
         Some("invalid/duplicate judge result")
     } else { match (row.status, row.exit_code) {
         (Status::Passed, Some(code)) if code != 0 => Some("passed result has failing exit"),
         (Status::Failed, Some(0)) => Some("failed result has successful exit"),
         (Status::NotRequired, Some(_)) => Some("not-required result must have null exit_code"),
         _ => None,
-    } },
+    } }
+}
+
+pub fn row_error(row: &CheckResult, new_id: bool) -> (error: Option<&'static str>)
+    ensures error == row_problem(row, new_id),
 {
     if !new_id || equal_text(row.id.as_str(), "") || equal_text(row.cause.as_str(), "") {
         return Some("invalid/duplicate judge result");
@@ -272,30 +279,96 @@ pub fn row_error(row: &CheckResult, new_id: bool) -> (error: Option<&'static str
         _ => None,
     }
 }
+
+proof fn extend_names(before: Seq<Seq<char>>, name: Seq<char>)
+    ensures before.push(name).to_set() == before.to_set().insert(name),
+{
+    assert forall|key:Seq<char>| before.push(name).to_set().contains(key)
+        == before.to_set().insert(name).contains(key) by {
+        if before.push(name).contains(key) {
+            let j = choose|j:int| 0 <= j < before.push(name).len() && before.push(name)[j] == key;
+            if j < before.len() { assert(before[j] == key); }
+        }
+        if before.contains(key) {
+            let j = choose|j:int| 0 <= j < before.len() && before[j] == key;
+            assert(before.push(name)[j] == key);
+        }
+        assert(before.push(name)[before.len() as int] == name);
+    }
+}
+
+spec fn result_ids(rows: Seq<CheckResult>, end: int) -> Set<Seq<char>> {
+    rows.take(end).map_values(|r: CheckResult| r.id@).to_set()
+}
+
+spec fn result_issue(rows: Seq<CheckResult>, i: int) -> Option<&'static str> {
+    row_problem(&rows[i], !result_ids(rows, i).contains(rows[i].id@))
+}
+
+/// A malformed header masks row errors. Only a complete valid prefix
+/// can reach the exit/status comparison.
+fn response_error(protocol: &str, reported: &str, expected: &str, evidence: bool,
+    rows: &Vec<CheckResult>, status: Status, exit: i32) -> (out: Option<&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures if protocol@ != "chrono-ci-judge/v2"@ || reported@ != expected@ || rows.len() == 0 || !evidence {
+        out == Some("empty or mismatched judge response")
+    } else {
+        (exists|i:int| 0 <= i < rows.len() && result_issue(rows@, i) == out && out is Some
+            && forall|j:int| 0 <= j < i ==> result_issue(rows@, j) is None)
+        || ((forall|j:int| 0 <= j < rows.len() ==> result_issue(rows@, j) is None)
+            && out == if collection_policy::report_failure(rows@) == (status == Status::Failed || status == Status::Blocked)
+                && collection_policy::report_failure(rows@) == (exit != 0)
+                && collection_policy::all_not_required(rows@) == (status == Status::NotRequired) {
+                None
+            } else { Some("judge exit/status/results disagreement") })
+    },
+{
+    if !response_header(protocol, reported, expected, rows.len(), evidence) {
+        return Some("empty or mismatched judge response");
+    }
+    let mut ids = BTreeSet::new();
+    assert(result_ids(rows@, 0) =~= Set::<Seq<char>>::empty());
+    for i in 0..rows.len()
+        invariant protocol@ == "chrono-ci-judge/v2"@, reported@ == expected@, rows.len() > 0, evidence,
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&ids), ids.deep_view() == result_ids(rows@, i as int),
+            forall|j:int| 0 <= j < i ==> result_issue(rows@, j) is None,
+    {
+        let row = &rows[i];
+        let fresh = ids.insert(row.id.as_str());
+        let error = row_error(row, fresh);
+        assert(error == result_issue(rows@, i as int));
+        if error.is_some() {
+            assert(exists|k:int| 0 <= k < rows.len() && result_issue(rows@, k) == error && error is Some
+                && forall|j:int| 0 <= j < k ==> result_issue(rows@, j) is None);
+            return error;
+        }
+        proof {
+            let before = rows@.take(i as int).map_values(|r: CheckResult| r.id@);
+            assert(rows@.take(i+1).map_values(|r: CheckResult| r.id@) =~= before.push(row.id@));
+            extend_names(before, row.id@);
+        }
+    }
+    if collection_policy::unit_outcome_matches(rows, status, exit) { None }
+    else { Some("judge exit/status/results disagreement") }
+}
 }
 
 /// Decode the response recorded by a unit and bind it to the request and process exit.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 666c601b475e2f33be8b19b4a463324d8ef44c17eb5ad808ecd908fda224a216 Decode the Serde response for response_header, row_error and unit_outcome_matches, tracking IDs in the native set.
+// verus-boundary e21e502804fa16f9d5826b40f60d6ec68bffd91c489fdbbd99dc5d09b32aed3d Deserialize the unit response and supply its evidence object shape to response_error.
 pub fn unit_response(value: &Value, request_id: &str, exit: i32) -> Result<Response, String> {
     let response = Response::deserialize(value).map_err(|error| error.to_string())?;
-    if !response_header(
+    if let Some(error) = response_error(
         &response.protocol,
         &response.request_id,
         request_id,
-        response.results.len(),
         response.evidence.as_object().is_some_and(|e| !e.is_empty()),
+        &response.results,
+        response.status,
+        exit,
     ) {
-        return Err("empty or mismatched judge response".into());
-    }
-    let mut ids = BTreeSet::new();
-    for row in &response.results {
-        if let Some(error) = row_error(row, ids.insert(&row.id)) {
-            return Err(error.into());
-        }
-    }
-    if !verified_collection::unit_outcome_matches(&response.results, response.status, exit) {
-        return Err("judge exit/status/results disagreement".into());
+        return Err(error.into());
     }
     Ok(response)
 }
@@ -361,14 +434,19 @@ pub(super) fn digest(s: &str) -> (valid: bool)
     true
 }
 
-pub fn report_error(registered: bool, new_unit: bool, new_path: bool,
-    report: &str, runner: &str, judge: &str) -> (error: Option<&'static str>)
-    ensures error == if !registered { Some("unknown unit") }
+pub open spec fn report_problem(registered: bool, new_unit: bool, new_path: bool,
+    report: Seq<char>, runner: Seq<char>, judge: Seq<char>) -> Option<&'static str> {
+    if !registered { Some("unknown unit") }
         else if !new_unit { Some("duplicate unit") }
         else if !new_path { Some("colliding path") }
-        else if !valid_digest(report) || !valid_digest(runner) || !valid_digest(judge) {
+        else if !digest_text(report) || !digest_text(runner) || !digest_text(judge) {
             Some("invalid identity")
-        } else { None },
+        } else { None }
+}
+
+pub fn report_error(registered: bool, new_unit: bool, new_path: bool,
+    report: &str, runner: &str, judge: &str) -> (error: Option<&'static str>)
+    ensures error == report_problem(registered, new_unit, new_path, report@, runner@, judge@),
 {
     if !registered { Some("unknown unit") }
     else if !new_unit { Some("duplicate unit") }
@@ -378,7 +456,119 @@ pub fn report_error(registered: bool, new_unit: bool, new_path: bool,
 }
 
 pub open spec fn valid_digest(s: &str) -> bool {
-    s.spec_bytes().len() == 64 && forall|i: int| 0 <= i < 64 ==> lower_hex(#[trigger] s.spec_bytes()[i])
+    digest_text(s@)
+}
+
+pub open spec fn digest_text(s: Seq<char>) -> bool {
+    let bytes = vstd::utf8::encode_utf8(s);
+    bytes.len() == 64 && forall|i: int| 0 <= i < 64 ==> lower_hex(#[trigger] bytes[i])
+}
+
+spec fn supplied_units(rows: Seq<ReportInput>, end: int) -> Set<Seq<char>> {
+    rows.take(end).map_values(|r: ReportInput| r.unit@).to_set()
+}
+
+spec fn occupied_paths(rows: Seq<ReportInput>, end: int, manifest: &str, output: &str) -> Set<Seq<char>> {
+    rows.take(end).map_values(|r: ReportInput| r.path@).to_set().insert(manifest@).insert(output@)
+}
+
+spec fn inventory_issue<V>(rows: Seq<ReportInput>, i: int, manifest: &str, output: &str,
+    units: &std::collections::BTreeMap<String,V>) -> Option<&'static str> {
+    let row = rows[i];
+    report_problem(
+        exists|key:String| #[trigger] units@.contains_key(key) && key@ == row.unit@,
+        !supplied_units(rows, i).contains(row.unit@),
+        !occupied_paths(rows, i, manifest, output).contains(row.path@),
+        row.sha256@, row.runner_sha256@, row.judge_sha256@)
+}
+
+/// Check manifest order before opening any original. Both reserved paths
+/// participate in the same collision check as all preceding report paths.
+fn admit_inventory<'a,V>(schema: &str, rows: &'a [ReportInput], manifest: &'a str, output: &'a str,
+    units: &std::collections::BTreeMap<String,V>)
+    -> (out: Result<BTreeSet<&'a str>, (Option<usize>, &'static str)>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(units),
+        vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures if schema@ != "chrono-ci-collection/v1"@ {
+        out == Err::<BTreeSet<&str>, _>((None, "unsupported collection manifest"))
+    } else { match out {
+        Ok(names) => vstd::std_specs::btree::btree_set_inv(&names)
+            && names.deep_view() == supplied_units(rows@, rows.len() as int)
+            && forall|j:int| 0 <= j < rows.len() ==> inventory_issue(rows@, j, manifest, output, units) is None,
+        Err((None, _)) => false,
+        Err((Some(i), reason)) => i < rows.len() && inventory_issue(rows@, i as int, manifest, output, units) == Some(reason)
+            && forall|j:int| 0 <= j < i ==> inventory_issue(rows@, j, manifest, output, units) is None,
+    } },
+{
+    if !equal_text(schema, "chrono-ci-collection/v1") {
+        return Err((None, "unsupported collection manifest"));
+    }
+    let mut supplied = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    paths.insert(manifest);
+    paths.insert(output);
+    assert(supplied_units(rows@, 0) =~= Set::<Seq<char>>::empty());
+    assert(occupied_paths(rows@, 0, manifest, output) =~= paths.deep_view());
+    for i in 0..rows.len()
+        invariant
+            schema@ == "chrono-ci-collection/v1"@,
+            vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(units),
+            vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&supplied), vstd::std_specs::btree::btree_set_inv(&paths),
+            supplied.deep_view() == supplied_units(rows@, i as int),
+            paths.deep_view() == occupied_paths(rows@, i as int, manifest, output),
+            forall|j:int| 0 <= j < i ==> inventory_issue(rows@, j, manifest, output, units) is None,
+    {
+        let row = &rows[i];
+        let registered = units.contains_key(&row.unit);
+        let fresh = supplied.insert(row.unit.as_str());
+        let vacant = paths.insert(row.path.as_str());
+        let error = report_error(registered, fresh, vacant, row.sha256.as_str(),
+            row.runner_sha256.as_str(), row.judge_sha256.as_str());
+        proof {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+            assert(error == inventory_issue(rows@, i as int, manifest, output, units));
+        }
+        if let Some(reason) = error { return Err((Some(i), reason)); }
+        proof {
+            let names = rows@.take(i as int).map_values(|r:ReportInput| r.unit@);
+            let files = rows@.take(i as int).map_values(|r:ReportInput| r.path@);
+            assert(rows@.take(i+1).map_values(|r:ReportInput| r.unit@) =~= names.push(row.unit@));
+            assert(rows@.take(i+1).map_values(|r:ReportInput| r.path@) =~= files.push(row.path@));
+            extend_names(names, row.unit@);
+            extend_names(files, row.path@);
+            assert(paths.deep_view() =~= occupied_paths(rows@, i+1, manifest, output));
+        }
+    }
+    Ok(supplied)
+}
+
+/// Only successfully inspected reports can discharge a required unit.
+fn account_prefix<'a>(pending: &mut BTreeSet<&'a str>, prefix: &'a [ReportInput])
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_set_inv(old(pending)),
+    ensures final(pending).deep_view() == old(pending).deep_view().difference(
+        supplied_units(prefix@, prefix.len() as int)),
+{
+    assert(supplied_units(prefix@, 0) =~= Set::<Seq<char>>::empty());
+    assert(old(pending).deep_view().difference(supplied_units(prefix@, 0)) =~= old(pending).deep_view());
+    for i in 0..prefix.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(pending),
+            pending.deep_view() == old(pending).deep_view().difference(supplied_units(prefix@, i as int)),
+    {
+        let name = prefix[i].unit.as_str();
+        pending.remove(&name);
+        proof {
+            let names = prefix@.take(i as int).map_values(|r:ReportInput| r.unit@);
+            assert(prefix@.take(i+1).map_values(|r:ReportInput| r.unit@) =~= names.push(name@));
+            extend_names(names, name@);
+            assert(pending.deep_view() =~= old(pending).deep_view().difference(supplied_units(prefix@, i+1)));
+        }
+    }
 }
 
 pub fn missing_reports<'a>(required: &[&'a str], supplied: &BTreeSet<&str>)
@@ -410,6 +600,40 @@ pub fn missing_reports<'a>(required: &[&'a str], supplied: &BTreeSet<&str>)
 
 pub enum VersionCheck { Failed, Accept, Replay, Mismatch }
 
+spec fn version_field(name: &str) -> bool {
+    name@ == "id"@ || name@ == "program"@ || name@ == "resolution"@
+        || name@ == "version_argv"@ || name@ == "version_requirements"@
+}
+
+spec fn supported_declaration(fields: Option<&[&str]>) -> bool {
+    match fields {
+        None => false,
+        Some(keys) => forall|i:int| 0 <= i < keys.len() ==> version_field(#[trigger] keys[i]),
+    }
+}
+
+fn supported_fields(fields: Option<&[&str]>) -> (supported: bool)
+    ensures supported == supported_declaration(fields),
+{
+    let Some(keys) = fields else { return false };
+    for i in 0..keys.len()
+        invariant fields == Some(keys), forall|j:int| 0 <= j < i ==> version_field(#[trigger] keys[j]),
+    {
+        let key = keys[i];
+        if !(equal_text(key, "id") || equal_text(key, "program") || equal_text(key, "resolution")
+            || equal_text(key, "version_argv") || equal_text(key, "version_requirements")) {
+            assert(!version_field(keys[i as int]));
+            assert(!supported_declaration(fields)) by {
+                if supported_declaration(fields) {
+                    assert(version_field(fields.unwrap()[i as int]));
+                }
+            }
+            return false;
+        }
+    }
+    true
+}
+
 /// The version decision receives no program identity or raw version string.
 pub fn version_check(exit: i32, failed: bool, supported: bool, requirements: Option<bool>) -> (action: VersionCheck)
     ensures action == if exit != 0 || failed { VersionCheck::Failed }
@@ -423,6 +647,34 @@ pub fn version_check(exit: i32, failed: bool, supported: bool, requirements: Opt
         None => VersionCheck::Accept,
         Some(true) => VersionCheck::Replay,
         Some(false) => VersionCheck::Mismatch,
+    }
+}
+
+/// A successful probe can request replay only for a nonempty feature list.
+fn check_features_for<T, F: FnOnce() -> Result<(), T>, G: FnOnce() -> T, H: FnOnce() -> T>(
+    exit: i32, failed: bool, fields: Option<&[&str]>, requirements: Option<Option<usize>>,
+    replay: F, probe_error: G, mismatch: H,
+) -> (out: Result<(), T>)
+    requires replay.requires(()), probe_error.requires(()), mismatch.requires(()),
+    ensures if exit != 0 || failed {
+        out matches Err(e) && probe_error.ensures((), e)
+    } else if supported_declaration(fields) {
+        match requirements {
+            None => out == Ok::<(),T>(()),
+            Some(Some(n)) if n > 0 => replay.ensures((), out),
+            _ => out matches Err(e) && mismatch.ensures((), e),
+        }
+    } else { out matches Err(e) && mismatch.ensures((), e) },
+{
+    let features = match requirements {
+        None => None,
+        Some(size) => Some(matches!(size, Some(n) if n > 0)),
+    };
+    match version_check(exit, failed, supported_fields(fields), features) {
+        VersionCheck::Failed => Err(probe_error()),
+        VersionCheck::Accept => Ok(()),
+        VersionCheck::Replay => replay(),
+        VersionCheck::Mismatch => Err(mismatch()),
     }
 }
 
@@ -463,35 +715,28 @@ pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (ne
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e10be9379f2d7a33d4b1420750bd8b7660458647fbeab106964da0c8badcc400 Decode optional JSON declarations for version_check and dispatch the requested native feature replay.
+// verus-boundary bf2924136b553216ceb7b3fcc74fa4fedaa3de6cd851ac5ed334a943f329335f Borrow JSON field names and array length for check_features_for and supply the native feature query and diagnostics.
 pub fn check_unit_version(
     declaration: &Value,
     exit_code: i32,
     failure: Option<&str>,
     check_features: impl FnOnce(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    let supported = declaration.as_object().is_some_and(|fields| {
-        fields.keys().all(|key| {
-            matches!(
-                key.as_str(),
-                "id" | "program" | "resolution" | "version_argv" | "version_requirements"
-            )
-        })
-    });
-    let requirements = declaration.get("version_requirements");
-    match version_check(
+    let keys: Option<Vec<_>> = declaration
+        .as_object()
+        .map(|fields| fields.keys().map(String::as_str).collect());
+    let requirements = &declaration["version_requirements"];
+    check_features_for(
         exit_code,
         failure.is_some(),
-        supported,
-        requirements.map(|value| value.as_array().is_some_and(|v| !v.is_empty())),
-    ) {
-        VersionCheck::Failed => Err(format!(
-            "unit tool version probe exited {exit_code}: {failure:?}"
-        )),
-        VersionCheck::Accept => Ok(()),
-        VersionCheck::Replay => check_features(&declaration["version_requirements"]),
-        VersionCheck::Mismatch => Err("unit tool version/binding mismatch".into()),
-    }
+        keys.as_deref(),
+        declaration
+            .get("version_requirements")
+            .map(|value| value.as_array().map(Vec::len)),
+        || check_features(requirements),
+        || format!("unit tool version probe exited {exit_code}: {failure:?}"),
+        || "unit tool version/binding mismatch".into(),
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -787,7 +1032,7 @@ pub(super) fn collect(
 /// Check the whole inventory before consuming reports. A failed admission must
 /// identify the rejected row without presenting unvisited rows as verified.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0c112f0468c1d100bdd2896b05d71b9b2d3e64947a474e9430f8237bac28cb00 Decode the native manifest and attach locator diagnostics to report_error, missing_reports and the prefix returned by consume_inventory and read_prefix.
+// verus-boundary d9c520f20eda786a3d585dda3ed773bad0990af84625c40f9a558fdcbcaba7c9 Decode the manifest and encode locators from admit_inventory, missing_reports and the read_prefix results accounted by account_prefix.
 pub fn inspect_collection(
     bytes: Result<Vec<u8>, String>,
     manifest: &str,
@@ -797,33 +1042,24 @@ pub fn inspect_collection(
     inspect: impl FnMut(&originals::ReportInput) -> Result<Value, String>,
 ) -> Result<(String, Vec<Value>), (String, Value)> {
     let manifest_sha256 = bytes.as_ref().ok().map(|raw| sha256(raw));
+    let decoded = bytes.and_then(|raw| decode::<Manifest>(&raw));
     let mut reports = vec![];
     let mut pending: BTreeSet<_> = required.iter().map(String::as_str).collect();
     let mut missing = Vec::new();
     let mut rejected = None;
     let check = (|| -> Result<(), String> {
-        let inputs: Manifest = decode(&bytes?)?;
-        if !equal_text(&inputs.schema, "chrono-ci-collection/v1") {
-            return Err("unsupported collection manifest".into());
-        }
-        let mut supplied = BTreeSet::new();
-        let mut paths = BTreeSet::from([manifest, output]);
+        let inputs = decoded.as_ref().map_err(Clone::clone)?;
         let locator =
             |r: &originals::ReportInput| object!({"unit":r.unit, "path":r.path, "sha256":r.sha256});
-        for input in &inputs.reports {
-            let Some(reason) = report_error(
-                units.contains_key(&input.unit),
-                supplied.insert(input.unit.as_str()),
-                paths.insert(input.path.as_str()),
-                &input.sha256,
-                &input.runner_sha256,
-                &input.judge_sha256,
-            ) else {
-                continue;
-            };
-            rejected = Some(locator(input));
-            return Err(format!("{reason} in CI unit report: {}", input.unit));
-        }
+        let supplied = admit_inventory(&inputs.schema, &inputs.reports, manifest, output, units)
+            .map_err(|(index, reason)| {
+                let Some(index) = index else {
+                    return reason.to_owned();
+                };
+                let input = &inputs.reports[index];
+                rejected = Some(locator(input));
+                format!("{reason} in CI unit report: {}", input.unit)
+            })?;
         missing = missing_reports(&pending.iter().copied().collect::<Vec<_>>(), &supplied);
         let inspect = std::cell::RefCell::new(inspect);
         let (prefix, failure) = consume_inventory(&missing, || {
@@ -833,9 +1069,7 @@ pub fn inspect_collection(
         reports = prefix;
         if let Some(error) = failure {
             rejected = Some(locator(&inputs.reports[reports.len()]));
-            for input in &inputs.reports[..reports.len()] {
-                pending.remove(input.unit.as_str());
-            }
+            account_prefix(&mut pending, &inputs.reports[..reports.len()]);
             return Err(error);
         }
         Ok(())
