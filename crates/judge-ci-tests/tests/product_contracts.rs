@@ -304,8 +304,18 @@ mod publication {
     fn preparation_project_and_publication_failures_stop_before_later_effects() {
         let f = Fixture::new("failed");
         for (fault, expected, projects, binds) in [
-            ("prepare", "E_PLAN_BINDING", 0, 0),
-            ("projects", "unexpected operation or receipt", 1, 0),
+            (
+                "prepare",
+                "E_PLAN_IDENTITY: routes returned a different plan",
+                0,
+                0,
+            ),
+            (
+                "projects",
+                "E_PLAN_BINDING: unexpected operation or receipt build",
+                1,
+                0,
+            ),
             ("compact", "compact refused", 1, 1),
         ] {
             let (result, calls) = f.judge(&f.request, fault);
@@ -339,6 +349,14 @@ mod publication {
             let (result, _) = f.judge(&f.request, fault);
             assert_eq!(result["status"], "failed", "{result}");
             assert!(result.to_string().contains(expected), "{result}");
+            if fault == "reader-exit" {
+                let error = &result["evidence"]["diagnostic_errors"][0]["error"];
+                assert_eq!(error["code"], "E_GIT_FACTS");
+                assert_eq!(
+                    error["message"],
+                    "chrono-harness git-facts-v1 exit status: 9"
+                );
+            }
             assert_eq!(result["evidence"]["executed"].as_array().unwrap().len(), 2);
         }
         f.finish();
