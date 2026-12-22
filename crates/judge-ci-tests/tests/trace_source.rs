@@ -1,8 +1,187 @@
 #[path = "../../judge-ci/src/trace_source.rs"]
 mod trace_source;
 use serde_json::json;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use tracing_tunnel::{TracingEvent, TracingEventReceiver};
+
+#[derive(Clone, Default)]
+struct Pipe(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Pipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Pipe {
+    fn frames(&self) -> Vec<serde_json::Value> {
+        let data = self.0.lock().unwrap();
+        serde_json::Deserializer::from_slice(&data)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect()
+    }
+}
+
+#[test]
+fn diagnostics_relay_sink_io_and_stop_on_the_first_terminal_frame() {
+    use chrono_judge_ci::verified_collection::diagnostic_status::session;
+    let outbound = Pipe::default();
+    let sink = Pipe::default();
+    let mut errors = Vec::new();
+    let (work, status) = session(
+        outbound.clone(),
+        br#"{"write":"record"}
+"flush"
+"ready"
+{"finished":[]}
+"#
+        .as_slice(),
+        sink.clone(),
+        &mut errors,
+        || Ok(42),
+    );
+    assert_eq!((work, status), (Ok(42), Some(0)));
+    assert!(errors.is_empty());
+    assert_eq!(*sink.0.lock().unwrap(), b"record");
+    assert_eq!(
+        outbound.frames(),
+        [json!("ok"), json!("ok"), json!("finish")]
+    );
+
+    struct Broken;
+    impl Write for Broken {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("flush lost"))
+        }
+    }
+    let outbound = Pipe::default();
+    let (work, status) = session(
+        outbound.clone(),
+        br#""ready"
+{"write":"record"}
+"flush"
+{"finished":[{"error":{"message":"sink failed"}}]}
+"#
+        .as_slice(),
+        Broken,
+        &mut errors,
+        || {
+            tracing::info!("first");
+            tracing::warn!("must not send after terminal");
+            Err::<(), _>("work failed".into())
+        },
+    );
+    assert_eq!((work, status), (Err("work failed".into()), Some(2)));
+    assert_eq!(errors, [json!({"error":{"message":"sink failed"}})]);
+    let frames = outbound.frames();
+    assert_eq!(frames.len(), 3);
+    assert!(frames[0]["event"]["new_call_site"].is_object());
+    assert_eq!(frames[1]["error"]["kind"], "BrokenPipe");
+    assert_eq!(frames[2]["error"]["message"], "flush lost");
+}
+
+#[test]
+fn diagnostics_reject_wrong_phase_and_preserve_the_business_result() {
+    use chrono_judge_ci::verified_collection::diagnostic_status::session;
+    for (reply, expected) in [
+        (
+            b"\"accepted\"\n".as_slice(),
+            "missing diagnostics ready reply",
+        ),
+        (b"\"ready\"", "diagnostics closed stdout before its reply"),
+        (
+            b"{\"finished\":[{\"error\":{\"message\":\"rejected\"}}]}\n",
+            "rejected",
+        ),
+    ] {
+        let mut errors = Vec::new();
+        let (result, status) = session(
+            Pipe::default(),
+            reply,
+            io::sink(),
+            &mut errors,
+            || -> Result<(), String> { panic!("work before ready") },
+        );
+        assert_eq!(result.unwrap_err(), expected);
+        assert_eq!(status, (expected == "rejected").then_some(2));
+        assert_eq!(errors[0]["error"]["message"], expected);
+    }
+    for (reply, expected) in [
+        (
+            b"\"ready\"\n{\"finished\":[]}\n".as_slice(),
+            "missing tracing event acknowledgment",
+        ),
+        (
+            b"\"ready\"\n\"accepted\"\n\"accepted\"\n\"accepted\"\n",
+            "missing diagnostics terminal reply",
+        ),
+    ] {
+        let outbound = Pipe::default();
+        let mut errors = Vec::new();
+        let (result, status) = session(outbound.clone(), reply, io::sink(), &mut errors, || {
+            tracing::info!("one event");
+            Ok(29)
+        });
+        assert_eq!((result, status), (Ok(29), None));
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["error"]["code"], "E_LOG_PROTOCOL");
+        assert_eq!(errors[0]["error"]["message"], expected);
+        let frames = outbound.frames();
+        if expected.contains("terminal") {
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[2], "finish");
+        } else {
+            assert_eq!(frames.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn span_metadata_precedes_use_and_the_last_handle_closes_the_span() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let stream = sent.clone();
+    let source = trace_source::Source::new(move |event| stream.lock().unwrap().push(event));
+    tracing::subscriber::with_default(source, || {
+        let parent = tracing::info_span!("request", unit = tracing::field::Empty);
+        let clone = parent.clone();
+        clone.record("unit", "worker");
+        let child = tracing::info_span!("work");
+        child.follows_from(parent.id());
+        drop(parent);
+        let _entered = clone.enter();
+        for _ in 0..2 {
+            tracing::info!("activity");
+        }
+    });
+    let frames = std::mem::take(&mut *sent.lock().unwrap());
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| matches!(f, TracingEvent::NewCallSite { .. }))
+            .count(),
+        3
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| matches!(f, TracingEvent::NewEvent { .. }))
+            .count(),
+        2
+    );
+    let mut replay = receiver();
+    for frame in frames {
+        replay.try_receive(frame).unwrap();
+    }
+}
 
 #[test]
 fn successive_diagnostic_sessions_each_describe_replayed_project_metadata() {

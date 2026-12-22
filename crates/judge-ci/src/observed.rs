@@ -6,6 +6,15 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+/// Both launchers prefer the host file and consult PATH only on a miss.
+pub fn local_program<P,E,F:FnOnce()->Result<P,E>>(present:bool, local:P, lookup:F)
+    -> (out:Result<P,E>)
+    requires !present ==> lookup.requires(()),
+    ensures if present { out == Ok(local) } else { lookup.ensures((),out) },
+{
+    if present { Ok(local) } else { lookup() }
+}
+
 /// A data frame carries the permitted new stream length; a terminal carries its JSON length.
 pub const STDOUT_TAG: u8 = 79; // ASCII O
 pub const STDERR_TAG: u8 = 69; // ASCII E
@@ -115,7 +124,8 @@ pub struct CommandSpec {
 }
 #[cfg(not(verus_keep_ghost))]
 #[derive(Deserialize)]
-pub(crate) struct Observation {
+#[doc(hidden)]
+pub struct Observation {
     pub sha256: String,
     pub exit_code: i32,
     pub failure: Option<String>,
@@ -132,8 +142,9 @@ pub(crate) struct Observation {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f07316c2f64676c8297cb38c4b08438cd878da167636d027ce3b12524af5c2cc Decode native frames using observed_frame limits and validate the terminal bytes with observed_stream_matches.
-fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
+#[doc(hidden)]
+// verus-boundary 1e57563953143fd2bb663408a07f2200b31478e4895d6fe94ea78d1d3d43ad81 Decode native frames using observed_frame limits and validate the terminal bytes with observed_stream_matches.
+pub fn receive(mut input: impl Read, limit: usize) -> Result<Observation, String> {
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     loop {
@@ -246,11 +257,10 @@ pub(crate) fn run(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 53f40c8b2cfd010014d93c73658fd221503ceba1ab57cab45b8777de8acf3945 Resolve the on-disk local runner first, then consult the native executable search path.
+// verus-boundary 625e6f1c1360aa4be4d2076175ae10ea60331a5b1f31a6df02fbfb6d421241c4 Observe the host runner file and pass PATH lookup to local_program on a miss.
 pub(crate) fn installed(root: &Path) -> Result<PathBuf, String> {
     let local = root.join(".chrono-harness/bin/chrono-harness");
-    if local.is_file() {
-        return Ok(local);
-    }
-    crate::files::resolve_program(root, "chrono-harness", None)
+    local_program(local.is_file(), local, || {
+        crate::files::resolve_program(root, "chrono-harness", None)
+    })
 }

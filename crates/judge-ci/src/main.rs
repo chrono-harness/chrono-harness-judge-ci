@@ -40,6 +40,43 @@ pub fn request_bytes(bytes: Vec<u8>) -> (accepted: Result<Vec<u8>, &'static str>
     if bytes.len() > 1024 * 1024 { Err("request too large") } else { Ok(bytes) }
 }
 
+/// A detailed query keeps the original response. Only the default mode may compact it.
+pub fn query_payload<T,E,F:FnOnce(T)->Result<T,E>>(detailed:bool, response:T, compact:F)
+    -> (out:Result<T,E>)
+    requires !detailed ==> compact.requires((response,)),
+    ensures if detailed { out == Ok(response) } else { compact.ensures((response,),out) },
+{
+    if detailed { Ok(response) } else { compact(response) }
+}
+
+/// Dispatch only admitted input. Even a failed read keeps the selected diagnostic code.
+pub fn dispatch<W,Q:FnOnce(W,Vec<u8>,bool)->Result<(),String>,
+    J:FnOnce(W,Vec<u8>)->Result<u8,String>>(
+    mode:Command, input:Result<Vec<u8>,String>, output:W, query:Q, judge:J,
+) -> (out:(&'static str,Result<u8,String>))
+    requires forall|bytes:Vec<u8>,d:bool| input == Ok(bytes) && mode == Command::Requirements(d)
+        ==> query.requires((output,bytes,d)),
+        forall|bytes:Vec<u8>| input == Ok(bytes) && !(mode is Requirements)
+        ==> judge.requires((output,bytes)),
+    ensures out.0 == if mode is Requirements { "E_REQUIREMENTS" } else { "E_REQUEST" },
+        match input {
+            Err(e) => out.1 == Err(e),
+            Ok(bytes) => match mode {
+                Command::Requirements(d) => exists|reply:Result<(),String>|
+                    #[trigger] query.ensures((output,bytes,d),reply) &&
+                    out.1 == match reply { Ok(()) => Ok(0u8), Err(e) => Err(e) },
+                _ => judge.ensures((output,bytes),out.1),
+            },
+        },
+{
+    match mode {
+        Command::Requirements(d) => ("E_REQUIREMENTS",match input {
+            Err(e) => Err(e),
+            Ok(bytes) => match query(output,bytes,d) { Ok(()) => Ok(0), Err(e) => Err(e) },
+        }),
+        _ => ("E_REQUEST",match input { Err(e) => Err(e), Ok(bytes) => judge(output,bytes) }),
+    }
+}
 
 pub fn finish<E, F>(result: Result<u8, E>, diagnostic: F) -> (exit: u8)
     where F: FnOnce(E) -> bool,
@@ -89,60 +126,46 @@ pub fn help_text(mode: &Command) -> Option<&'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9f4a7e4ad296184e8579bd67aeb1f7f899be2fcaaf2e492acbb650b569cdfc6a Read stdin, invoke the classified request, and flush stdout before finish returns the response_exit code.
-fn run() -> u8 {
-    let mode = invocation(&std::env::args_os().skip(1).collect::<Vec<_>>());
+// verus-boundary dd65fa6568bc7a5859746857dbf0a5210d52cd12173154eed53106535f5b2879 Supply native streams to dispatch and query_payload, flush the response and route failures through finish.
+pub(crate) fn run<W: Write, E: Write>(
+    args: &[std::ffi::OsString],
+    input: impl Read,
+    output: impl FnOnce() -> W,
+    errors: impl FnOnce() -> E,
+) -> u8 {
+    let mode = invocation(args);
     if let Some(text) = help_text(&mode) {
-        return finish(
-            std::io::stdout()
-                .lock()
-                .write_all(text.as_bytes())
-                .map(|_| 0),
-            |error| {
-                write_diagnostic(
-                    &mut std::io::stderr().lock(),
-                    "E_OUTPUT",
-                    &error.to_string(),
-                )
-            },
-        );
+        return finish(output().write_all(text.as_bytes()).map(|_| 0), |error| {
+            write_diagnostic(&mut errors(), "E_OUTPUT", &error.to_string())
+        });
     }
     if matches!(mode, Command::Version) {
         return finish(
-            writeln!(
-                std::io::stdout().lock(),
-                "chrono-judge-ci {}",
-                env!("CARGO_PKG_VERSION")
-            )
-            .map(|_| 0),
-            |error| {
-                write_diagnostic(
-                    &mut std::io::stderr().lock(),
-                    "E_OUTPUT",
-                    &error.to_string(),
-                )
-            },
+            writeln!(output(), "chrono-judge-ci {}", env!("CARGO_PKG_VERSION")).map(|_| 0),
+            |error| write_diagnostic(&mut errors(), "E_OUTPUT", &error.to_string()),
         );
     }
     let mut bytes = Vec::new();
-    let input = std::io::stdin()
+    let input = input
         .take(1024 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())
         .and_then(|_| request_bytes(bytes).map_err(str::to_owned));
-    let query = matches!(mode, Command::Requirements(_));
-    let stdout = std::io::stdout();
-    let mut output = std::io::BufWriter::new(stdout.lock());
-    let result = input.and_then(|bytes| {
-        if let Command::Requirements(detailed) = mode {
+    let mut output = std::io::BufWriter::new(output());
+    let (code, result) = dispatch(
+        mode,
+        input,
+        &mut output,
+        |output, bytes, detailed| {
             let root = std::env::current_dir().map_err(|e| e.to_string())?;
-            let mut response = chrono_judge_ci::requirements::query(&root, &bytes)?;
-            if !detailed {
+            let response = chrono_judge_ci::requirements::query(&root, &bytes)?;
+            let response = query_payload(detailed, response, |mut response| {
                 chrono_judge_ci::originals::compact_requirements(&mut response)?;
-            }
-            write_response(&mut output, &response)?;
-            Ok(0)
-        } else {
+                Ok::<_, String>(response)
+            })?;
+            write_response(output, &response)
+        },
+        |output, bytes| {
             let request = chrono_judge_ci::codec::decode::<chrono_judge_ci::wire::Request>(&bytes)?;
             let response = chrono_judge_ci::judge(&request);
             let exit = response_exit(response.status);
@@ -156,18 +179,20 @@ fn run() -> u8 {
                 .and_then(|()| output.flush())
                 .map_err(|e| e.to_string())?;
             Ok(exit)
-        }
-    });
+        },
+    );
     finish(result, |e| {
-        let code = if query { "E_REQUIREMENTS" } else { "E_REQUEST" };
         tracing::error!(event_id="cli.diagnostic", message=%format!("{code}: {e}"));
-        write_diagnostic(&mut std::io::stderr().lock(), code, &e)
+        write_diagnostic(&mut errors(), code, &e)
     })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2f4251454238adf2b14bfcfa8a150e3d72550eecd36852c08d9746ed4e8f0fa1 Serialize the reply through Serde and flush the provided output stream.
-fn write_response(output: &mut impl Write, response: &impl serde::Serialize) -> Result<(), String> {
+// verus-boundary 739ff60b4cd0cd93c8bb0d51085e8a370902591a2ae60817afa0ca91ecf92e48 Serialize the reply through Serde and flush the provided output stream.
+pub(crate) fn write_response(
+    output: &mut impl Write,
+    response: &impl serde::Serialize,
+) -> Result<(), String> {
     serde_json::to_writer(&mut *output, response).map_err(|e| e.to_string())?;
     output
         .write_all(b"\n")
@@ -176,7 +201,14 @@ fn write_response(output: &mut impl Write, response: &impl serde::Serialize) -> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d552b0393522347c951716e2ed2a728d7e5f17778741c7f2970b537d40583a3c Return the native exit code from the tracing-enabled CLI launcher.
+// verus-boundary d1593e21b7c9b60ef48401e47364e1c3bd11d6fba29d05f6900814e94c65948a Return the native exit code from the tracing-enabled CLI launcher.
 fn main() -> std::process::ExitCode {
-    std::process::ExitCode::from(chrono_judge_ci::cli(run))
+    std::process::ExitCode::from(chrono_judge_ci::cli(|| {
+        run(
+            &std::env::args_os().skip(1).collect::<Vec<_>>(),
+            std::io::stdin(),
+            || std::io::stdout().lock(),
+            || std::io::stderr().lock(),
+        )
+    }))
 }
