@@ -117,12 +117,14 @@
         "crates/judge-ci-tests/tests/../../judge-ci/src/trace_source.rs",
         "crates/judge-ci-tests/tests/support/expect.rs",
         "crates/judge-ci-tests/tests/requirements.rs",
+        "crates/judge-ci-tests/tests/support/receipt_host.rs",
+        "crates/judge-ci-tests/tests/product_contracts.rs",
         "crates/judge-ci-tests/tests/impact_query.rs",
         "crates/judge-ci-tests/tests/trace_source.rs"
       ],
       "line": 47,
       "signal_line": 48,
-      "signal_command": "chrono-host-bootstrap check-compiler-sources proof \".chrono-harness/state/admission-proofs/$collection_tests_operation.rlib\" \"$tests/verified_collection.rs\" \"$include/verified_collection.rs\" \"$include/verified_text.rs\" \"$include/main.rs\" \"$include/result_types.rs\" \"$include/project_execution.rs\" \"$include/files.rs\" \"$include/source_binding.rs\" \"$include/route_wire.rs\" \"$include/collect.rs\" \"$include/units.rs\" \"$include/observed.rs\" \"$include/impact_query.rs\" \"$include/project_pairs.rs\" \"$include/originals.rs\" \"$include/requirements.rs\" \"$include/full_registration.rs\" \"$include/route_query.rs\" \"$include/codec.rs\" \"$include/diagnostic_session.rs\" \"$include/scheduling_git.rs\" \"$include/runtime_session/originals.rs\" \"$include/runtime_session.rs\" \"$include/storage.rs\" \"$include/lib.rs\" \"$include/wire.rs\" \"$include/source_observations.rs\" \"$include/trace_source.rs\" \"$tests/support/expect.rs\" \"$tests/requirements.rs\" \"$tests/impact_query.rs\" \"$tests/trace_source.rs\""
+      "signal_command": "chrono-host-bootstrap check-compiler-sources proof \".chrono-harness/state/admission-proofs/$collection_tests_operation.rlib\" \"$tests/verified_collection.rs\" \"$include/verified_collection.rs\" \"$include/verified_text.rs\" \"$include/main.rs\" \"$include/result_types.rs\" \"$include/project_execution.rs\" \"$include/files.rs\" \"$include/source_binding.rs\" \"$include/route_wire.rs\" \"$include/collect.rs\" \"$include/units.rs\" \"$include/observed.rs\" \"$include/impact_query.rs\" \"$include/project_pairs.rs\" \"$include/originals.rs\" \"$include/requirements.rs\" \"$include/full_registration.rs\" \"$include/route_query.rs\" \"$include/codec.rs\" \"$include/diagnostic_session.rs\" \"$include/scheduling_git.rs\" \"$include/runtime_session/originals.rs\" \"$include/runtime_session.rs\" \"$include/storage.rs\" \"$include/lib.rs\" \"$include/wire.rs\" \"$include/source_observations.rs\" \"$include/trace_source.rs\" \"$tests/support/expect.rs\" \"$tests/requirements.rs\" \"$tests/support/receipt_host.rs\" \"$tests/product_contracts.rs\" \"$tests/impact_query.rs\" \"$tests/trace_source.rs\""
     },
     {
       "artifact": ".chrono-harness/state/admission-proofs/verify.ci-preparation.rlib",
