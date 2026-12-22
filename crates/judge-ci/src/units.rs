@@ -354,7 +354,7 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
 
 /// A report change affects all producers. A membership edit affects the moved tests.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ea6a22c35357c1e091c4672cf9c8d95b8c3d82a5d9a5ed01360633af690b209c Enumerate the union of registered test sets and call assignment_affected on each test.
+// verus-boundary 145e70e436e7812d924ea70f97e45f901a04cd41b4439276d4a59e22ed89f1a5 Project the two native membership sets and report equality for assignment_affected. Deduplicate the selected_keys result.
 pub fn changed_assignments<'a>(
     before: Option<&'a Unit>,
     after: Option<&'a Unit>,
@@ -362,10 +362,25 @@ pub fn changed_assignments<'a>(
     let old: BTreeSet<_> = before.into_iter().flat_map(|unit| &unit.tests).collect();
     let new: BTreeSet<_> = after.into_iter().flat_map(|unit| &unit.tests).collect();
     let same_report = before.map(|unit| &unit.report_path) == after.map(|unit| &unit.report_path);
-    old.union(&new)
-        .copied()
-        .filter(|test| assignment_affected(old.contains(test), new.contains(test), same_report))
-        .collect()
+    let before = old
+        .iter()
+        .map(|&test| {
+            (
+                test,
+                assignment_affected(true, new.contains(test), same_report),
+            )
+        })
+        .collect::<Vec<_>>();
+    let after = new
+        .iter()
+        .map(|&test| {
+            (
+                test,
+                assignment_affected(old.contains(test), true, same_report),
+            )
+        })
+        .collect::<Vec<_>>();
+    selected_keys(&before, &after).into_iter().collect()
 }
 
 #[cfg(not(verus_keep_ghost))]
