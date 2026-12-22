@@ -492,6 +492,19 @@ mod publication {
         assert_eq!(failure["unverified_units"], json!(["runner"]));
         assert_eq!(failure["rejected_report"]["unit"], "runner");
         assert_eq!(count(&calls, "expand-record"), 2);
+        let startup = ".chrono-harness/ci/bootstrap-shared.json";
+        f.data["startup"][startup]["profiles"]["core"]["build"] = json!(false);
+        let (failed, calls) = f.judge(&f.request, "");
+        assert_eq!(failed["status"], "failed");
+        assert!(
+            failed["results"]
+                .to_string()
+                .contains("unit startup invocation/profile mismatch"),
+            "{failed}"
+        );
+        assert_eq!(count(&calls, "source-plan-v1"), 0);
+        assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        f.data["startup"][startup]["profiles"]["core"]["build"] = json!(true);
         for (tests, expected) in [
             (json!([]), "missing current unit check"),
             (

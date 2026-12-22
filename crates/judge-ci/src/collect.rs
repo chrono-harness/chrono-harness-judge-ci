@@ -232,6 +232,66 @@ pub fn same_execution_plan<A: FnOnce() -> bool, B: FnOnce() -> bool>(scheduling:
     scheduling && selected() && ordered()
 }
 
+type Literal<'a> = (&'a String,Option<&'a str>);
+
+spec fn literal_holds(actual:Map<Seq<char>,Seq<char>>,row:Literal) -> bool {
+    row.1 matches Some(value) && actual.contains_pair(row.0@,value@)
+}
+
+fn literals_match(actual:&std::collections::BTreeMap<String,String>,expected:&[Literal]) -> (ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(actual),
+    ensures ok == (forall|i:int| 0 <= i < expected.len() ==> literal_holds(actual.deep_view(),expected@[i])),
+{
+    for i in 0..expected.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(actual),
+            forall|j:int| 0 <= j < i ==> literal_holds(actual.deep_view(),expected@[j]),
+    {
+        let (key,wanted)=expected[i];
+        let valid = match (actual.get(key),wanted) {
+            (Some(value),Some(target)) => equal_text(value,target),
+            _ => false,
+        };
+        assert(valid == literal_holds(actual.deep_view(),expected@[i as int]));
+        if !valid {return false;}
+    }
+    true
+}
+
+/// Only an explicit array constrains inherited keys. Literal keys remain allowed.
+fn permitted_keys(actual:&[&str], inherited:Option<&BTreeSet<&str>>, literals:&BTreeSet<&str>) -> (ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_set_inv(literals),
+        inherited matches Some(keys) ==> vstd::std_specs::btree::btree_set_inv(keys),
+    ensures ok == match inherited {
+        None => true,
+        Some(keys) => forall|i:int| 0 <= i < actual.len() ==>
+            keys.deep_view().contains(actual@[i]@) || literals.deep_view().contains(actual@[i]@),
+    },
+{
+    let Some(keys)=inherited else {return true;};
+    for i in 0..actual.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            inherited == Some(keys),
+            vstd::std_specs::btree::btree_set_inv(literals),vstd::std_specs::btree::btree_set_inv(keys),
+            forall|j:int| 0 <= j < i ==> keys.deep_view().contains(actual@[j]@) || literals.deep_view().contains(actual@[j]@),
+    {
+        let key=actual[i];
+        let allowed=keys.contains(&key) || literals.contains(&key);
+        assert(allowed == (keys.deep_view().contains(actual@[i as int]@) || literals.deep_view().contains(actual@[i as int]@))) by {
+            broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+            reveal(vstd::laws_cmp::obeys_cmp_ord);
+        }
+        if !allowed {
+            assert(!keys.deep_view().contains(actual@[i as int]@));
+            assert(!literals.deep_view().contains(actual@[i as int]@));
+            return false;
+        }
+    }
+    true
+}
+
 pub fn environment_valid<F: FnOnce() -> bool>(literals: bool, allowed: F) -> (ok: Result<(), &'static str>)
     requires literals ==> allowed.requires(()),
     ensures if !literals { ok == Err("unit environment differs from registered literal values") }
@@ -1775,7 +1835,7 @@ pub fn decode_unit_input(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e9d584643e2ed8f9cbad059e375fb6919e964c0da8b09f2a9dda0aaf61ba8886 Obtain literal and inherited keys from native JSON maps for environment_valid.
+// verus-boundary 4d6ca15c9acdc5b2d66ef69d22f92a730854d4cc24ec1fc1a44e776e0793b6ab Project literal, inherited and execution keys from JSON and the supplied map for literals_match, permitted_keys and environment_valid.
 pub fn check_environment(
     environment_policy: &Value,
     environment: &BTreeMap<String, String>,
@@ -1783,23 +1843,20 @@ pub fn check_environment(
     let literals = environment_policy["values"]
         .as_object()
         .ok_or("environment literals missing")?;
-    environment_valid(
-        literals
-            .iter()
-            .all(|(key, value)| environment.get(key).map(|s| object!(s)).as_ref() == Some(value)),
-        || {
-            environment_policy["inherit"]
-                .as_array()
-                .is_none_or(|inherit| {
-                    let allowed: BTreeSet<_> = inherit
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .chain(literals.keys().map(String::as_str))
-                        .collect();
-                    environment.keys().all(|key| allowed.contains(key.as_str()))
-                })
-        },
-    )
+    let expected = literals
+        .iter()
+        .map(|(key, value)| (key, value.as_str()))
+        .collect::<Vec<_>>();
+    environment_valid(literals_match(environment, &expected), || {
+        let inherited = environment_policy["inherit"]
+            .as_array()
+            .map(|items| items.iter().filter_map(Value::as_str).collect());
+        permitted_keys(
+            &environment.keys().map(String::as_str).collect::<Vec<_>>(),
+            inherited.as_ref(),
+            &literals.keys().map(String::as_str).collect(),
+        )
+    })
     .map_err(String::from)
 }
 

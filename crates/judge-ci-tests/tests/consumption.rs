@@ -129,6 +129,108 @@ fn startup_commands_preserve_registered_arguments() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn startup_profiles_and_evidence_are_bound_to_the_current_consumer() {
+    let reject = |s: &Endpoint, expected: &str| {
+        let error =
+            consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err();
+        assert_eq!(error, format!("E_CONSUMPTION: runner-startup: {expected}"));
+    };
+    let mismatch = "unit startup invocation/profile mismatch";
+    let mut s = host();
+    s.documents.get_mut(STARTUP).unwrap()["consumers"]["unit_runner"] = json!(["cache"]);
+    s.documents.get_mut(CACHE).unwrap()["schema"] = Value::Null;
+    reject(&s, mismatch);
+    for build in [json!(false), json!("true"), Value::Null] {
+        let mut s = host();
+        s.documents.get_mut(STARTUP).unwrap()["profiles"]["core"]["build"] = build;
+        reject(&s, mismatch);
+    }
+    let mut s = host();
+    s.config["canonical_check"]["profile"] = json!("unrelated");
+    s.documents.get_mut(CHECK).unwrap()["policy"]["units"]["runner"]["tests"] = json!([]);
+    reject(&s, "current check profile mismatch");
+    let test = "test:host-bootstrap-native-tests";
+    for owners in [
+        vec![],
+        vec!["project:other"],
+        vec!["project:host-bootstrap-native-tests"; 2],
+    ] {
+        let mut s = host();
+        s.startup.as_mut().unwrap().owners.as_mut().unwrap().insert(
+            test.to_owned(),
+            owners.into_iter().map(str::to_owned).collect(),
+        );
+        reject(
+            &s,
+            "missing/misbound required consumption evidence operation/plan/output declaration",
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn installation_rejects_collisions_before_producers_and_data_before_missing_roles() {
+    let check =
+        |s: &Endpoint| consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new());
+    let reject = |s: &Endpoint, expected: &str| {
+        assert_eq!(
+            check(s).unwrap_err(),
+            format!("E_CONSUMPTION: runner-startup: {expected}")
+        );
+    };
+    for field in ["source", "destination"] {
+        let mut s = host();
+        let core = s.documents.get_mut(CORE).unwrap();
+        core["operations"].as_array_mut().unwrap().remove(0);
+        core["install"][4][field] = core["install"][0][field].clone();
+        reject(&s, "ambiguous installed output");
+    }
+    let mut s = host();
+    let data = &mut s.adoption.as_mut().unwrap()["shared_startup"][0]["data_outputs"];
+    data[".chrono-harness/bin/extra.zip"] = data[".chrono-harness/bin/verus.zip"].clone();
+    s.documents.get_mut(CORE).unwrap()["install"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"source":"source/extra.zip","destination":".chrono-harness/bin/extra.zip"}));
+    // Declaration keys sort in the opposite order from the installation.
+    assert_eq!(check(&s).unwrap().checked, paths(&["runner-startup"]));
+    let rows = s.documents.get_mut(CORE).unwrap()["install"]
+        .as_array_mut()
+        .unwrap();
+    rows.pop();
+    rows.remove(2);
+    reject(&s, "declared data output is not installed");
+    for (missing, expected) in [
+        (
+            &[2, 1][..],
+            "missing installed current tool .chrono-harness/bin/chrono-ci",
+        ),
+        (
+            &[1][..],
+            "missing installed current tool .chrono-harness/bin/chrono-judge-ci",
+        ),
+        (&[3][..], "missing installed canonical participation tool"),
+    ] {
+        let mut s = host();
+        let rows = s.documents.get_mut(CORE).unwrap()["install"]
+            .as_array_mut()
+            .unwrap();
+        for &index in missing {
+            rows.remove(index);
+        }
+        reject(&s, expected);
+    }
+    let mut s = host();
+    s.documents.get_mut(CORE).unwrap()["install"]
+        .as_array_mut()
+        .unwrap()
+        .remove(1);
+    s.documents.get_mut(CHECK).unwrap()["judge"]["program"] = Value::Null;
+    reject(&s, "expected nonempty string");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn startup_data_requires_installed_output_and_selected_producer_and_consumer() {
     for defect in [
         "uninstalled",

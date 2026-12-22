@@ -760,7 +760,7 @@ fn read_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f19a70ea3da8f9a106df5d5c0b923d0e415f2054de11975560275dd511c93bcb Enumerate both endpoint registries and native edge differences for endpoint_change, carry_owners and seed_edge.
+// verus-boundary 715709972e053bab714e776cfb0eb97702d0021ef5d528bc33657def6f51c5a0 Enumerate endpoint changes, resolve owner nodes and store reasons using seed_projects, operation_delta and seed_edge.
 fn seed_changes(
     old: &Snapshot,
     new: &Snapshot,
@@ -769,37 +769,36 @@ fn seed_changes(
 ) {
     // Adopting a new document contract affects every declared owner, even
     // when legacy rows already contain the newly meaningful metadata.
-    if old.registry["schema_version"] != new.registry["schema_version"] {
-        seeds.extend(
-            old.owner_nodes
-                .values()
-                .chain(new.owner_nodes.values())
-                .cloned(),
-        );
-    }
     let projects = changed(&old.projects, &new.projects);
     let keys = projects.iter().collect::<Vec<_>>();
-    for snapshot in [old, new] {
-        carry_owners(seeds, &keys, &snapshot.owner_nodes);
-    }
+    seed_projects(
+        seeds,
+        old.registry["schema_version"].as_u64(),
+        new.registry["schema_version"].as_u64(),
+        &keys,
+        &old.owner_nodes,
+        &new.owner_nodes,
+        || old.owner_nodes.values().collect(),
+        || new.owner_nodes.values().collect(),
+    );
     for test in changed(&old.execute, &new.execute) {
         extras
             .entry(test)
             .or_default()
             .insert("changed test action binding".into());
     }
-    for op in changed(&old.operations, &new.operations) {
-        for s in [old, new] {
-            if let Some((owner, _, _, _)) = s.operations.get(&op) {
-                seeds.insert(s.owner_nodes[owner].clone());
-            }
-            for (test, ops) in &s.policy.bindings {
-                if ops.contains(&op) {
-                    extras
-                        .entry(test.clone())
-                        .or_default()
-                        .insert(format!("changed operation: {op}"));
-                }
+    let changed_ops = changed(&old.operations, &new.operations);
+    if !changed_ops.is_empty() {
+        let before = old.policy.bindings.iter().collect::<Vec<_>>();
+        let after = new.policy.bindings.iter().collect::<Vec<_>>();
+        for op in changed_ops {
+            let owners =
+                [old, new].map(|s| s.operations.get(&op).map(|row| &s.owner_nodes[&row.0]));
+            for test in operation_delta(seeds, &op, owners, &before, &after) {
+                extras
+                    .entry(test.clone())
+                    .or_default()
+                    .insert(format!("changed operation: {op}"));
             }
         }
     }
@@ -1996,7 +1995,7 @@ struct TestRetirement {
 
 #[cfg(not(verus_keep_ghost))]
 #[doc(hidden)]
-// verus-boundary 643dd9a485176eaad964f7d5ae16227fc1ff9f98a67f9fa9b574f0d33a5fa7c8 Read inherited OS variables and overlay the registered and local JSON environment maps in declaration order.
+// verus-boundary 3a2f529cb5caddc0de1602149ee70bd0fd3255a02ef5b8fdd7363170c46a8f18 Read OS values and decode policy layers. Supply empty literals to effective_environment and serialize its result.
 pub fn registered_environment(
     cfg: &Value,
     p: &Policy,
@@ -2012,19 +2011,20 @@ pub fn registered_environment(
             environment.insert(key.to_owned(), value);
         }
     }
-    for (key, value) in policy["values"]
+    let registered = policy["values"]
         .as_object()
         .ok_or("environment values missing")?
-    {
-        environment.insert(
-            key.clone(),
-            value.as_str().ok_or("environment value")?.into(),
-        );
-    }
-    for (key, value) in &p.environment {
-        environment.insert(key.clone(), value.clone());
-        policy["values"][key] = object!(value);
-    }
+        .iter()
+        .map(|(key, value)| value.as_str().map(|s| (key, s)).ok_or("environment value"))
+        .collect::<Result<Vec<_>, _>>()?;
+    let local = p
+        .environment
+        .iter()
+        .map(|(key, value)| (key, value.as_str()))
+        .collect::<Vec<_>>();
+    let mut literals = BTreeMap::new();
+    effective_environment(&mut environment, &mut literals, &registered, &local);
+    policy["values"] = object!(literals);
     Ok((environment, policy))
 }
 
@@ -3308,6 +3308,147 @@ pub fn carry_owners(affected:&mut std::collections::BTreeSet<String>, keys:&[&St
         if let Some(owner) = owners.get(keys[i]) { affected.insert(owner.clone()); }
         i += 1;
     }
+}
+
+/// Re-read all owner nodes only on schema adoption. Otherwise seed each
+/// changed project with the names by which either endpoint knows it.
+fn seed_projects<'a,F:FnOnce()->Vec<&'a String>,G:FnOnce()->Vec<&'a String>>(
+    seeds:&mut std::collections::BTreeSet<String>, before:Option<u64>, after:Option<u64>,
+    keys:&[&String], old_names:&std::collections::BTreeMap<String,String>,
+    new_names:&std::collections::BTreeMap<String,String>, all_old:F, all_new:G)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(seeds)),
+        vstd::std_specs::btree::btree_map_inv(old_names),vstd::std_specs::btree::btree_map_inv(new_names),
+        before != after ==> all_old.requires(()) && all_new.requires(()),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        if before != after {
+            exists|a:Vec<&String>,b:Vec<&String>| all_old.ensures((),a) && all_new.ensures((),b) &&
+                forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+                    old(seeds).deep_view().contains(n) ||
+                    (exists|i:int| 0 <= i < a.len() && a@[i]@ == n) ||
+                    (exists|i:int| 0 <= i < b.len() && b@[i]@ == n)
+        } else {
+            forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+                old(seeds).deep_view().contains(n) ||
+                (exists|i:int| 0 <= i < keys.len() && old_names.deep_view().contains_pair(keys@[i]@,n)) ||
+                (exists|i:int| 0 <= i < keys.len() && new_names.deep_view().contains_pair(keys@[i]@,n))
+        },
+{
+    if before != after {
+        let a = all_old();
+        let b = all_new();
+        include_nodes(seeds,&a);
+        include_nodes(seeds,&b);
+    } else {
+        carry_owners(seeds,keys,old_names);
+        carry_owners(seeds,keys,new_names);
+    }
+}
+
+type TestOps<'a> = (&'a String,&'a Vec<String>);
+
+spec fn consumes(row:TestOps, op:&str) -> bool {
+    exists|i:int| 0 <= i < row.1.len() && (#[trigger] row.1@[i])@ == op@
+}
+
+fn consumes_operation(row:TestOps, op:&str) -> (yes:bool)
+    ensures yes == consumes(row,op),
+{
+    for i in 0..row.1.len()
+        invariant forall|j:int| 0 <= j < i ==> (#[trigger] row.1@[j])@ != op@,
+    {
+        if row.1[i].as_str() == op { return true; }
+    }
+    false
+}
+
+spec fn consumers<'a>(rows:Seq<TestOps<'a>>,op:&str) -> Seq<&'a String> {
+    rows.filter(|row:TestOps| consumes(row,op)).map_values(|row:TestOps| row.0)
+}
+
+fn append_consumers<'a>(out:&mut Vec<&'a String>, op:&str, rows:&[TestOps<'a>])
+    ensures final(out)@ == old(out)@ + consumers(rows@,op),
+{
+    let ghost uses = |row:TestOps| consumes(row,op);
+    for i in 0..rows.len()
+        invariant uses == (|row:TestOps| consumes(row,op)),
+            out@ == old(out)@ + consumers(rows@.take(i as int),op),
+    {
+        let row=rows[i];
+        proof {
+            assert(rows@.take(i+1) =~= rows@.take(i as int).push(row));
+            rows@.take(i as int).lemma_filter_push(row,uses);
+        }
+        if consumes_operation(row,op) { out.push(row.0); }
+        assert(out@ =~= old(out)@ + consumers(rows@.take(i+1),op));
+    }
+    assert(rows@.take(rows.len() as int) =~= rows@);
+}
+
+/// Both endpoints contribute, including consumers that lost their binding.
+fn operation_delta<'a>(seeds:&mut std::collections::BTreeSet<String>,op:&str,
+    owners:[Option<&String>;2],before:&[TestOps<'a>],after:&[TestOps<'a>])
+    -> (tests:Vec<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(seeds)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        tests@ == consumers(before@,op) + consumers(after@,op),
+        forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+            old(seeds).deep_view().contains(n) ||
+            (owners@[0] matches Some(a) && a@ == n) || (owners@[1] matches Some(b) && b@ == n),
+{
+    if let Some(a)=owners[0] { seeds.insert(a.clone()); }
+    if let Some(b)=owners[1] { seeds.insert(b.clone()); }
+    let mut tests=Vec::new();
+    append_consumers(&mut tests,op,before);
+    append_consumers(&mut tests,op,after);
+    assert(tests@ =~= consumers(before@,op) + consumers(after@,op));
+    tests
+}
+
+type Variable<'a> = (&'a String,&'a str);
+type Environment = std::collections::BTreeMap<String,String>;
+
+spec fn overlay(base:Map<Seq<char>,Seq<char>>,rows:Seq<Variable>) -> Map<Seq<char>,Seq<char>>
+    decreases rows.len(),
+{
+    if rows.len() == 0 { base }
+    else { overlay(base,rows.drop_last()).insert(rows.last().0@,rows.last().1@) }
+}
+
+fn write_layer(env:&mut Environment,literals:&mut Environment,rows:&[Variable])
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(env)),vstd::std_specs::btree::btree_map_inv(old(literals)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(env)),vstd::std_specs::btree::btree_map_inv(final(literals)),
+        final(env).deep_view() == overlay(old(env).deep_view(),rows@),
+        final(literals).deep_view() == overlay(old(literals).deep_view(),rows@),
+{
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(env),vstd::std_specs::btree::btree_map_inv(literals),
+            env.deep_view() == overlay(old(env).deep_view(),rows@.take(i as int)),
+            literals.deep_view() == overlay(old(literals).deep_view(),rows@.take(i as int)),
+    {
+        let (key,value)=rows[i];
+        env.insert(key.clone(),value.to_string());
+        literals.insert(key.clone(),value.to_string());
+        assert(rows@.take(i+1).drop_last() =~= rows@.take(i as int));
+        assert(rows@.take(i+1).last() == rows@[i as int]);
+    }
+    assert(rows@.take(rows.len() as int) =~= rows@);
+}
+
+/// Inherited inputs remain execution-only. Both maps apply registered values
+/// first, then the local policy, so collection checks the actual final literals.
+fn effective_environment(env:&mut Environment,literals:&mut Environment,registered:&[Variable],local:&[Variable])
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(env)),vstd::std_specs::btree::btree_map_inv(old(literals)),
+        old(literals).deep_view() == Map::empty(),
+    ensures final(env).deep_view() == overlay(overlay(old(env).deep_view(),registered@),local@),
+        final(literals).deep_view() == overlay(overlay(Map::empty(),registered@),local@),
+{
+    write_layer(env,literals,registered);
+    write_layer(env,literals,local);
 }
 
 pub fn closure_record<T,F:FnOnce()->T>(replay:bool, full:Option<T>, reachable:F)

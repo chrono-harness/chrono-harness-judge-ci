@@ -333,7 +333,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary fd3d30ec5dfb693a5c3a557c58cc6eb11bceeb5fe10918a282adc22b469033ff Project commands, claims by operation and installed paths for producer_count, installed_tool and canonical_runner. Use current_unit_tests before evidence_binding.
+// verus-boundary eea57fe821f552b454892563339493f2f752c68a8cff1b22fb7f19b78d272e18 Decode startup documents and commands. Use verification_profile, record_install, same_names and require_installed before canonical_runner, current_unit_tests and evidence_binding.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -382,8 +382,10 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     };
     let produce = command(&c.producer)?;
     let install = command(&c.caller)?;
-    if produce != argv(&units["job_gating"]["detector"]["bootstrap"])?
-        || install != argv(&consumer["install"])?
+    if !exact_args(
+        &produce,
+        &argv(&units["job_gating"]["detector"]["bootstrap"])?,
+    ) || !exact_args(&install, &argv(&consumer["install"])?)
     {
         return Err("producer/caller invocation mismatch".into());
     }
@@ -399,14 +401,15 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let mut verify = argv(&units["units"][unit]["bootstrap"])?;
     if let Some(p) = &c.preparation {
         let config = s.document(&p.config)?;
+        let preparation_ops = config["operations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
         for output in c.data_outputs.values() {
             method(&output.consumer)?;
-            if !config["operations"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|op| op == &output.consumer)
-            {
+            if !has_name(&preparation_ops, &output.consumer) {
                 return Err("data output consumer is not a preparation operation".into());
             }
         }
@@ -420,7 +423,7 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         let [tool] = tools.as_slice() else {
             return Err("missing/ambiguous preparation tool".into());
         };
-        if command(&p.operation)? != verify {
+        if !exact_args(&command(&p.operation)?, &verify) {
             return Err("unit preparation invocation mismatch".into());
         }
         let prerequisites = argv(&config["prerequisites"])?;
@@ -444,15 +447,29 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         }
         verify = verification;
     }
-    if !verification_command(&produce, &verify)
-        || !profiles.iter().any(|p| p == &verify[5])
-        || startup["profiles"][&verify[5]]["build"] != true
-    {
+    let declared = profiles
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !verification_profile(&produce, &verify, &declared, |id| {
+        startup["profiles"][id]["build"].as_bool()
+    }) {
         return Err("unit startup invocation/profile mismatch".into());
     }
     let mut installed = BTreeSet::new();
     let mut sources = BTreeSet::new();
     let mut data_outputs = BTreeSet::new();
+    let roles = [
+        units["collection"]["generator"].as_str(),
+        check["judge"]["program"].as_str(),
+        units["persistent_cache"]["program"].as_str(),
+    ];
+    let tool_paths = s.config["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["program"].as_str())
+        .collect::<Vec<_>>();
     for profile in profiles {
         let name = nonempty(profile)?;
         let path = nonempty(&startup["profiles"][name]["config"])?;
@@ -465,9 +482,11 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
             .filter(|v| !v.is_empty())
             .ok_or("missing producing operations")?;
         let mut claims = Vec::with_capacity(operations.len());
+        let mut producers = Vec::with_capacity(operations.len());
         for operation in operations {
             let id = nonempty(operation)?;
             method(id)?;
+            producers.push(id);
             let outputs = &s.filemap["execution_scheduling"]["claims"][id]["outputs"];
             claims.push(
                 outputs
@@ -488,63 +507,47 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
             let destination = nonempty(&output["destination"])?;
             relative_path(source)?;
             relative_path(destination)?;
-            if !unique_output(
-                installed.insert(destination.to_owned()),
-                sources.insert(source.to_owned()),
-            ) {
-                return Err("ambiguous installed output".into());
-            }
-            if let Some(data) = c.data_outputs.get(destination) {
-                if !operations.iter().any(|op| op == &data.producer) {
-                    return Err(format!(
-                        "data output {destination} lacks its declared producer operation"
-                    ));
-                }
-                data_outputs.insert(destination.to_owned());
-                continue;
-            }
-            installed_tool(
-                producer_count(&claims, source.as_bytes()),
-                || {
-                    [
-                        &s.config["runner"]["path"],
-                        &units["collection"]["generator"],
-                        &check["judge"]["program"],
-                        &units["persistent_cache"]["program"],
-                    ]
-                    .iter()
-                    .any(|p| p.as_str() == Some(destination))
-                },
-                || {
-                    s.config["tools"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|t| t["program"] == destination)
-                },
+            record_install(
+                &mut installed,
+                &mut sources,
+                &mut data_outputs,
+                source,
+                destination,
+                c.data_outputs
+                    .get(destination)
+                    .map(|data| data.producer.as_str()),
+                &producers,
+                &claims,
+                s.config["runner"]["path"].as_str(),
+                &roles,
+                &tool_paths,
             )
             .map_err(|error| match error {
-                ToolError::Claim => format!("output {source} lacks one declared producer claim"),
-                ToolError::Unregistered => {
+                InstallIssue::Duplicate => "ambiguous installed output".to_owned(),
+                InstallIssue::Producer => {
+                    format!("data output {destination} lacks its declared producer operation")
+                }
+                InstallIssue::Claim => format!("output {source} lacks one declared producer claim"),
+                InstallIssue::Unregistered => {
                     format!("output {destination} is not a current registered tool")
                 }
             })?;
         }
     }
-    if data_outputs != c.data_outputs.keys().cloned().collect() {
+    if !same_names(
+        &data_outputs.iter().copied().collect::<Vec<_>>(),
+        &c.data_outputs
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+    ) {
         return Err("declared data output is not installed".into());
     }
     let runner = nonempty(&s.config["runner"]["path"])?;
-    for role in [
-        &units["collection"]["generator"],
-        &check["judge"]["program"],
-        &units["persistent_cache"]["program"],
-    ] {
-        let path = nonempty(role)?;
-        if !installed.contains(path) {
-            return Err(format!("missing installed current tool {path}"));
-        }
-    }
+    require_installed(&installed, &roles).map_err(|issue| match issue {
+        None => "expected nonempty string".to_owned(),
+        Some(path) => format!("missing installed current tool {path}"),
+    })?;
     let participant = nonempty(&s.config["canonical_check"]["participation"]["tool"])?;
     let tool = s.config["tools"]
         .as_array()
@@ -552,18 +555,19 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         .flatten()
         .find(|t| t["id"] == participant)
         .ok_or("missing canonical participation tool")?;
-    if !installed.contains(nonempty(&tool["program"])?) {
-        return Err("missing installed canonical participation tool".into());
-    }
+    require_installed(&installed, &[tool["program"].as_str()]).map_err(|issue| match issue {
+        None => "expected nonempty string",
+        Some(_) => "missing installed canonical participation tool",
+    })?;
     if !canonical_runner(
-        installed.contains(runner),
-        units["collection"]["runner"] == runner,
+        installed.contains(&runner),
+        matching_path(units["collection"]["runner"].as_str(), runner),
         runner,
         || argv(&s.config["canonical_check"]["argv"]),
     )? {
         return Err("installed runner/current canonical check mismatch".into());
     }
-    if s.config["canonical_check"]["profile"] != check_path {
+    if !matching_path(s.config["canonical_check"]["profile"].as_str(), check_path) {
         return Err("current check profile mismatch".into());
     }
     let tests: Vec<_> = check["policy"]["units"][unit]["tests"]
@@ -588,18 +592,23 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let evidence = method(&c.evidence.operation)?;
     let bindings = declarations.owners.as_ref().map_err(Clone::clone)?;
     if !evidence_binding(
-        bindings
-            .get(&c.evidence.test)
-            .is_some_and(|v| v.len() == 1 && v[0] == evidence.owner),
+        sole_owner(
+            bindings.get(&c.evidence.test).map(Vec::as_slice),
+            &evidence.owner,
+        ),
         || {
             declarations
                 .plans
                 .as_ref()
                 .map_err(Clone::clone)
                 .map(|plans| {
-                    plans
+                    let operations = plans
                         .get(&c.evidence.test)
-                        .is_some_and(|p| p.contains(&c.evidence.operation))
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    has_name(&operations, &c.evidence.operation)
                 })
         },
         s.filemap["execution_scheduling"]["claims"][&c.evidence.operation]["outputs"].is_array(),
@@ -722,6 +731,8 @@ use super::verified_text::{artifact_match, artifact_matches, equal_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection::verified_text::{artifact_matches, equal_text};
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 enum TestIssue<'a> { Missing, Name, Lookup(String), Dangling(&'a str) }
 
@@ -845,6 +856,181 @@ fn producer_count(claims:&[Vec<&[u8]>], source:&[u8]) -> (count:usize)
     }
     assert(claims@.take(claims.len() as int) =~= claims@);
     count
+}
+
+fn exact_args(actual:&[String],expected:&[String]) -> (same:bool)
+    ensures same == (actual.len() == expected.len() &&
+        forall|i:int| 0 <= i < actual.len() ==> actual@[i]@ == expected@[i]@),
+{
+    if actual.len()!=expected.len() { return false; }
+    for i in 0..actual.len()
+        invariant actual.len()==expected.len(),
+            forall|j:int| 0 <= j < i ==> actual@[j]@ == expected@[j]@,
+    {
+        if !equal_text(&actual[i],&expected[i]) {return false;}
+    }
+    true
+}
+
+fn matching_path(actual:Option<&str>,expected:&str) -> (same:bool)
+    ensures same == (actual matches Some(path) && path@ == expected@),
+{
+    match actual { Some(path)=>equal_text(path,expected),None=>false }
+}
+
+fn sole_owner(owners:Option<&[String]>, expected:&str) -> (ok:bool)
+    ensures ok == (owners matches Some(v) && v.len()==1 && v@[0]@ == expected@),
+{
+    match owners { Some(v)=>v.len()==1 && equal_text(&v[0],expected),None=>false }
+}
+
+spec fn listed(names:Seq<&str>, name:&str) -> bool {
+    exists|i:int| 0 <= i < names.len() && (#[trigger] names[i])@ == name@
+}
+
+fn has_name(names:&[&str], name:&str) -> (found:bool)
+    ensures found == listed(names@,name),
+{
+    for i in 0..names.len()
+        invariant forall|j:int| 0 <= j < i ==> (#[trigger] names@[j])@ != name@,
+    {
+        if equal_text(names[i],name) { return true; }
+    }
+    false
+}
+
+/// Both inputs are the ordered keys, not counts of install declarations.
+fn same_names(actual:&[&str],expected:&[&str]) -> (same:bool)
+    ensures same == (actual.len() == expected.len() &&
+        forall|j:int| 0 <= j < actual.len() ==> actual@[j]@ == expected@[j]@),
+{
+    if actual.len()!=expected.len() {return false;}
+    for i in 0..actual.len()
+        invariant actual.len()==expected.len(),
+            forall|j:int| 0 <= j < i ==> actual@[j]@ == expected@[j]@,
+    {
+        if !equal_text(actual[i],expected[i]) {return false;}
+    }
+    true
+}
+
+fn verification_profile<'a,F:FnOnce(&'a str)->Option<bool>>(
+    produce:&[String], verify:&'a [String], profiles:&[&str], build:F,
+) -> (ok:bool)
+    requires forall|s:&str| build.requires((s,)),
+    ensures if same_command(produce@,verify@) && verify@[4]@ == "verify"@ {
+        exists|id:&str| id@ == verify@[5]@ && if listed(profiles@,id) {
+            exists|value:Option<bool>| build.ensures((id,),value) && ok == (value == Some(true))
+        } else { !ok }
+    } else { !ok },
+{
+    if !verification_command(produce,verify) { return false; }
+    let id=verify[5].as_str();
+    if !has_name(profiles,id) {return false;}
+    build(id)==Some(true)
+}
+
+type Installed<'a> = std::collections::BTreeSet<&'a str>;
+
+spec fn is_role(roles:Seq<Option<&str>>,name:&str) -> bool {
+    exists|i:int| 0 <= i < roles.len() && (#[trigger] roles[i] matches Some(s) && s@ == name@)
+}
+
+fn role_path(roles:&[Option<&str>],name:&str) -> (found:bool)
+    ensures found == is_role(roles@,name),
+{
+    for i in 0..roles.len()
+        invariant forall|j:int| 0 <= j < i ==> !(#[trigger] roles@[j] matches Some(s) && s@ == name@),
+    {
+        if let Some(s)=roles[i] { if equal_text(s,name) { return true; } }
+    }
+    false
+}
+
+enum InstallIssue { Duplicate, Producer, Claim, Unregistered }
+
+/// Record both paths even on a collision. Only declared, bound data bypasses
+/// executable checks. A failed row stops the caller before subsequent installs.
+fn record_install<'a>(installed:&mut Installed<'a>,sources:&mut Installed<'a>,data:&mut Installed<'a>,
+    source:&'a str,dest:&'a str,producer:Option<&str>,operations:&[&str],claims:&[Vec<&[u8]>],
+    runner:Option<&str>,roles:&[Option<&str>],programs:&[&str]) -> (out:Result<(),InstallIssue>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_set_inv(old(installed)),
+        vstd::std_specs::btree::btree_set_inv(old(sources)),
+        vstd::std_specs::btree::btree_set_inv(old(data)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(installed)),
+        vstd::std_specs::btree::btree_set_inv(final(sources)),vstd::std_specs::btree::btree_set_inv(final(data)),
+        final(installed).deep_view() == old(installed).deep_view().insert(dest@),
+        final(sources).deep_view() == old(sources).deep_view().insert(source@),
+        final(data).deep_view() == if out is Ok && producer is Some {
+            old(data).deep_view().insert(dest@)
+        } else {old(data).deep_view()},
+        out == if old(installed).deep_view().contains(dest@) || old(sources).deep_view().contains(source@) {
+            Err(InstallIssue::Duplicate)
+        } else if let Some(id)=producer {
+            if listed(operations@,id) { Ok(()) } else { Err(InstallIssue::Producer) }
+        } else if claims@.filter(|row:Vec<&[u8]>| claims_source(row@,source.spec_bytes())).len() != 1 {
+            Err(InstallIssue::Claim)
+        } else if (runner matches Some(r) && r@ == dest@) || is_role(roles@,dest) || listed(programs@,dest) {
+            Ok(())
+        } else { Err(InstallIssue::Unregistered) },
+{
+    let fresh=installed.insert(dest);
+    let unique=sources.insert(source);
+    proof {
+        broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
+        reveal(vstd::laws_cmp::obeys_cmp_ord);
+        assert(fresh == !old(installed).deep_view().contains(dest@));
+        assert(unique == !old(sources).deep_view().contains(source@));
+    }
+    if !unique_output(fresh,unique) { return Err(InstallIssue::Duplicate); }
+    if let Some(id)=producer {
+        if !has_name(operations,id) {return Err(InstallIssue::Producer);}
+        data.insert(dest);
+        return Ok(());
+    }
+    let role=|| -> (hit:bool)
+        ensures hit == ((runner matches Some(r) && r@ == dest@) || is_role(roles@,dest)),
+    {
+        (match runner { Some(r)=>equal_text(r,dest),None=>false }) || role_path(roles,dest)
+    };
+    let registered=|| -> (hit:bool) ensures hit == listed(programs@,dest), {has_name(programs,dest)};
+    match installed_tool(producer_count(claims,source.as_bytes()),role,registered) {
+        Ok(())=>Ok(()),
+        Err(ToolError::Claim)=>Err(InstallIssue::Claim),
+        Err(ToolError::Unregistered)=>Err(InstallIssue::Unregistered),
+    }
+}
+
+spec fn role_issue(installed:Set<Seq<char>>,role:Option<&str>) -> Option<Option<&str>> {
+    match role {
+        Some(path) if path@ != ""@ => if installed.contains(path@) {None} else {Some(Some(path))},
+        _ => Some(None),
+    }
+}
+
+fn require_installed<'a>(installed:&Installed<'a>,roles:&[Option<&'a str>]) -> (out:Result<(),Option<&'a str>>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_set_inv(installed),
+    ensures match out {
+        Ok(())=>forall|i:int| 0 <= i < roles.len() ==> role_issue(installed.deep_view(),roles@[i]) == None,
+        Err(e)=>exists|i:int| 0 <= i < roles.len() && role_issue(installed.deep_view(),roles@[i]) == Some(e)
+            && forall|j:int| 0 <= j < i ==> role_issue(installed.deep_view(),roles@[j]) == None,
+    },
+{
+    for i in 0..roles.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(installed),
+            forall|j:int| 0 <= j < i ==> role_issue(installed.deep_view(),roles@[j]) == None,
+    {
+        let issue=match roles[i] {
+            None=>Some(None),
+            Some(path)=>if equal_text(path,"") {Some(None)} else if !installed.contains(&path) {Some(Some(path))} else {None},
+        };
+        assert(issue==role_issue(installed.deep_view(),roles@[i as int]));
+        if let Some(e)=issue {return Err(e);}
+    }
+    Ok(())
 }
 
 pub enum ToolError { Claim, Unregistered }
