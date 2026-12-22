@@ -65,6 +65,7 @@ mod publication {
     const HOST: &str = env!("CARGO_BIN_EXE_receipt-host");
     const UNIT: &str = ".chrono-harness/state/ci";
     const MANIFEST: &str = ".chrono-harness/state/manifest";
+    const ORIGINAL: &str = ".chrono-harness/state/retained-report";
 
     fn hash(bytes: &[u8]) -> String {
         Sha256::digest(bytes)
@@ -198,12 +199,26 @@ mod publication {
             let typed: Request = serde_json::from_value(self.request.clone()).unwrap();
             let stdout = serde_json::to_vec(response).unwrap();
             let exe = self.root.join("tools/judge");
-            let report = json!({"schema":"chrono-check-report/v1","request":typed,"response":response,
+            let mut report = json!({"schema":"chrono-check-report/v1","request":typed,"response":response,
                 "runner":{"sha256":"b".repeat(64)},"judge":{"argv":[exe],"cwd":self.root,"executable":exe,
                 "environment":{},"environment_digest":codec::digest(&json!({})).unwrap(),"sha256":"c".repeat(64),
                 "stdin_sha256":hash(&serde_json::to_vec(&typed).unwrap()),"stdout_bytes":stdout,"stdout_sha256":hash(&stdout),
                 "stdout":String::from_utf8(stdout.clone()).unwrap(),"stderr_bytes":[],"stderr_sha256":hash(&[]),
                 "stderr":"","exit_code":if response["status"]=="passed" {0}else{1}}});
+            if self.data["reference"] == true {
+                report["schema"] = json!("chrono-check-report/v2");
+                report["retained_report"] = json!(ORIGINAL);
+                if fault != "ambiguous" {
+                    report.as_object_mut().unwrap().remove("response");
+                }
+                let mut saved = serde_json::to_vec(&report).unwrap();
+                report = json!({"schema":"chrono-check-reference/v1",
+                    "original":{"path":ORIGINAL,"sha256":hash(&saved)}});
+                if fault == "drift" {
+                    saved.push(b' ');
+                }
+                fs::write(self.root.join(ORIGINAL), saved).unwrap();
+            }
             let bytes = serde_json::to_vec(&report).unwrap();
             fs::write(self.root.join(UNIT), &bytes).unwrap();
             let manifest = json!({"schema":"chrono-ci-collection/v1","reports":[{
@@ -244,6 +259,7 @@ mod publication {
         assert_eq!(aggregate["status"], "passed", "{calls:?}\n{aggregate}");
         assert_eq!(aggregate["evidence"]["reports"][0]["status"], "verified");
         assert_eq!(count(&calls, "expand-record"), 2);
+        assert_eq!(count(&calls, "scoped-reference-publication"), 0);
         assert_eq!(count(&calls, "check-plan-receipts-v1"), 1);
         let bound: Vec<_> = calls
             .iter()
@@ -297,6 +313,70 @@ mod publication {
             assert_eq!(count(&calls, "scoped-operations-v1"), 1);
             assert_eq!(count(&calls, "expand-record"), 0);
         }
+        f.finish();
+    }
+
+    #[test]
+    fn referenced_report_replays_stdout_only_after_checking_original_bytes() {
+        let mut f = Fixture::new("reference");
+        let path = f.root.join("profile");
+        let mut profile: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        // The runner owns the meaning of the policy token.
+        profile["policy"]["report_publication"] = json!("fixture-reference");
+        let raw = serde_json::to_vec(&profile).unwrap();
+        fs::write(path, &raw).unwrap();
+        f.request["config_sha256"] = json!(hash(&raw));
+        f.data["reference"] = json!(true);
+        let (unit, _) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{unit}");
+        let (aggregate, calls) = f.collect(&unit, "");
+        assert_eq!(aggregate["status"], "passed", "{aggregate}");
+        assert_eq!(
+            aggregate["evidence"]["retained_originals"],
+            json!([ORIGINAL])
+        );
+        assert_eq!(aggregate["evidence"]["reports"][0]["status"], "verified");
+        assert!(calls.iter().any(|op| op == "scoped-reference-publication"));
+        assert_eq!(count(&calls, "restore-scoped-process"), 1);
+        assert_eq!(count(&calls, "expand-record"), 2);
+        for (fault, message) in [
+            ("drift", "original report digest mismatch"),
+            (
+                "ambiguous",
+                "retained-stream report cannot contain a separate response",
+            ),
+        ] {
+            let (rejected, calls) = f.collect(&unit, fault);
+            assert_eq!(rejected["status"], "failed");
+            assert!(
+                rejected["results"].to_string().contains(message),
+                "{rejected}"
+            );
+            assert_eq!(count(&calls, "restore-scoped-process"), 0);
+            assert_eq!(count(&calls, "expand-record"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn missing_git_reader_stops_global_admission_before_any_command_runs() {
+        let f = Fixture::new("missing-reader");
+        fs::remove_file(f.root.join(".chrono-harness/bin/chrono-harness")).unwrap();
+        let mut request = f.request.clone();
+        request["protocol"] = json!("chrono-ci-judge/v1");
+        request.as_object_mut().unwrap().remove("scope");
+        let (result, calls) = f.judge(&request, "");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(result["status"], "failed");
+        assert_eq!(result["results"][0]["id"], "ci.inventory");
+        assert!(
+            result["results"][0]["cause"]
+                .as_str()
+                .unwrap()
+                .starts_with("start git-facts-v1:"),
+            "{result}"
+        );
+        assert_eq!(result["evidence"]["executed"], json!([]));
         f.finish();
     }
 

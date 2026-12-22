@@ -265,6 +265,21 @@ fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, St
             }
         }
         "full-execution-units" => config["execution_units"].clone(),
+        "scoped-reference-publication" => {
+            assert_eq!(
+                q["config"]["policy"]["report_publication"],
+                "fixture-reference"
+            );
+            Value::Bool(true)
+        }
+        "resolve-original" => {
+            assert!(q["transport"].is_null());
+            assert_eq!(
+                q["original"]["path"],
+                ".chrono-harness/state/retained-report"
+            );
+            q["original"]["path"].clone()
+        }
         "scoped-report-path" => {
             if q["scope"]["kind"] == "unit" {
                 json!(".chrono-harness/state/ci")
