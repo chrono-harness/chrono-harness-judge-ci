@@ -261,17 +261,15 @@ fn array<'a>(v: &'a Value, k: &str) -> Result<&'a Vec<Value>, String> {
         .ok_or_else(|| format!("missing/array field {k}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 708b091beebd4b4128d1b878526a2fd51431377d1d66e87ee35be2ee40ca63ba Convert a JSON array of strings into owned Rust strings.
+// verus-boundary 0d72645602b2f7957ee13bb453507f0e6aae321632fc98efa3d4f43eddb9fd34 Read ordered JSON string arrays through the existing first-error report contract.
 fn strings(v: &Value) -> Result<Vec<String>, String> {
-    v.as_array()
-        .ok_or("expected string array")?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .map(str::to_owned)
-                .ok_or("expected string".into())
-        })
-        .collect()
+    let entries = v.as_array().ok_or("expected string array")?;
+    requirements::read_reports(entries, |entry| {
+        entry
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "expected string".to_owned())
+    })
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary fe5aec9d652a8a3bb768698e70c486572d9ec7e5bc2041ac22a0ddbfb8672877 Format the invalid ID diagnostic for a rejected valid_id byte sequence.

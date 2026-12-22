@@ -201,8 +201,8 @@ pub(crate) fn write_response(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d1593e21b7c9b60ef48401e47364e1c3bd11d6fba29d05f6900814e94c65948a Return the native exit code from the tracing-enabled CLI launcher.
-fn main() -> std::process::ExitCode {
+// verus-boundary 7e1a5a745ef83a6aa869e083f65d33bce765501f056412c9cf922b360336883d Return the native exit code from the tracing-enabled CLI launcher.
+pub(crate) fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(chrono_judge_ci::cli(|| {
         run(
             &std::env::args_os().skip(1).collect::<Vec<_>>(),

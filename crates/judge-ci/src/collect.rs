@@ -1047,6 +1047,43 @@ pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (ne
 {
     directory || reference || retained
 }
+
+/// Do not publish a path until the bytes actually read match the requested original.
+fn checked_git_path<H:FnOnce(&Vec<u8>)->String, P:FnOnce()->Result<String,String>>(
+    read:Result<Vec<u8>,String>, expected:&str, hash:H, resolve:P,
+) -> (out:Result<String,String>)
+    requires
+        forall|bytes:&Vec<u8>| read == Ok(*bytes) ==> hash.requires((bytes,)),
+        forall|bytes:&Vec<u8>,observed:String| read == Ok(*bytes) &&
+            hash.ensures((bytes,),observed) && observed@ == expected@ ==> resolve.requires(()),
+    ensures match read {
+        Err(e) => out == Err(e),
+        Ok(bytes) => exists|observed:String| hash.ensures((&bytes,),observed) &&
+            if observed@ == expected@ { resolve.ensures((),out) }
+            else { out matches Err(e) && e@ == "unit Git facts original digest mismatch"@ },
+    },
+{
+    let bytes = read?;
+    let observed = hash(&bytes);
+    if !equal_text(&observed, expected) {
+        return Err("unit Git facts original digest mismatch".to_string());
+    }
+    resolve()
+}
+
+/// A feature probe must return just the identity of the unit's own tool.
+fn retained_tool_reply(fields:Option<usize>, observed:Option<&str>, expected:&str)
+    -> (out:Result<(),&'static str>)
+    ensures out == if fields == Some(1usize) && (observed matches Some(s) && s@ == expected@)
+        { Ok(()) } else { Err("unit tool replay digest mismatch") },
+{
+    if fields == Some(1usize) {
+        if let Some(sha) = observed {
+            if equal_text(sha, expected) { return Ok(()); }
+        }
+    }
+    Err("unit tool replay digest mismatch")
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1187,7 +1224,7 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 833528591805c634361541d042239dc2437317d6ddef1865f2ae9e925cc79eb1 Resolve native references, preparation and Git facts using restore_reference, bounded_original, stored_report_error, report_transport, preparation_error, restore_stream and git_facts_needed.
+// verus-boundary c99883a69fc5beeb9ce2d392b5c456eeed9e89b9cbc270859623d110d66dcddf Restore bounded reports, portable preparation and process streams, then use checked_git_path to verify retained Git bytes before publishing the resolved path.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
@@ -1301,11 +1338,12 @@ pub fn unit_originals(
         if let Some(reference) =
             originals::git_facts_reference(&original.observations, &decoded["evidence"])?
         {
-            let raw = read(&reference, remaining)?;
-            if !equal_text(&sha256(&raw), &reference.sha256) {
-                return Err("unit Git facts original digest mismatch".into());
-            }
-            git_facts_path = Some(originals::original_path(root, &reference, transport)?);
+            git_facts_path = Some(checked_git_path(
+                read(&reference, remaining),
+                &reference.sha256,
+                |bytes| sha256(bytes),
+                || originals::original_path(root, &reference, transport),
+            )?);
         }
     }
     Ok(UnitOriginals {
@@ -1766,7 +1804,7 @@ pub fn check_environment(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83a7f2b762db4c17d8b55f5d67503e6075839087144781b97ec5aea261c766d6 Borrow ordered tool and operation names for tools_match and tool_consumers, then supply each unique_declaration and VersionBinding to the version and feature replay.
+// verus-boundary 8509d34a879ec48b4eb22b31e2be50624d474862d1648743e3f9fa38844adb84 Project declarations, tool_consumers and VersionBinding into version and feature replay, then check the route response with retained_tool_reply.
 fn replay_tools(
     req: &Request,
     routes: &Path,
@@ -1824,10 +1862,12 @@ fn replay_tools(
                         "version_requirements":requirements, "consumers":consumers
                     }),
                 )?;
-                if reply != object!({"sha256":tool.sha256}) {
-                    return Err("unit tool replay digest mismatch".into());
-                }
-                Ok(())
+                retained_tool_reply(
+                    reply.as_object().map(|fields| fields.len()),
+                    reply.get("sha256").and_then(Value::as_str),
+                    &tool.sha256,
+                )
+                .map_err(String::from)
             },
         )?;
     }

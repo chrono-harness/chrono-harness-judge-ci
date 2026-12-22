@@ -98,7 +98,20 @@ fn drive(root: &Path, input: Value) -> Result<Value, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn main() {
+#[path = "../../../judge-ci/src/main.rs"]
+mod product_cli;
+
+#[cfg(not(verus_keep_ghost))]
+fn main() -> std::process::ExitCode {
+    if env::args_os().len() == 1 {
+        return product_cli::main();
+    }
+    mock();
+    std::process::ExitCode::SUCCESS
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn mock() {
     let args: Vec<_> = env::args().skip(1).collect();
     let root = env::current_dir().unwrap();
     if args == ["drive"] {
@@ -115,6 +128,23 @@ fn main() {
     let fixture = read("fixture");
     let fault = fixture["fault"].as_str().unwrap();
     let operation = match args.as_slice() {
+        [op, dir, id, subcommand, pid] if op == "cli-events-v1" => {
+            assert_eq!(Path::new(dir), root);
+            assert_eq!(id, "chrono-judge-ci");
+            assert!(subcommand.is_empty() && pid.parse::<u32>().unwrap() > 0);
+            return cli_events(fault);
+        }
+        [carrier, program, op, dir, id]
+            if carrier == "exec-with-descriptors-v1" && op == "trace-events-v1" =>
+        {
+            assert_eq!(
+                Path::new(program),
+                root.join(".chrono-harness/bin/chrono-diagnostics")
+            );
+            assert_eq!(Path::new(dir), root);
+            assert_eq!(id, "chrono-judge-ci");
+            return trace_events(fault);
+        }
         [op] if op == "git-facts-v1" => op,
         [carrier, program, op] if carrier == "exec-with-descriptors-v1" => {
             let bound = match op.as_str() {
@@ -122,6 +152,7 @@ fn main() {
                 "scoped-operations-v1"
                 | "prepare-scoped-plan-v1"
                 | "check-scoped-plan-v1"
+                | "retained-tool-v1"
                 | "check-plan-receipts-v1" => root.join(".chrono-harness/bin/chrono-judge-routes"),
                 _ => root.join(".chrono-harness/bin/chrono-harness"),
             };
@@ -138,6 +169,7 @@ fn main() {
         "git-facts-v1" | "judge-evidence-v1" | "retained-artifacts-v1" => {
             log(operation);
             let mut checkouts = 0;
+            let mut seen = std::collections::BTreeSet::new();
             for line in input.lines() {
                 let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 let op = ["op", "operation", "mode"]
@@ -148,7 +180,9 @@ fn main() {
                 if op == "checkout-excluding" {
                     checkouts += 1;
                 }
-                let result = session(&fixture, op, &frame, checkouts);
+                let repeated = !fixture["startup"].is_null()
+                    && !seen.insert((op.to_owned(), frame.to_string()));
+                let result = session(&fixture, op, &frame, checkouts, repeated);
                 println!("{}", json!(result));
                 io::stdout().flush().unwrap();
             }
@@ -201,7 +235,84 @@ fn main() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, String> {
+fn cli_events(fault: &str) {
+    log("cli-events-v1");
+    match fault {
+        "truncated" => {
+            print!("{{");
+            io::stdout().flush().unwrap();
+            return;
+        }
+        "bad-json" => {
+            println!("{{");
+            return;
+        }
+        "denied" => {
+            println!("{}", json!({"ready":false}));
+            return;
+        }
+        "extra" => {
+            println!("{}", json!({"ready":true,"extra":false}));
+            return;
+        }
+        _ => println!("{}", json!({"ready":true})),
+    }
+    io::stdout().flush().unwrap();
+    for line in io::stdin().lock().lines() {
+        let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if let Some(code) = row["exit_code"].as_i64() {
+            log(&format!("cli-exit-{code}"));
+            std::process::exit(if fault == "cli-exit" {
+                7
+            } else {
+                i32::try_from(code).unwrap()
+            });
+        }
+        assert!(row.get("event").is_some());
+        log("cli-event");
+    }
+    panic!("CLI did not send its exit code");
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn trace_events(fault: &str) {
+    log("trace-events-v1");
+    if fault == "trace-ready" {
+        println!("{}", json!("accepted"));
+        return;
+    }
+    println!("{}", json!("ready"));
+    io::stdout().flush().unwrap();
+    for line in io::stdin().lock().lines() {
+        let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        if row == "finish" {
+            log("trace-finished");
+            println!("{}", json!({"finished":[]}));
+            io::stdout().flush().unwrap();
+            if fault == "trace-exit" {
+                std::process::exit(9);
+            }
+            if fault == "trace-stderr" {
+                eprintln!("late diagnostic error");
+            }
+            return;
+        }
+        assert!(row.get("event").is_some());
+        log("trace-event");
+        println!("{}", json!("accepted"));
+        io::stdout().flush().unwrap();
+    }
+    panic!("trace did not send finish");
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn session(
+    f: &Value,
+    op: &str,
+    q: &Value,
+    checkouts: usize,
+    repeated: bool,
+) -> Result<Value, String> {
     let base = &f["base"];
     let head = &f["head"];
     let fault = &f["fault"];
@@ -233,6 +344,9 @@ fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, St
         }
         "verify-tree" => json!("tree"),
         "tree-entries" => {
+            if repeated && q["endpoint"] == "base" {
+                log("base-tree-recheck");
+            }
             let mut tree = json!({});
             for name in ["profile", "config", "projects", "map", "judges", "src.rs"] {
                 tree[name] = json!({"kind":"blob","mode":"100644",
@@ -241,10 +355,48 @@ fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, St
             tree
         }
         "registry-at" | "registry-snapshot" => {
+            if !f["startup"].is_null() {
+                assert_eq!(q["config"], "config");
+                let side = q["endpoint"].as_str().unwrap();
+                if repeated {
+                    log(&format!("startup-{side}"));
+                }
+                let mut values = f["documents"].clone();
+                if !(fault == "no-effective" && repeated) {
+                    values["effective"] = config.clone();
+                }
+                return Ok(
+                    json!({"effective_path":"effective","values":values,"originals":{"config":side}}),
+                );
+            }
             json!({"effective_path":"config","values":f["documents"],
             "originals":{"config":q["endpoint"]}})
         }
         "blob-bytes" => {
+            if !f["startup"].is_null() {
+                let side = if &q["commit"] == base {
+                    "base"
+                } else {
+                    assert_eq!(&q["commit"], head);
+                    "candidate"
+                };
+                let path = q["path"].as_str().unwrap();
+                log(&format!("{side}:{path}"));
+                match path {
+                    "profile" if repeated && fault == "base-read" && side == "base" => {
+                        return Err("historical profile unreadable".into());
+                    }
+                    "profile" => {}
+                    "config" | "effective" => {
+                        return Ok(json!(serde_json::to_vec(config).unwrap()));
+                    }
+                    _ => {
+                        return Ok(json!(
+                            serde_json::to_vec(f["startup"].get(path).unwrap()).unwrap()
+                        ));
+                    }
+                }
+            }
             assert_eq!(q["path"], "profile");
             json!(fs::read("profile").unwrap())
         }
@@ -272,12 +424,41 @@ fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, St
             );
             Value::Bool(true)
         }
+        "retain-original-text" => {
+            let directory = ".chrono-harness/state/preparation/";
+            assert_eq!(q["directory"], directory);
+            assert_eq!(q["prefix"], "git-facts");
+            let text = q["text"].as_str().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(text).unwrap(), f["facts"]);
+            if fault == "write" {
+                return Err("Git facts write refused".into());
+            }
+            let sha = hash(text.as_bytes());
+            let path = format!("{directory}git-facts-{sha}.json");
+            fs::create_dir_all(directory).unwrap();
+            fs::write(&path, text).unwrap();
+            json!({"path": if fault=="misplaced" {"other"} else {&path},
+                "sha256":if fault=="hash" { hash(&[]) } else {sha}})
+        }
+        "validate-portable-binding" => {
+            assert_eq!(
+                q["binding"]["result"]["scope"],
+                json!({"kind":"unit","unit":"ci"})
+            );
+            assert!(q["transport"].is_null());
+            Value::Null
+        }
         "resolve-original" => {
             assert!(q["transport"].is_null());
-            assert_eq!(
-                q["original"]["path"],
-                ".chrono-harness/state/retained-report"
-            );
+            if q["original"]["path"] != ".chrono-harness/state/retained-report" {
+                let digest = hash(&serde_json::to_vec(&f["facts"]).unwrap());
+                assert_eq!(q["original"]["sha256"], digest);
+                assert_eq!(
+                    q["original"]["path"],
+                    format!(".chrono-harness/state/preparation/git-facts-{digest}.json")
+                );
+                log("resolve-git");
+            }
             q["original"]["path"].clone()
         }
         "scoped-report-path" => {
@@ -322,6 +503,11 @@ fn session(f: &Value, op: &str, q: &Value, checkouts: usize) -> Result<Value, St
         }
         "scoped-descriptors" => json!(0),
         "retain-read" => Value::Null,
+        "checked-path"
+            if fault == "missing" && q["path"].as_str().unwrap().contains("/git-facts-") =>
+        {
+            json!(root.join("absent"))
+        }
         "checked-path" => json!(root.join(q["path"].as_str().unwrap())),
         "restore-scoped-process" => q["process"].clone(),
         _ => panic!("unexpected frame {op}"),
@@ -340,10 +526,18 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             json!({"filemap":docs["map"],"projects":docs["projects"],"config":q["documents"]["profile"]})
         }
         "scoped-execution-v1" => json!({"test:app":[{"operation":"build","owner":"project:app"}]}),
+        "scoped-startup-v1" => {
+            json!({"bindings":{"test:app":[{"operation":"build","owner":"project:app"}]},
+            "startup":f["startup"]["startup_execution"]})
+        }
         "check-unit-assignments-v1" => Value::Null,
         "closure-v1" => {
             assert_eq!(q["seeds"][0]["node"], "file:src.rs");
-            json!({"selected_tests":selected,"reached":["file:src.rs"],"edges":q["candidate"],"closure":{"selected":selected}})
+            let mut reached = vec!["file:src.rs"];
+            if f["fault"] == "affected" {
+                reached.push("file:effective");
+            }
+            json!({"selected_tests":selected,"reached":reached,"edges":q["candidate"],"closure":{"selected":selected}})
         }
         "check-documents-v1" => json!("config"),
         "ci-transition-v1" => {
@@ -429,10 +623,40 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                     ".chrono-harness/state/ci"
                 }
             );
+            let mut version = process(&tool, "--version");
+            let text = "compiler 2.2.0\n";
+            version["stdout"] = json!(text);
+            version["stdout_bytes"] = json!(text.as_bytes());
+            version["stdout_sha256"] = json!(hash(text.as_bytes()));
             json!({"schema":"plan","identity":"fixed","binding":q["binding"],"root":root,
                 "environment":q["environment"],"selected":f["order"]["selected"],"operations":f["order"]["operations"],
                 "tools":{"compiler":{"program":"./compiler","path":tool,"basename":"compiler",
-                "sha256":hash(&[]),"version":process(&tool,"--version")}}})
+                "sha256":hash(&[]),"version":version}}})
+        }
+        "retained-tool-v1" => {
+            assert_eq!(q["program"], "./compiler");
+            assert_eq!(q["version_argv"], json!(["--version"]));
+            assert_eq!(
+                q["version_requirements"],
+                f["documents"]["config"]["tools"][0]["version_requirements"]
+            );
+            assert_eq!(q["environment"], json!({"A":"local"}));
+            assert_eq!(q["root"], json!(root));
+            assert_eq!(q["consumers"], json!(["build", "check"]));
+            let version = &q["tool"]["version"];
+            assert_eq!(version["argv"], json!([tool, "--version"]));
+            assert_eq!(version["stdout"], "compiler 2.2.0\n");
+            assert_eq!(version["sha256"], q["tool"]["sha256"]);
+            match fault.as_str().unwrap() {
+                "feature-error" => {
+                    eprintln!("feature service refused");
+                    std::process::exit(7);
+                }
+                "wrong-tool" => json!({"sha256":"f".repeat(64)}),
+                "wrong-type" => json!({"sha256":7}),
+                "extra" => json!({"sha256":q["tool"]["sha256"],"other":true}),
+                _ => json!({"sha256":q["tool"]["sha256"]}),
+            }
         }
         "check-scoped-plan-v1" => {
             assert_eq!(q["binding"], q["plan"]["binding"]);
