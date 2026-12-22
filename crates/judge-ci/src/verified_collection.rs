@@ -124,8 +124,8 @@ pub mod registration_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod registration_reply {
     pub use crate::full_registration::{
-        Outcome, collection_inputs, collection_runner_binding, collection_scope, endpoints_match,
-        final_projection, finish_migration, projection_matches,
+        Outcome, accept_transition, collection_inputs, collection_runner_binding, collection_scope,
+        endpoints_match, final_projection, finish_migration, projection_matches,
     };
 }
 #[cfg(verus_keep_ghost)]

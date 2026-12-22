@@ -211,6 +211,39 @@ fn scheduling_rejects_profile_errors_in_input_order_before_querying_git() {
         }
     });
     let mut bad = config.clone();
+    let mut valid = config.clone();
+    valid["schema"] = json!("chrono-ci-check/v1");
+    valid["policy"]
+        .as_object_mut()
+        .unwrap()
+        .remove("collection_limits");
+    reject(&valid, "expected full nonzero lowercase OID: abc");
+    let mut input: chrono_judge_ci::wire::Request = serde_json::from_value(json!({
+        "protocol":"chrono-ci-judge/v1", "request_id":"inventory", "host_root":root,
+        "config_path":"profile", "config_sha256":"wrong", "candidate":"abc", "initial":true
+    }))
+    .unwrap();
+    let stale = chrono_judge_ci::judge(&input);
+    assert_eq!(
+        stale.results[0].cause,
+        "config does not match candidate/request"
+    );
+    input.config_sha256 = digest(&fs::read(&path).unwrap());
+    let rejected = chrono_judge_ci::judge(&input);
+    assert_eq!(rejected.request_id, "inventory");
+    assert_eq!(
+        rejected.status,
+        verified_collection::result_types::Status::Failed
+    );
+    assert_eq!(rejected.results.len(), 1);
+    assert_eq!(rejected.results[0].id, "ci.inventory");
+    assert_eq!(
+        rejected.results[0].cause,
+        "expected full nonzero lowercase OID: abc"
+    );
+    assert_eq!(rejected.evidence["candidate"], "abc");
+    assert_eq!(rejected.evidence["executed"], json!([]));
+    assert_eq!(rejected.evidence["parity"], "unestablished");
     bad["policy"]["selection_evidence"] = json!(null);
     bad["policy"]["operation_timeout_seconds"] = json!(0);
     reject(&bad, "unsupported selection_evidence representation");

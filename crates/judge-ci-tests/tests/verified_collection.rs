@@ -302,6 +302,255 @@ fn migration_uses_one_ordered_manifest_and_refuses_a_second_request() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scoped_edges_and_extra_tests_keep_only_the_relevant_endpoint_owners() {
+    use chrono_judge_ci::{carry_owners, closure_record, include_nodes, seed_edge};
+    use std::collections::{BTreeMap, BTreeSet};
+    let a = "file:a".to_string();
+    let t = "test:deployed".to_string();
+    let mut seeds = BTreeSet::new();
+    seed_edge(&mut seeds, "test-execution", &a, &t);
+    assert_eq!(seeds, BTreeSet::from([a.clone()]));
+    let b = "file:b".to_string();
+    seed_edge(&mut seeds, "input", &a, &b);
+    let changed = "project".to_string();
+    for owner in ["before", "after"] {
+        carry_owners(
+            &mut seeds,
+            &[&changed],
+            &BTreeMap::from([(changed.clone(), owner.into())]),
+        );
+    }
+    assert_eq!(
+        seeds,
+        BTreeSet::from([a, b, "before".into(), "after".into()])
+    );
+    let mut selected = BTreeSet::from(["graph".to_owned()]);
+    include_nodes(&mut selected, &[&t, &t, &"retired".into()]);
+    assert_eq!(
+        selected,
+        BTreeSet::from(["graph".to_owned(), t.clone(), "retired".into()])
+    );
+    carry_owners(
+        &mut seeds,
+        &selected.iter().collect::<Vec<_>>(),
+        &BTreeMap::from([
+            ("graph".to_owned(), "before".into()),
+            (t, "extra".into()),
+            ("other".into(), "excluded".into()),
+        ]),
+    );
+    assert_eq!(seeds.len(), 5);
+    assert!(seeds.contains("extra") && !seeds.contains("excluded"));
+    assert_eq!(
+        closure_record(false, None::<u8>, || panic!()),
+        Err("missing full graph closure")
+    );
+    assert_eq!(closure_record(false, Some(7), || panic!()), Ok(7));
+    assert_eq!(closure_record(true, Some(7), || 9), Ok(9));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn registration_documents_precede_invocation_and_bound_facts_precede_provider_errors() {
+    use chrono_judge_ci::{admit_registration, effective_registration};
+    use policy::registration_reply::accept_transition;
+    assert_eq!(
+        admit_registration::<&str, _, _>(None, false, || panic!(), || panic!()),
+        Ok(false)
+    );
+    assert_eq!(
+        admit_registration(Some(4), true, || panic!(), || Err("call")),
+        Err("call")
+    );
+    for transition in [false, true] {
+        assert_eq!(
+            admit_registration(
+                Some(5),
+                transition,
+                || effective_registration("a", "b"),
+                || panic!()
+            ),
+            Err("registration admitted a different effective configuration")
+        );
+        let mut calls = Vec::new();
+        let history = std::cell::RefCell::new(&mut calls);
+        assert_eq!(
+            admit_registration(
+                Some(5),
+                transition,
+                || {
+                    history.borrow_mut().push("documents");
+                    effective_registration("a", "a")
+                },
+                || {
+                    history.borrow_mut().push("invoke");
+                    Ok(())
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(calls, ["documents", "invoke"]);
+    }
+    let pair = ("old", "new");
+    for wrong in [("other", "new"), ("old", "other")] {
+        assert_eq!(
+            accept_transition(pair, wrong, Ok(3), || panic!()).unwrap_err(),
+            "E_PLAN_BINDING: registration returned different CI endpoints"
+        );
+    }
+    let refusal = || Err::<u8, _>("provider".to_string());
+    assert_eq!(
+        accept_transition(pair, pair, refusal(), || Err("record".into())).unwrap_err(),
+        "record"
+    );
+    let mut recorded = false;
+    assert_eq!(
+        accept_transition(pair, pair, refusal(), || {
+            recorded = true;
+            Ok(())
+        }),
+        refusal()
+    );
+    assert!(recorded);
+    assert_eq!(accept_transition(pair, pair, Ok(3), || Ok(())), Ok(3));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_environment_overlays_registered_values_and_preserves_the_effective_policy() {
+    use chrono_judge_ci::{Policy, registered_environment};
+    use serde_json::json;
+    let p: Policy = serde_json::from_value(json!({
+        "filemap":"files","projects":"projects","artifacts":["out/"],"required_inputs":[],
+        "operation_timeout_seconds":1,"operation_output_limit_bytes":64,
+        "environment":{"A":"local","B":"second"}
+    }))
+    .unwrap();
+    let mut cfg =
+        json!({"environment":{"inherit":["PATH"],"values":{"PATH":"pinned","A":"registered"}}});
+    let (env, stored) = registered_environment(&cfg, &p).unwrap();
+    assert_eq!(
+        stored,
+        json!({"inherit":["PATH"],"values":{"PATH":"pinned","A":"local","B":"second"}})
+    );
+    assert_eq!(json!(env), stored["values"]);
+    cfg["environment"]["values"] = json!({"A":null});
+    assert_eq!(
+        registered_environment(&cfg, &p).unwrap_err(),
+        "environment value"
+    );
+    cfg["environment"]["inherit"] = json!([1]);
+    assert_eq!(
+        registered_environment(&cfg, &p).unwrap_err(),
+        "environment key"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn candidate_seal_precedes_checkout_and_tracked_errors_precede_unknown_paths() {
+    use chrono_judge_ci::{
+        CheckoutError, TrackedIssue, admit_candidate, checked_checkout, tracked_issue,
+    };
+    let stop = || panic!("read after refusal");
+    assert_eq!(
+        admit_candidate(true, false, stop, stop, || panic!(), true, stop).unwrap_err(),
+        "scoped v2 requires a bound full-v3 facts_config"
+    );
+    assert_eq!(
+        admit_candidate(
+            true,
+            true,
+            || Err("config".into()),
+            stop,
+            || panic!(),
+            true,
+            stop
+        )
+        .unwrap_err(),
+        "config"
+    );
+    assert_eq!(
+        admit_candidate(
+            true,
+            true,
+            || Ok(()),
+            || Err("oid".into()),
+            || panic!(),
+            true,
+            stop
+        )
+        .unwrap_err(),
+        "oid"
+    );
+    assert_eq!(
+        admit_candidate(false, false, stop, || Ok(()), || Ok(false), true, stop).unwrap_err(),
+        "config does not match candidate/request"
+    );
+    assert_eq!(
+        admit_candidate(
+            false,
+            false,
+            stop,
+            || Ok(()),
+            || Err("blob".into()),
+            true,
+            stop
+        )
+        .unwrap_err(),
+        "blob"
+    );
+    assert_eq!(
+        admit_candidate(false, false, stop, || Ok(()), || Ok(true), false, stop),
+        Ok(())
+    );
+    assert_eq!(
+        admit_candidate(
+            true,
+            true,
+            || Ok(()),
+            || Ok(()),
+            || Ok(true),
+            true,
+            || Err("dirty".into())
+        )
+        .unwrap_err(),
+        "dirty"
+    );
+    assert!(
+        matches!(checked_checkout::<u8,_,_>("other","new",||panic!(),1,||panic!()),Err(e) if e=="checkout HEAD does not equal candidate")
+    );
+    assert!(
+        matches!(checked_checkout::<u8,_,_>("new","new",||Err("query".into()),1,||panic!()),Err(e) if e=="query")
+    );
+    assert!(matches!(
+        checked_checkout("new", "new", || Ok(Some(7)), 1, || panic!()),
+        Ok(Some(CheckoutError::Index(7)))
+    ));
+    assert!(matches!(
+        checked_checkout::<u8, _, _>("new", "new", || Ok(None), 1, || panic!()),
+        Ok(Some(CheckoutError::Tracked))
+    ));
+    assert!(
+        matches!(checked_checkout::<u8,_,_>("new","new",||Ok(None),0,||Some("path".into())),Ok(Some(CheckoutError::Unknown(p))) if p=="path")
+    );
+    assert!(matches!(
+        checked_checkout::<u8, _, _>("new", "new", || Ok(None), 0, || None),
+        Ok(None)
+    ));
+    assert!(matches!(
+        tracked_issue(false, false, || panic!()),
+        Some(TrackedIssue::Missing)
+    ));
+    assert!(matches!(
+        tracked_issue(true, false, || true),
+        Some(TrackedIssue::Artifact)
+    ));
+    assert!(tracked_issue(false, true, || false).is_none());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn blocked_selection_precedes_missing_registration_and_unit_assignment() {
     let select = |blocked: &[String], units: Option<i32>| {
         policy::required_selection(
