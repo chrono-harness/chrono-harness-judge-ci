@@ -47,8 +47,12 @@ mod storage;
 mod trace_source;
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_consumption;
+#[cfg(verus_keep_ghost)]
+use super::request_wire::{adopted_base_matches, first_registration};
 #[cfg(not(verus_keep_ghost))]
-use impact_query::{Edge, Query};
+use crate::wire::{adopted_base_matches, first_registration};
+#[cfg(not(verus_keep_ghost))]
+use impact_query::Query;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
 #[cfg(not(verus_keep_ghost))]
@@ -195,7 +199,7 @@ struct Snapshot {
     files: BTreeMap<String, Value>,
     projects: BTreeMap<String, Value>,
     operations: Operations,
-    edges: BTreeSet<Edge>,
+    edges: BTreeSet<EdgeKey>,
     tree: InventoryTree,
     policy: Policy,
     plans: BTreeMap<String, route_wire::Plan>,
@@ -482,31 +486,19 @@ type Operations = BTreeMap<
 type TestBindings = BTreeMap<String, Vec<TestBinding>>;
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 05a99fab49ff7a1b9118eea27c8fe64a6958c4bc2517db9f8a9367a5962bf0f6 Supply JSON field values, endpoint membership and ordered graph insertion to record_edge. Format the rejected edge.
+// verus-boundary 0892404b2755c4e36567cae2876947df77c1ca10b7c66e260a93e19fe534dd27 Decode file and project edge rows in declaration order. Pass each edge, node set, bindings and graph to record_edge and format the first rejection.
 fn read_edges(
     fm: &Value,
     files: &BTreeMap<String, Value>,
     p: &Policy,
     nodes: &BTreeSet<String>,
-) -> Result<BTreeSet<Edge>, String> {
+) -> Result<BTreeSet<EdgeKey>, String> {
     let mut edges = BTreeSet::new();
     let mut add = |from: &str, e: &Value| -> Result<(), String> {
         let kind = text(e, "kind")?;
         let to = text(e, "to")?;
-        match record_edge(
-            kind,
-            to,
-            nodes.contains(from),
-            nodes.contains(to),
-            p.bindings.contains_key(to),
-            || {
-                edges.insert(Edge {
-                    from: from.into(),
-                    kind: kind.into(),
-                    to: to.into(),
-                })
-            },
-        ) {
+        let edge = (from.into(), kind.into(), to.into());
+        match record_edge(&mut edges, nodes, &p.bindings, edge) {
             Some(EdgeAction::Trigger | EdgeAction::Insert) => Ok(()),
             Some(EdgeAction::Unsupported) => Err(format!("unsupported edge kind {kind}")),
             Some(EdgeAction::WrongJudge) => {
@@ -757,7 +749,7 @@ fn read_operations(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1159dbfd3951b4bf5bfabf46771803f9a3a0bf480853cb747dcb35e5239f1a6b Resolve endpoint owners and bindings for seed_projects and operation_deltas. Store operation_reason per returned consumer and forward changed edges to seed_edge.
+// verus-boundary 8eb143be44a249418f9b52435f0fcbf22d1b5e86c6521e94b89a168f97a8bc45 Enumerate changed keys and supply both operation, owner and binding tables to operation_deltas. Store returned reasons and pass both ordered edge views and sets to seed_edge_changes.
 fn seed_changes(
     old: &Snapshot,
     new: &Snapshot,
@@ -785,19 +777,18 @@ fn seed_changes(
             .insert("changed test action binding".into());
     }
     let changed_ops = changed(&old.operations, &new.operations);
-    let rows = changed_ops
-        .iter()
-        .map(|op| {
-            let owners = [old, new].map(|s| s.operations.get(op).map(|row| &s.owner_nodes[&row.0]));
-            (op.as_str(), owners)
-        })
-        .collect::<Vec<_>>();
-    for (op, tests) in operation_deltas(seeds, &rows, || {
-        (
-            old.policy.bindings.iter().collect(),
-            new.policy.bindings.iter().collect(),
-        )
-    }) {
+    for (op, tests) in operation_deltas(
+        seeds,
+        &changed_ops.iter().collect::<Vec<_>>(),
+        (&old.operations, &old.owner_nodes),
+        (&new.operations, &new.owner_nodes),
+        || {
+            (
+                old.policy.bindings.iter().collect(),
+                new.policy.bindings.iter().collect(),
+            )
+        },
+    ) {
         for test in tests {
             extras
                 .entry(test.clone())
@@ -805,9 +796,13 @@ fn seed_changes(
                 .insert(operation_reason(op));
         }
     }
-    for e in old.edges.symmetric_difference(&new.edges) {
-        seed_edge(seeds, &e.kind, &e.from, &e.to);
-    }
+    seed_edge_changes(
+        seeds,
+        &old.edges,
+        &new.edges,
+        &old.edges.iter().collect::<Vec<_>>(),
+        &new.edges.iter().collect::<Vec<_>>(),
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -876,7 +871,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b1823dace0635f039e0f7566718393ad0fa8fdd55d9aa78d1826d740952beaab Project the fixed registry pair, configuration edge declaration and mutable JSON array for configuration_edges and append_edges. Query startup or execution bindings and pass the canonical profile, Git tree and document table to load_profile.
+// verus-boundary e7dc2eab3a996fb8e6252383dd2b47722d1901f21be04a291ee48f525f26c9e9 Supply fixed Git and JSON observations to scoped_documents, configuration_edges, append_edges and load_profile. Query startup or execution bindings and project the resulting registry.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -900,15 +895,12 @@ fn snapshot(
         || reader.filemap_sources(root, oid, &p.filemap),
         |documents| {
             let mut documents = documents.clone();
-            if !documents.contains_key(&p.projects) {
-                documents.insert(
-                    p.projects.clone(),
-                    json(&at(reader, root, oid, &p.projects)?)?,
-                );
-            }
-            if let Some((path, document)) = profile {
-                documents.insert(path.to_owned(), document.clone());
-            }
+            scoped_documents(
+                &mut documents,
+                p.projects.clone(),
+                profile.map(|(path, document)| (path.to_owned(), document.clone())),
+                |path| json(&at(reader, root, oid, path)?),
+            )?;
             scheduling_git::project_filemap(
                 &p.filemap,
                 &p.projects,
@@ -1293,7 +1285,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5d8cd478d33a64929c932874f971e2a00523a055cfcbea73e41d3b98db25567b Supply both endpoint binding tables, operations and environment comparisons to binding_changes. Store binding_reasons, send the query_closure request and pass the reply to closure_record and owner projection.
+// verus-boundary 328567e720fff51c089779ce0ea80f1d6066018236c5ffaec163e1d8b98cae3c Supply ordered environment entries, bindings and operations from both endpoints to binding_changes. Project ordered edge tuples to their named JSON fields. Store binding_reasons, send the query_closure request and pass the reply to closure_record and owner projection.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1319,8 +1311,10 @@ fn ci_impact(
         let changed_tools = changed(&old.tools, &new.tools);
         let (environment, changes) = binding_changes(
             &changed_tools,
-            old.policy.environment != new.policy.environment,
-            old.policy.inherit_environment != new.policy.inherit_environment,
+            &old.policy.environment.iter().collect::<Vec<_>>(),
+            &new.policy.environment.iter().collect::<Vec<_>>(),
+            &old.policy.inherit_environment.iter().collect::<Vec<_>>(),
+            &new.policy.inherit_environment.iter().collect::<Vec<_>>(),
             &old.operations,
             &new.operations,
             || {
@@ -1337,6 +1331,12 @@ fn ci_impact(
     }
     let empty = BTreeSet::new();
     let before = old.map(|s| &s.edges).unwrap_or(&empty);
+    let [before, after] = [before, &new.edges].map(|edges| {
+        edges
+            .iter()
+            .map(|(from, kind, to)| impact_query::Edge { from, kind, to })
+            .collect::<Vec<_>>()
+    });
     let seeds: Vec<_> = seeds.into_iter().map(|node| object!({"id":node,"node":node,"reference":node,"reason":"scoped CI path, registration or operation seed"})).collect();
     let program = route_query::registered_program(
         "chrono-judge-filemap",
@@ -1352,7 +1352,7 @@ fn ci_impact(
             program,
             "closure-v1",
             &object!({
-                "base":before,"candidate":new.edges,"seeds":seeds,"reachable_only":reachable
+                "base":before,"candidate":after,"seeds":seeds,"reachable_only":reachable
             }),
         )
     })?;
@@ -2009,7 +2009,7 @@ pub fn registered_environment(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3bc31a1a5de8968ac75e47b6e389242cd9c160a2f1720fea1fed785c720f7f3f Load fixed Git objects for scoped_base, same_registries, adopted_base_matches, first_registration and initial_parent_allowed.
+// verus-boundary 6d6afc4cac763c186514cc2291ca8c41baf59ed3ef94fe4d591e5bd743a404b0 Load fixed Git objects for base_history and initial_parent_allowed. Decode stored profiles for same_registries or adopt tracked_inputs before building the historical snapshot.
 fn previous_snapshot(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2020,82 +2020,59 @@ fn previous_snapshot(
     base: Option<&str>,
 ) -> Result<(String, Option<Snapshot>, Option<InventoryTree>), String> {
     let root = &req.host_root;
-    let previous;
-    let mut unregistered_base = None;
-
-    let old = if let Some(base) = base {
-        verify_oid(reader, root, base)?;
-        let base_tree = tree(reader, root, base)?;
-        let has_profile = base_tree.contains_key(&req.config_path);
-        let original_profile = if has_profile {
-            Some(json(&at(reader, root, base, &req.config_path)?)?)
-        } else {
-            None
-        };
-        let op = if let Some(original) = &original_profile {
-            let c: CheckConfig =
-                serde_json::from_value(original.clone()).map_err(|e| e.to_string())?;
-            let op = policy(root, &c)?;
-            previous = c.schema;
-            if !same_registries(&op.filemap, &p.filemap, &op.projects, &p.projects) {
-                return Err("registry path migration unsupported".into());
-            }
-            op
-        } else {
-            if !crate::wire::adopted_base_matches(p.adoption_base.as_deref(), base) {
-                return Err("base profile absent; explicit exact adoption_base required".into());
-            }
-            previous = "none".to_owned();
-            let mut adopted = (*p).clone();
-            adopted
-                .required_inputs
-                .retain(|path| base_tree.contains_key(path));
-            adopted
-        };
-        // Historical registrations retain all their structural checks and edges.
-        // Only missing file rows are deferred to the inventory-only repair gate;
-        // a genuinely unregistered endpoint has no old declarations to read.
-        let has_registration = p
-            .registration_config
-            .iter()
-            .chain(p.facts_config.iter())
-            .chain([&p.filemap, &p.projects])
-            .any(|path| base_tree.contains_key(path));
-        if crate::wire::first_registration(
-            has_profile,
-            has_registration,
-            p.adoption_base.as_deref(),
-            base,
-        ) {
-            unregistered_base = Some(base_tree);
-            None
-        } else {
-            let base_tools = endpoint_tools(reader, root, base, &op)?;
-            Some(snapshot(
-                reader,
-                runner,
-                root,
-                (base, base_tree),
-                original_profile
-                    .as_ref()
-                    .map(|doc| (req.config_path.as_str(), doc)),
-                op,
-                base_tools,
-                query,
-                program,
-                !has_profile,
-                true,
-            )?)
-        }
-    } else {
+    let Some(base) = base else {
         if !crate::wire::initial_parent_allowed(&reader.parents(root, &req.candidate)?) {
             return Err("initial requires parentless commit".into());
         }
-        previous = "none".to_owned();
-        None
+        return Ok(("none".to_owned(), None, None));
     };
-
-    Ok((previous, old, unregistered_base))
+    verify_oid(reader, root, base)?;
+    let base_tree = tree(reader, root, base)?;
+    let (previous, original_profile, op) = match base_history(
+        &base_tree,
+        &req.config_path,
+        p.registration_config.as_ref(),
+        p.facts_config.as_ref(),
+        &p.filemap,
+        &p.projects,
+        p.adoption_base.as_deref(),
+        base,
+    )? {
+        History::First => return Ok(("none".to_owned(), None, Some(base_tree))),
+        History::Stored => {
+            let original = json(&at(reader, root, base, &req.config_path)?)?;
+            let c: CheckConfig =
+                serde_json::from_value(original.clone()).map_err(|e| e.to_string())?;
+            let op = policy(root, &c)?;
+            if !same_registries(&op.filemap, &p.filemap, &op.projects, &p.projects) {
+                return Err("registry path migration unsupported".into());
+            }
+            (c.schema, Some(original), op)
+        }
+        History::Adopt => {
+            // Historical registrations still undergo structural and edge checks.
+            let mut adopted = (*p).clone();
+            adopted.required_inputs = tracked_inputs(&base_tree, &p.required_inputs);
+            ("none".to_owned(), None, adopted)
+        }
+    };
+    let base_tools = endpoint_tools(reader, root, base, &op)?;
+    let old = snapshot(
+        reader,
+        runner,
+        root,
+        (base, base_tree),
+        original_profile
+            .as_ref()
+            .map(|doc| (req.config_path.as_str(), doc)),
+        op,
+        base_tools,
+        query,
+        program,
+        original_profile.is_none(),
+        true,
+    )?;
+    Ok((previous, Some(old), None))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2239,7 +2216,7 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary f32145512d291cf0017d4ee076a8bac8f700d3e0de1d1a484ec69b3f4c0c911d Send admit_registration requests and a native transition, then resolve missing_plans, retirement_binding and apply_retirement.
+// verus-boundary 5bd26a4ad68922b8e4387f72611d0345ffb1a4e101fb26de25b68548da7b70ec Feed both identities to registration_route. Submit admit_registration requests and transition documents, then apply retirement_binding to ordered identities before replacement.
 fn registration_inputs(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2250,8 +2227,7 @@ fn registration_inputs(
     p: &Policy,
     query: &Query<'_>,
     program: &str,
-    registered_base: Option<&str>,
-    old: Option<&Snapshot>,
+    previous: Option<(&str, &Snapshot)>,
     new: &Snapshot,
     selected: &mut BTreeSet<String>,
 ) -> Result<RegistrationInputs, String> {
@@ -2268,12 +2244,13 @@ fn registration_inputs(
     }
     let mut environment_policy = object!({"values":p.environment,"inherit":p.inherit_environment});
     let mut declarations = object!(new.tools.values().cloned().collect::<Vec<_>>());
-    if registered_base.is_none() {
-        if let Some(config_path) = &p.registration_config {
-            let identity = new
-                .registration
-                .as_ref()
-                .ok_or("missing candidate registration")?;
+    match registration_route(
+        p.registration_config.as_ref(),
+        previous.map(|(oid, snapshot)| (oid, snapshot.registration.as_ref())),
+        new.registration.as_ref(),
+    )? {
+        RegistrationRoute::Local => {}
+        RegistrationRoute::Candidate(config_path, identity) => {
             let values = &identity.values;
             let cfg = &values[&identity.effective_path];
             if admit_registration(
@@ -2300,74 +2277,68 @@ fn registration_inputs(
                 (environment, environment_policy) = registered_environment(cfg, p)?;
             }
         }
-    }
-    if let (Some(config_path), Some((base, old))) =
-        (&p.registration_config, registered_base.zip(old))
-    {
-        let a_identity = old
-            .registration
-            .as_ref()
-            .ok_or("missing base registration")?;
-        let b_identity = new
-            .registration
-            .as_ref()
-            .ok_or("missing candidate registration")?;
-        let a = &a_identity.values;
-        let b = &b_identity.values;
-        let b_config = b
-            .get(&b_identity.effective_path)
-            .ok_or("missing effective candidate registration config")?;
-        admit_registration(
-            b_config["schema_version"].as_u64(),
-            true,
-            || {
-                check_registration_documents(
-                    query,
-                    program,
-                    config_path,
-                    b,
-                    &b_identity.effective_path,
-                )
-            },
-            || {
-                runner(
-                    root,
-                    "check-invocation-v1",
-                    &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
-                )
-            },
-        )?;
-        (environment, environment_policy) = registered_environment(b_config, p)?;
-        let retired: BTreeSet<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
-            .into_iter()
-            .cloned()
-            .collect();
-        // The caller already owns this binding and its process history.
-        reader.verify_config(root, &req.candidate)?;
-        let facts = reader.observation()?;
-        let (binding, offset) = source_observations::binding(&facts)?;
-        let git = offset.map(|_| object!({"config":p.facts_config,"git_facts":binding}));
-        let mode = if verify_checkout {
-            object!({"execute":{"environment":environment}})
-        } else {
-            object!("schedule")
-        };
-        let transition: TransitionReply<TransitionData> = query.read(
-            program,
-            "ci-transition-v1",
-            &object!({"config":config_path,"base":base,"candidate":req.candidate,
+        RegistrationRoute::Transition(config_path, base, a_identity, b_identity) => {
+            let a = &a_identity.values;
+            let b = &b_identity.values;
+            let b_config = b
+                .get(&b_identity.effective_path)
+                .ok_or("missing effective candidate registration config")?;
+            admit_registration(
+                b_config["schema_version"].as_u64(),
+                true,
+                || {
+                    check_registration_documents(
+                        query,
+                        program,
+                        config_path,
+                        b,
+                        &b_identity.effective_path,
+                    )
+                },
+                || {
+                    runner(
+                        root,
+                        "check-invocation-v1",
+                        &object!({"mode":"scoped-request","request":req,"config":b_config,"admit_entry":admit_entry}),
+                    )
+                },
+            )?;
+            (environment, environment_policy) = registered_environment(b_config, p)?;
+            let retired: BTreeSet<_> =
+                missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+            // The caller already owns this binding and its process history.
+            reader.verify_config(root, &req.candidate)?;
+            let facts = reader.observation()?;
+            let (binding, offset) = source_observations::binding(&facts)?;
+            let git = offset.map(|_| object!({"config":p.facts_config,"git_facts":binding}));
+            let mode = if verify_checkout {
+                object!({"execute":{"environment":environment}})
+            } else {
+                object!("schedule")
+            };
+            let transition: TransitionReply<TransitionData> = query.read(
+                program,
+                "ci-transition-v1",
+                &object!({"config":config_path,"base":base,"candidate":req.candidate,
                 "documents":[a,b],"mode":mode,"git":git,"retired":retired}),
-        )?;
-        let data = transition.checked(evidence, base, &req.candidate, &binding, offset)?;
-        retirement_binding(data.retirements.keys().eq(retired.iter()))?;
-        declarations = data.tools;
-        reused = data.reused;
-        conversion = data.conversion;
-        for (test, retirement) in data.retirements {
-            let replacement = retirement.replacement;
-            retirement_context[&test] = retirement.context;
-            removed.insert(test.clone(), replacement.clone());
-            apply_retirement(selected, &test, replacement);
+            )?;
+            let data = transition.checked(evidence, base, &req.candidate, &binding, offset)?;
+            retirement_binding(same_paths(
+                &data.retirements.keys().collect::<Vec<_>>(),
+                &retired.iter().collect::<Vec<_>>(),
+            ))?;
+            declarations = data.tools;
+            reused = data.reused;
+            conversion = data.conversion;
+            for (test, retirement) in data.retirements {
+                let replacement = retirement.replacement;
+                retirement_context[&test] = retirement.context;
+                removed.insert(test.clone(), replacement.clone());
+                apply_retirement(selected, &test, replacement);
+            }
         }
     }
 
@@ -2383,7 +2354,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 97ec8768449bfd8372c42706a51f5afb9728f0c7b83df4458c27fd5759f08f3f Pass Git, query and runner observations to candidate and inventory checks. Supply ordered keys to first_absent for adoption_issue and affected owners to check_before_registration before source planning.
+// verus-boundary 30b307a58365a203edb1fc41f9ea57eafa0dec345c006e6c02928d90f3d6aff5 Pass Git, query and runner observations to candidate and inventory checks. Use first_absent for adoption, registered_endpoint for consumption, registration and source planning, and check_before_registration for owner admission.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2507,18 +2478,13 @@ fn inventory_profile<I: Write, O: Read, C>(
             "base": base, "base_files": base_tree.len(), "candidate_files": new.tree.len()
         });
     }
-    let registered_base = base.filter(|_| old.is_some());
+    let registered = registered_endpoint(base, old.as_ref());
     let consumption = consumption::check_scoped(
         &(&*reader, root.as_path()),
-        registered_base,
+        registered.map(|(oid, _)| oid),
         &req.candidate,
         |oid| {
-            let endpoint = consumption::scoped_declarations(
-                oid,
-                &req.candidate,
-                &new,
-                registered_base.zip(old.as_ref()),
-            )?;
+            let endpoint = consumption::scoped_declarations(oid, &req.candidate, &new, registered)?;
             Some((&endpoint.filemap, endpoint.startup.as_ref()))
         },
         p.registration_config.as_deref(),
@@ -2564,8 +2530,7 @@ fn inventory_profile<I: Write, O: Read, C>(
                 &p,
                 &query,
                 program,
-                registered_base,
-                old.as_ref(),
+                registered,
                 &new,
                 &mut selected,
             )
@@ -2615,9 +2580,7 @@ fn inventory_profile<I: Write, O: Read, C>(
                 program.to_str().ok_or("non-UTF8 routes executable")?,
                 p.facts_config.as_deref().unwrap_or(&req.config_path),
                 adoption,
-                req.base
-                    .as_deref()
-                    .zip(old.as_ref())
+                registered
                     .map(|(oid, snapshot)| route_query::SourceEndpoint::scoped(oid, snapshot)),
                 route_query::SourceEndpoint::scoped(&req.candidate, &new),
                 &affected,
@@ -3017,6 +2980,38 @@ pub fn missing_plans<'a,V>(selected: &[&'a String], plans: &std::collections::BT
     missing
 }
 
+enum RegistrationRoute<'a,T> {
+    Local,
+    Candidate(&'a String,&'a T),
+    Transition(&'a String,&'a str,&'a T,&'a T),
+}
+
+/// Local policies need no registry. Otherwise reject a missing previous
+/// identity before inspecting the candidate and preserve endpoint order.
+fn registration_route<'a,T>(config:Option<&'a String>,before:Option<(&'a str,Option<&'a T>)>,
+    after:Option<&'a T>) -> (out:Result<RegistrationRoute<'a,T>,&'static str>)
+    ensures out == match (config,before,after) {
+        (None,_,_)=>Ok(RegistrationRoute::Local),
+        (Some(_),Some((_,None)),_)=>Err("missing base registration"),
+        (Some(_),_,None)=>Err("missing candidate registration"),
+        (Some(c),None,Some(b))=>Ok(RegistrationRoute::Candidate(c,b)),
+        (Some(c),Some((id,Some(a))),Some(b))=>Ok(RegistrationRoute::Transition(c,id,a,b)),
+    },
+{
+    let Some(path)=config else {return Ok(RegistrationRoute::Local);};
+    match before {
+        Some((id,old_identity))=>{
+            let Some(a)=old_identity else {return Err("missing base registration");};
+            let Some(b)=after else {return Err("missing candidate registration");};
+            Ok(RegistrationRoute::Transition(path,id,a,b))
+        },
+        None=>{
+            let Some(b)=after else {return Err("missing candidate registration");};
+            Ok(RegistrationRoute::Candidate(path,b))
+        },
+    }
+}
+
 pub fn registration_checks(version: Option<u64>, transition: bool) -> (checks: (bool,bool))
     ensures checks.0 == (version == Some(5u64)), checks.1 == (transition || version == Some(5u64)),
 {
@@ -3218,6 +3213,43 @@ fn configuration_edges<T,Q:FnOnce()->Result<Vec<T>,String>>(declaration:Option<&
     Ok(Some(read()?))
 }
 
+spec fn with_profile<T>(docs:Map<String,T>,profile:Option<(String,T)>,out:Map<String,T>) -> bool {
+    match profile {
+        Some((path,value))=>exists|key:String| key@ == path@ && out == docs.insert(key,value),
+        None=>out == docs,
+    }
+}
+
+/// Project documents take precedence over Git. The request profile overlays
+/// the result only after the projects document was obtained successfully.
+fn scoped_documents<T,F:FnOnce(&String)->Result<T,String>>(
+    documents:&mut std::collections::BTreeMap<String,T>,projects:String,
+    profile:Option<(String,T)>,read:F) -> (result:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(documents)),
+        !plan_exists(old(documents),&projects) ==> read.requires((&projects,)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(documents)),
+        match result {
+            Err(e)=> !plan_exists(old(documents),&projects) && read.ensures((&projects,),Err(e))
+                && final(documents)@ == old(documents)@,
+            Ok(())=>if plan_exists(old(documents),&projects) {
+                with_profile(old(documents)@,profile,final(documents)@)
+            } else {
+                exists|doc:T| #[trigger] read.ensures((&projects,),Ok(doc)) &&
+                    with_profile(old(documents)@.insert(projects,doc),profile,final(documents)@)
+            },
+        },
+{
+    if !documents.contains_key(&projects) {
+        let doc=read(&projects)?;
+        documents.insert(projects,doc);
+    }
+    let ghost before=documents@;
+    if let Some((path,value))=profile {documents.insert(path,value);}
+    assert(with_profile(before,profile,documents@));
+    Ok(())
+}
+
 /// Use the fixed endpoint's blob only for a tracked profile not already
 /// supplied by registration or the scoped request. Preserve the first error.
 fn load_profile<'a,T,V,F:FnOnce(&'a str)->Result<T,String>>(
@@ -3402,6 +3434,56 @@ pub fn seed_edge(seeds:&mut std::collections::BTreeSet<String>, kind:&str, from:
     if seed_target(kind) { seeds.insert(to.clone()); }
 }
 
+/// Lexicographic identity in the original wire order (from, kind, to).
+/// Use the deep view of the three strings for both insertion and lookup.
+type EdgeKey = (String,String,String);
+#[cfg(verus_keep_ghost)]
+type EdgeText = (Seq<char>,Seq<char>,Seq<char>);
+
+spec fn changed_edge_node(rows:Seq<&EdgeKey>,other:Set<EdgeText>,n:Seq<char>)->bool {
+    exists|i:int| 0 <= i < rows.len() && !other.contains(rows[i].deep_view()) &&
+        (rows[i].0@ == n || (rows[i].1@ != "test-execution"@ && rows[i].2@ == n))
+}
+
+fn seed_unmatched(seeds:&mut std::collections::BTreeSet<String>,rows:&[&EdgeKey],
+    other:&std::collections::BTreeSet<EdgeKey>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::laws_cmp::obeys_cmp::<EdgeKey>(),vstd::laws_cmp::obeys_cmp_deep_eq::<EdgeKey>(),vstd::std_specs::btree::btree_set_inv(other),
+        vstd::std_specs::btree::btree_set_inv(old(seeds)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+            old(seeds).deep_view().contains(n) || changed_edge_node(rows@,other.deep_view(),n),
+{
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::laws_cmp::obeys_cmp::<EdgeKey>(),vstd::laws_cmp::obeys_cmp_deep_eq::<EdgeKey>(),vstd::std_specs::btree::btree_set_inv(other),
+            vstd::std_specs::btree::btree_set_inv(seeds),
+            forall|n:Seq<char>| #[trigger] seeds.deep_view().contains(n) <==>
+                old(seeds).deep_view().contains(n) ||
+                exists|j:int| 0 <= j < i && !other.deep_view().contains(rows@[j].deep_view()) &&
+                    (rows@[j].0@ == n || (rows@[j].1@ != "test-execution"@ && rows@[j].2@ == n)),
+    {
+        let edge=rows[i];
+        if !other.contains(edge) { seed_edge(seeds,edge.1.as_str(),&edge.0,&edge.2); }
+    }
+}
+
+/// Both directed differences use the opposite endpoint's complete edge identity.
+fn seed_edge_changes(seeds:&mut std::collections::BTreeSet<String>,
+    before:&std::collections::BTreeSet<EdgeKey>,after:&std::collections::BTreeSet<EdgeKey>,
+    left:&[&EdgeKey],right:&[&EdgeKey])
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::laws_cmp::obeys_cmp::<EdgeKey>(),vstd::laws_cmp::obeys_cmp_deep_eq::<EdgeKey>(),vstd::std_specs::btree::btree_set_inv(before),
+        vstd::std_specs::btree::btree_set_inv(after),vstd::std_specs::btree::btree_set_inv(old(seeds)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
+        forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
+            old(seeds).deep_view().contains(n) || changed_edge_node(left@,after.deep_view(),n)
+                || changed_edge_node(right@,before.deep_view(),n),
+{
+    seed_unmatched(seeds,left,after);
+    seed_unmatched(seeds,right,before);
+}
+
 /// Preserve all prior selections, including graph results that have no additional cause.
 pub fn include_nodes(selected:&mut std::collections::BTreeSet<String>, additions:&[&String])
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
@@ -3513,12 +3595,12 @@ fn seed_projects<'a,F:FnOnce()->Vec<&'a String>,G:FnOnce()->Vec<&'a String>>(
 
 type TestOps<'a> = (&'a String,&'a Vec<String>);
 
-spec fn consumes(row:TestOps, op:&str) -> bool {
-    exists|i:int| 0 <= i < row.1.len() && (#[trigger] row.1@[i])@ == op@
+spec fn consumes(row:TestOps, op:Seq<char>) -> bool {
+    exists|i:int| 0 <= i < row.1.len() && (#[trigger] row.1@[i])@ == op
 }
 
 fn consumes_operation(row:TestOps, op:&str) -> (yes:bool)
-    ensures yes == consumes(row,op),
+    ensures yes == consumes(row,op@),
 {
     for i in 0..row.1.len()
         invariant forall|j:int| 0 <= j < i ==> (#[trigger] row.1@[j])@ != op@,
@@ -3528,17 +3610,17 @@ fn consumes_operation(row:TestOps, op:&str) -> (yes:bool)
     false
 }
 
-spec fn consumers<'a>(rows:Seq<TestOps<'a>>,op:&str) -> Seq<&'a String> {
+spec fn consumers<'a>(rows:Seq<TestOps<'a>>,op:Seq<char>) -> Seq<&'a String> {
     rows.filter(|row:TestOps| consumes(row,op)).map_values(|row:TestOps| row.0)
 }
 
 fn append_consumers<'a>(out:&mut Vec<&'a String>, op:&str, rows:&[TestOps<'a>])
-    ensures final(out)@ == old(out)@ + consumers(rows@,op),
+    ensures final(out)@ == old(out)@ + consumers(rows@,op@),
 {
-    let ghost uses = |row:TestOps| consumes(row,op);
+    let ghost uses = |row:TestOps| consumes(row,op@);
     for i in 0..rows.len()
-        invariant uses == (|row:TestOps| consumes(row,op)),
-            out@ == old(out)@ + consumers(rows@.take(i as int),op),
+        invariant uses == (|row:TestOps| consumes(row,op@)),
+            out@ == old(out)@ + consumers(rows@.take(i as int),op@),
     {
         let row=rows[i];
         proof {
@@ -3546,7 +3628,7 @@ fn append_consumers<'a>(out:&mut Vec<&'a String>, op:&str, rows:&[TestOps<'a>])
             rows@.take(i as int).lemma_filter_push(row,uses);
         }
         if consumes_operation(row,op) { out.push(row.0); }
-        assert(out@ =~= old(out)@ + consumers(rows@.take(i+1),op));
+        assert(out@ =~= old(out)@ + consumers(rows@.take(i+1),op@));
     }
     assert(rows@.take(rows.len() as int) =~= rows@);
 }
@@ -3558,7 +3640,7 @@ fn operation_delta<'a>(seeds:&mut std::collections::BTreeSet<String>,op:&str,
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(old(seeds)),
     ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
-        tests@ == consumers(before@,op) + consumers(after@,op),
+        tests@ == consumers(before@,op@) + consumers(after@,op@),
         forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
             old(seeds).deep_view().contains(n) ||
             (owners@[0] matches Some(a) && a@ == n) || (owners@[1] matches Some(b) && b@ == n),
@@ -3568,34 +3650,57 @@ fn operation_delta<'a>(seeds:&mut std::collections::BTreeSet<String>,op:&str,
     let mut tests=Vec::new();
     append_consumers(&mut tests,op,before);
     append_consumers(&mut tests,op,after);
-    assert(tests@ =~= consumers(before@,op) + consumers(after@,op));
+    assert(tests@ =~= consumers(before@,op@) + consumers(after@,op@));
     tests
 }
 
-type OperationChange<'a> = (&'a str,[Option<&'a String>;2]);
+type Ownership<'a,T> = (&'a OperationTable<T>,&'a std::collections::BTreeMap<String,String>);
 type OperationHit<'a> = (&'a str,Vec<&'a String>);
 
-spec fn contributes(row:OperationChange, node:Seq<char>) -> bool {
-    (row.1@[0] matches Some(a) && a@ == node) || (row.1@[1] matches Some(b) && b@ == node)
+// read_operations registers each project's node before adding its actions.
+spec fn indexed<T>(endpoint:Ownership<T>) -> bool {
+    vstd::std_specs::btree::btree_map_inv(endpoint.0) &&
+    vstd::std_specs::btree::btree_map_inv(endpoint.1) &&
+    forall|k:String| #[trigger] endpoint.0@.contains_key(k) ==>
+        plan_exists(endpoint.1,&endpoint.0@[k].0)
+}
+
+spec fn contributes<T>(endpoint:Ownership<T>, op:&String, node:Seq<char>) -> bool {
+    exists|k:String| #[trigger] endpoint.0@.contains_key(k) && k@ == op@ &&
+        endpoint.1.deep_view().contains_pair(endpoint.0@[k].0@,node)
+}
+
+fn operation_owner<'a,T>(endpoint:Ownership<'a,T>,op:&String) -> (owner:Option<&'a String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        indexed(endpoint),
+    ensures forall|n:Seq<char>| #[trigger] contributes(endpoint,op,n) <==>
+        (owner matches Some(v) && v@ == n),
+{
+    match endpoint.0.get(op) {
+        Some(row)=>Some(endpoint.1.get(&row.0).unwrap()),
+        None=>None,
+    }
 }
 
 /// Keep the endpoint tables lazy, but visit every changed operation, including
 /// operations that have an owner and no remaining test binding.
-fn operation_deltas<'a,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
-    seeds:&mut std::collections::BTreeSet<String>,rows:&[OperationChange<'a>],bindings:F)
+fn operation_deltas<'a,T,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
+    seeds:&mut std::collections::BTreeSet<String>,rows:&[&'a String],
+    before:Ownership<T>,after:Ownership<T>,bindings:F)
     -> (out:Vec<OperationHit<'a>>)
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(old(seeds)),
-        rows.len() != 0 ==> bindings.requires(()),
+        indexed(before),indexed(after),rows.len() != 0 ==> bindings.requires(()),
     ensures vstd::std_specs::btree::btree_set_inv(final(seeds)),
         out.len() == rows.len(),
         forall|n:Seq<char>| #[trigger] final(seeds).deep_view().contains(n) <==>
             old(seeds).deep_view().contains(n) ||
-            exists|j:int| 0 <= j < rows.len() && contributes(rows@[j],n),
+            exists|j:int| 0 <= j < rows.len() &&
+                (contributes(before,rows@[j],n) || contributes(after,rows@[j],n)),
         rows.len() > 0 ==> exists|a:Vec<TestOps>,b:Vec<TestOps>| #[trigger] bindings.ensures((),(a,b)) &&
             forall|j:int| 0 <= j < rows.len() ==>
-                out@[j].0 == rows@[j].0 &&
-                out@[j].1@ == consumers(a@,rows@[j].0) + consumers(b@,rows@[j].0),
+                out@[j].0@ == rows@[j]@ &&
+                out@[j].1@ == consumers(a@,rows@[j]@) + consumers(b@,rows@[j]@),
 {
     let mut out=Vec::new();
     if rows.len() == 0 {return out;}
@@ -3603,15 +3708,17 @@ fn operation_deltas<'a,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
     for i in 0..rows.len()
         invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
             vstd::std_specs::btree::btree_set_inv(seeds),
-            out.len() == i,
+            indexed(before),indexed(after),out.len() == i,
             forall|n:Seq<char>| #[trigger] seeds.deep_view().contains(n) <==>
                 old(seeds).deep_view().contains(n) ||
-                exists|j:int| 0 <= j < i && contributes(rows@[j],n),
+                exists|j:int| 0 <= j < i &&
+                    (contributes(before,rows@[j],n) || contributes(after,rows@[j],n)),
             forall|j:int| 0 <= j < i ==>
-                out@[j].0 == rows@[j].0 &&
-                out@[j].1@ == consumers(a@,rows@[j].0) + consumers(b@,rows@[j].0),
+                out@[j].0@ == rows@[j]@ &&
+                out@[j].1@ == consumers(a@,rows@[j]@) + consumers(b@,rows@[j]@),
     {
-        let (op,owners)=rows[i];
+        let owners=[operation_owner(before,rows[i]),operation_owner(after,rows[i])];
+        let op=rows[i].as_str();
         let tests=operation_delta(seeds,op,owners,&a,&b);
         out.push((op,tests));
     }
@@ -3739,6 +3846,80 @@ pub fn admit_candidate<C:FnOnce()->Result<(),String>,O:FnOnce()->Result<(),Strin
     if !profile()? { return Err("config does not match candidate/request".to_string()); }
     if check { checkout()?; }
     Ok(())
+}
+
+enum History { Stored, Adopt, First }
+
+/// A registered path at either configured location prevents first adoption.
+/// A stored profile always wins, including when no adoption base was supplied.
+fn base_history(tree:&InventoryTree,profile:&String,config:Option<&String>,facts:Option<&String>,
+    filemap:&String,projects:&String,declared:Option<&str>,base:&str)
+    -> (history:Result<History,&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tree),
+    ensures history == if plan_exists(tree,profile) {Ok(History::Stored)}
+        else if !(declared matches Some(oid) && oid@ == base@) {
+            Err("base profile absent; explicit exact adoption_base required")
+        } else if plan_exists(tree,filemap) || plan_exists(tree,projects) ||
+            (config matches Some(c) && plan_exists(tree,c)) ||
+            (facts matches Some(f) && plan_exists(tree,f)) {Ok(History::Adopt)}
+        else {Ok(History::First)},
+{
+    if tree.contains_key(profile) {return Ok(History::Stored);}
+    if !adopted_base_matches(declared,base) {
+        return Err("base profile absent; explicit exact adoption_base required");
+    }
+    let registered=match config {Some(path)=>tree.contains_key(path),None=>false} ||
+        match facts {Some(path)=>tree.contains_key(path),None=>false} ||
+        tree.contains_key(filemap) || tree.contains_key(projects);
+    if first_registration(false,registered,declared,base) {Ok(History::First)}
+    else {Ok(History::Adopt)}
+}
+
+fn tracked_inputs(tree:&InventoryTree,inputs:&[String])->(out:Vec<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tree),
+    ensures out.deep_view() == inputs@.filter(|p:String| plan_exists(tree,&p)).map_values(|p:String|p@),
+{
+    let mut out:Vec<String>=Vec::new();
+    let ghost keep=|p:String| plan_exists(tree,&p);
+    for i in 0..inputs.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(tree),
+            keep == (|p:String| plan_exists(tree,&p)),
+            out.deep_view() == inputs@.take(i as int).filter(keep).map_values(|p:String|p@),
+    {
+        let path=&inputs[i];
+        proof {
+            assert(inputs@.take(i+1) =~= inputs@.take(i as int).push(*path));
+            inputs@.take(i as int).lemma_filter_push(*path,keep);
+        }
+        if tree.contains_key(path) {
+            let ghost prior=out.deep_view();
+            out.push(path.clone());
+            assert(keep(*path));
+            assert(out.deep_view() =~= prior.push(path@));
+            assert(inputs@.take(i+1).filter(keep).map_values(|p:String|p@) =~= prior.push(path@));
+        }
+        assert(out.deep_view() =~= inputs@.take(i+1).filter(keep).map_values(|p:String|p@));
+    }
+    assert(inputs@.take(inputs.len() as int) =~= inputs@);
+    out
+}
+
+/// A Git base without a registered snapshot is not a transition endpoint.
+/// Keep the commit and the very same snapshot paired for all three consumers.
+fn registered_endpoint<'a,T>(base:Option<&'a str>,old_snapshot:Option<&'a T>)
+    -> (previous:Option<(&'a str,&'a T)>)
+    ensures previous == match (base,old_snapshot) {
+        (Some(oid),Some(snapshot))=>Some((oid,snapshot)),
+        _=>None,
+    },
+{
+    match (base,old_snapshot) {
+        (Some(oid),Some(snapshot))=>Some((oid,snapshot)),
+        _=>None,
+    }
 }
 
 /// The registered path order determines the first error, including when
@@ -4219,21 +4400,45 @@ fn collect_bindings<'a,T>(out:&mut Vec<BindingHit<'a>>,rows:&[TestOps<'a>],
     assert(rows@.take(rows.len() as int) =~= rows@);
 }
 
+type Literal<'a> = (&'a String,&'a String);
+
+spec fn same_literals(a:Seq<Literal>,b:Seq<Literal>) -> bool {
+    a.len() == b.len() && forall|i:int| 0 <= i < a.len() ==>
+        a[i].0@ == b[i].0@ && a[i].1@ == b[i].1@
+}
+
+/// BTreeMap and BTreeSet expose both policies in the same key order.
+fn environment_changed(a:&[Literal],b:&[Literal],x:&[&String],y:&[&String]) -> (changed:bool)
+    ensures changed == (!same_literals(a@,b@) || !aligned(x@,y@)),
+{
+    if a.len()!=b.len() {return true;}
+    for i in 0..a.len()
+        invariant a.len()==b.len(),forall|j:int| 0 <= j < i ==>
+            a@[j].0@ == b@[j].0@ && a@[j].1@ == b@[j].1@,
+    {
+        if a[i].0.as_str()!=b[i].0.as_str() || a[i].1.as_str()!=b[i].1.as_str() {
+            return true;
+        }
+    }
+    !same_paths(x,y)
+}
+
 /// Skip both scans when neither tools nor environment changed. Otherwise
 /// retain each endpoint's matches, even for tests removed on the other side.
 fn binding_changes<'a,T,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
-    changed:&Tools,literals:bool,inherited:bool,before:&OperationTable<T>,after:&OperationTable<T>,read:F)
+    changed:&Tools,a:&[Literal],b:&[Literal],x:&[&String],y:&[&String],
+    before:&OperationTable<T>,after:&OperationTable<T>,read:F)
     -> (out:(bool,Vec<BindingHit<'a>>))
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(before),
         vstd::std_specs::btree::btree_map_inv(after),
-        changed@.len() > 0 || literals || inherited ==> read.requires(()),
-    ensures out.0 == (literals || inherited),
-        if changed@.len() == 0 && !literals && !inherited {out.1.len() == 0}
+        changed@.len() > 0 || !same_literals(a@,b@) || !aligned(x@,y@) ==> read.requires(()),
+    ensures out.0 == (!same_literals(a@,b@) || !aligned(x@,y@)),
+        if changed@.len() == 0 && same_literals(a@,b@) && aligned(x@,y@) {out.1.len() == 0}
         else {exists|a:Vec<TestOps>,b:Vec<TestOps>| #[trigger] read.ensures((),(a,b)) &&
             hit_rows(out.1@) == binding_hits(a@,before,changed,out.0) + binding_hits(b@,after,changed,out.0)},
 {
-    let environment=literals || inherited;
+    let environment=environment_changed(a,b,x,y);
     let mut out=Vec::new();
     if changed.len() != 0 || environment {
         let (a,b)=read();
@@ -4555,13 +4760,17 @@ fn verify_link<'a,R:FnOnce()->Result<String,String>,V:FnOnce(&'a str)->Result<()
 pub enum EdgeAction { Unsupported, WrongJudge, Trigger, Unresolved, Unbound, WrongTest, Insert }
 
 pub open spec fn edge_policy(kind:&str,judge:bool,test:bool,source:bool,target:bool,bound:bool)->EdgeAction {
-    if kind@ == "judge-trigger"@ {
+    edge_decision(kind@,judge,test,source,target,bound)
+}
+
+pub open spec fn edge_decision(kind:Seq<char>,judge:bool,test:bool,source:bool,target:bool,bound:bool)->EdgeAction {
+    if kind == "judge-trigger"@ {
         if judge { EdgeAction::Trigger } else { EdgeAction::WrongJudge }
-    } else if kind@ != "compile"@ && kind@ != "build-input"@ && kind@ != "runtime-input"@ && kind@ != "test-execution"@ {
+    } else if kind != "compile"@ && kind != "build-input"@ && kind != "runtime-input"@ && kind != "test-execution"@ {
         EdgeAction::Unsupported
     } else if !source || !target { EdgeAction::Unresolved }
-    else if kind@ == "test-execution"@ && (!test || !bound) { EdgeAction::Unbound }
-    else if kind@ != "test-execution"@ && test { EdgeAction::WrongTest }
+    else if kind == "test-execution"@ && (!test || !bound) { EdgeAction::Unbound }
+    else if kind != "test-execution"@ && test { EdgeAction::WrongTest }
     else { EdgeAction::Insert }
 }
 
@@ -4603,21 +4812,26 @@ fn has_namespace(to:&[u8],prefix:&[u8])->(ok:bool)
 
 /// Triggers are consumed outside the dependency graph. Only a normal
 /// admissible edge gets an insertion attempt, with None denoting a duplicate.
-fn record_edge<F:FnOnce()->bool>(kind:&str,to:&str,source:bool,target:bool,bound:bool,insert:F)
+fn record_edge(edges:&mut std::collections::BTreeSet<EdgeKey>,nodes:&std::collections::BTreeSet<String>,
+    bindings:&std::collections::BTreeMap<String,Vec<String>>,edge:EdgeKey)
     -> (out:Option<EdgeAction>)
-    requires insert.requires(()),
-    ensures ({
-        let action=edge_policy(kind,edge_namespace(to.spec_bytes(),b"judge:"@),
-            edge_namespace(to.spec_bytes(),b"test:"@),source,target,bound);
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::laws_cmp::obeys_cmp::<EdgeKey>(),vstd::laws_cmp::obeys_cmp_deep_eq::<EdgeKey>(),vstd::std_specs::btree::btree_set_inv(old(edges)),
+        vstd::std_specs::btree::btree_set_inv(nodes),vstd::std_specs::btree::btree_map_inv(bindings),
+    ensures vstd::std_specs::btree::btree_set_inv(final(edges)), ({
+        let to=vstd::utf8::encode_utf8(edge.2@);
+        let action=edge_decision(edge.1@,edge_namespace(to,b"judge:"@),edge_namespace(to,b"test:"@),
+            nodes.deep_view().contains(edge.0@),nodes.deep_view().contains(edge.2@),plan_exists(bindings,&edge.2));
         if action is Insert {
-            (insert.ensures((),true) && out == Some(EdgeAction::Insert))
-                || (insert.ensures((),false) && out == None)
-        } else {out == Some(action)}
+            final(edges).deep_view() == old(edges).deep_view().insert(edge.deep_view()) &&
+                out == (if old(edges).deep_view().contains(edge.deep_view()) {None} else {Some(EdgeAction::Insert)})
+        } else {out == Some(action) && final(edges).deep_view() == old(edges).deep_view()}
     }),
 {
-    let action=edge_action(kind,has_namespace(to.as_bytes(),b"judge:"),has_namespace(to.as_bytes(),b"test:"),
-        source,target,bound);
-    if matches!(action,EdgeAction::Insert) && !insert() {return None;}
+    let to=edge.2.as_str().as_bytes();
+    let action=edge_action(edge.1.as_str(),has_namespace(to,b"judge:"),has_namespace(to,b"test:"),
+        nodes.contains(&edge.0),nodes.contains(&edge.2),bindings.contains_key(&edge.2));
+    if matches!(action,EdgeAction::Insert) && !edges.insert(edge) {return None;}
     Some(action)
 }
 
