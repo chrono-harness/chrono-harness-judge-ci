@@ -50,6 +50,56 @@ pub fn stream_byte_count(previous: u64, written: u64) -> (next: Option<u64>)
 {
     previous.checked_add(written)
 }
+
+/// Preserve the search order and stop observing paths at the first hit.
+pub fn first_file<F:Fn(usize)->bool>(count:usize, regular:F) -> (found:Option<usize>)
+    requires forall|i:usize| i < count ==> regular.requires((i,)),
+    ensures match found {
+        Some(i) => i < count && regular.ensures((i,),true)
+            && forall|j:usize| j < i ==> regular.ensures((j,),false),
+        None => forall|j:usize| j < count ==> regular.ensures((j,),false),
+    },
+{
+    for i in 0..count
+        invariant forall|j:usize| j < count ==> regular.requires((j,)),
+            forall|j:usize| j < i ==> regular.ensures((j,),false),
+    {
+        if regular(i) { return Some(i); }
+    }
+    None
+}
+
+/// An explicit path never needs PATH. A supplied search list wins over the host.
+pub fn program_search<T,F:FnOnce()->Option<T>>(explicit:bool, supplied:Option<T>, host:F)
+    -> (out:Result<Option<T>, &'static str>)
+    requires !explicit && supplied is None ==> host.requires(()),
+    ensures if explicit { out == Ok(None) }
+        else if supplied is Some { out == Ok(supplied) }
+        else { match out {
+            Ok(s) => s is Some && host.ensures((),s),
+            Err(e) => e == "PATH is missing" && host.ensures((),None),
+        } },
+{
+    if explicit { return Ok(None); }
+    if supplied.is_some() { return Ok(supplied); }
+    match host() {
+        Some(value) => Ok(Some(value)),
+        None => Err("PATH is missing"),
+    }
+}
+
+pub fn component_allowed<E>(observed: Result<bool,E>, missing:bool)
+    -> (out:Result<bool,E>)
+    ensures out == match observed {
+        Ok(link) => Ok(!link),
+        Err(e) => if missing { Ok(true) } else { Err(e) },
+    },
+{
+    match observed {
+        Ok(link) => Ok(!link),
+        Err(e) => if missing { Ok(true) } else { Err(e) },
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -90,33 +140,34 @@ pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
     copy_hashed(input, std::io::sink())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6468062e28330efceb47df17e109f30cabfc29f4a764f7bbdb7ba20a4177808e Select the first file reported by the operating system in candidate order.
+// verus-boundary b585b5fb00db02aee939e11880372210be46b09f589e40efafe5937f4321eccd Observe native candidate metadata in first_file order and return the selected path.
 pub fn resolve_program(
     root: &Path,
     program: &str,
     search: Option<&str>,
 ) -> Result<PathBuf, String> {
-    program_candidates(root, program, search)?
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("executable not found: {program}"))
+    let mut candidates = program_candidates(root, program, search)?;
+    let index = first_file(candidates.len(), |i| candidates[i].is_file())
+        .ok_or_else(|| format!("executable not found: {program}"))?;
+    Ok(candidates.swap_remove(index))
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d5030cdf8ca87f69518588d2b3e93ac92ea3afce9d93e2de51600ffa79d79ccd Resolve absolute or PATH-relative native executable paths from the host environment.
+// verus-boundary 1487db8e62e4b8e13d96fa2d5cfe8ec6fa3056a37ca24acd35fb08054048925f Join native paths and supply PATH to program_search only on demand.
 pub(crate) fn program_candidates(
     root: &Path,
     program: &str,
     search: Option<&str>,
 ) -> Result<Vec<PathBuf>, String> {
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
-    if program.contains('/') {
+    let Some(path) = program_search(
+        program.contains('/'),
+        search.map(std::ffi::OsString::from),
+        || std::env::var_os("PATH"),
+    )?
+    else {
         return Ok(vec![root.join(program)]);
-    }
-    let path = search
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("PATH"))
-        .ok_or("PATH is missing")?;
+    };
     Ok(std::env::split_paths(&path)
         .map(|dir| root.join(dir).join(program))
         .collect())
@@ -132,19 +183,18 @@ pub fn relative_path(relative: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ae7b851d676bfd68b0bc79ffc9c4e7d66e7ce8d98348e42b7cc371d2240d7526 Inspect each native component with symlink_metadata after relative_path succeeds.
+// verus-boundary 5351f8b38eac465891691840ea831860f27d271f7dc2cd9758dce850a6b9ece3 Inspect each native component with symlink_metadata and apply component_allowed after relative_path succeeds.
 pub fn no_symlink_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     relative_path(relative)?;
     let mut path = root.to_owned();
     for part in Path::new(relative).components() {
         path.push(part);
-        match fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!("symlink path is not allowed: {}", path.display()));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.to_string()),
+        let observed = fs::symlink_metadata(&path).map(|m| m.file_type().is_symlink());
+        let missing = observed
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        if !component_allowed(observed, missing).map_err(|e| e.to_string())? {
+            return Err(format!("symlink path is not allowed: {}", path.display()));
         }
     }
     Ok(path)

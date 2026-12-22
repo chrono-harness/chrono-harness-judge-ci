@@ -244,11 +244,9 @@ pub fn full_oid(s: &str) -> Result<(), String> {
     Ok(())
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7847133e195d70f3286cea6231353006caba4ab18ec2341364b03d0ac615eac9 Require valid_oid_bytes and query the snapshot reader for the supplied object.
+// verus-boundary 9574114cba619370bce0850eb734d31e1a0d30a6452ca2dcb0abdf57b655cd5e Use after_success to consult the snapshot reader only after full_oid accepts the bytes.
 fn verify_oid(reader: &Reader, root: &Path, oid: &str) -> Result<(), String> {
-    full_oid(oid)?;
-    reader.verify_oid(root, oid)?;
-    Ok(())
+    collect::after_success(full_oid(oid), || reader.verify_oid(root, oid).map(|_| ()))
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 24955a05a14d616a1c650a8b1b2d3aa6640e93fa55fef48419682eda0cb56a44 Validate the lexical path and ask the registered reader for the pinned blob.
@@ -305,30 +303,25 @@ pub fn check_tree_alias(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8a8240e13e40831a56c859e49a6ac409d85653d0f0cfa32f90e32954e4615e98 Deserialize profile policy and supply native environment, path and tool fields to profile_version, inherited_key_allowed, operation_bounds and units::validate.
+// verus-boundary 2a55d27288df4825cdab51e78741fd34e024b492a14f46ff677b1f1f27f3a73d Project native fields into profile_version, profile_environment, facts_path, verify_in_order, operation_bounds and units::validate.
 fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     units::reference_publication(root, c)?;
     let needs_facts = profile_version(&c.schema, c.policy.get("facts_config").is_some())?;
     let p: Policy = serde_json::from_value(c.policy.clone()).map_err(|e| e.to_string())?;
-    if p.registration_config.is_some() && !p.inherit_environment.is_empty() {
-        return Err(
-            "registered environments select inherited inputs in registration_config".into(),
-        );
-    }
-    if p.inherit_environment.iter().any(|key| {
-        !inherited_key_allowed(
-            key.as_bytes(),
-            key == "CHRONO_PROCESS_FDS",
-            p.environment.contains_key(key),
-        )
-    }) {
-        return Err("invalid or overlapping inherited operation environment key".into());
-    }
-    if needs_facts {
-        let path = p
-            .facts_config
-            .as_deref()
-            .ok_or("v2 requires facts_config")?;
+    profile_environment(
+        p.registration_config.is_some(),
+        p.inherit_environment.len(),
+        || {
+            p.inherit_environment.iter().all(|key| {
+                inherited_key_allowed(
+                    key.as_bytes(),
+                    key == "CHRONO_PROCESS_FDS",
+                    p.environment.contains_key(key),
+                )
+            })
+        },
+    )?;
+    if let Some(path) = facts_path(needs_facts, p.facts_config.as_deref())? {
         relative_path(path)?;
         if !artifact_matches(b".chrono-harness/", path.as_bytes(), true) {
             return Err("facts_config must reside in .chrono-harness/".into());
@@ -336,18 +329,20 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     }
     relative_path(&p.filemap)?;
     relative_path(&p.projects)?;
-    if p.artifacts.is_empty() {
-        return Err("artifact declarations required".into());
-    }
-    for a in &p.artifacts {
-        relative_path(a.strip_suffix('/').unwrap_or(a))?;
-    }
-    if !p.in_artifact_directory(&c.report_path) {
-        return Err("report must reside in declared artifact directory".into());
-    }
-    for v in &p.required_inputs {
-        relative_path(v)?
-    }
+    let artifacts = &p.artifacts;
+    require_artifacts(artifacts.len())?;
+    collect::verify_in_order(artifacts.len(), |i| {
+        let a = &artifacts[i];
+        relative_path(a.strip_suffix('/').unwrap_or(a)).err()
+    })
+    .map_err(|(_, e)| e)?;
+    let report = report_directory(p.in_artifact_directory(&c.report_path));
+    collect::after_success(report.map_err(String::from), || {
+        collect::verify_in_order(p.required_inputs.len(), |i| {
+            relative_path(&p.required_inputs[i]).err()
+        })
+        .map_err(|(_, e)| e)
+    })?;
     if p.registration_config.is_none() {
         for (k, v) in &p.tools {
             id(k)?;
@@ -1818,7 +1813,7 @@ struct Profile {
 }
 #[cfg(not(verus_keep_ghost))]
 impl Profile {
-    // verus-boundary 27317c841b9128dcd6f5f7e61a175bb9be0ded4fe417d609e4a3722b9e72dccc Read the checked profile bytes, apply request_header and profile_matches and deserialize the policy.
+// verus-boundary 15a31e37a342a2ac0ac32390cb3a49f96996915fb1a92bd7d5acb28bf66d27af Read the profile bytes and apply request_header, profile_matches and selection_format before policy admission.
     fn load(req: &Request) -> Result<Self, String> {
         if !crate::wire::request_header(&req.scope, &req.protocol, &req.request_id) {
             return Err("invalid request protocol/identity".into());
@@ -1831,14 +1826,11 @@ impl Profile {
         let config: CheckConfig = decode(&bytes)?;
         // Only the candidate selects a report format. Fixed baseline policy is
         // input data for DELTA planning and never selects an old formatter.
-        if config
-            .policy
-            .get("selection_evidence")
-            .is_some_and(|v| v != "reachable-graph/v1")
-        {
-            return Err("unsupported selection_evidence representation".into());
-        }
-        let policy = policy(&req.host_root, &config)?;
+        let representation = config.policy.get("selection_evidence").map(Value::as_str);
+        let policy = collect::after_success(
+            selection_format(representation).map_err(String::from),
+            || policy(&req.host_root, &config),
+        )?;
         Ok(Self {
             bytes,
             config,
@@ -3161,6 +3153,56 @@ pub fn compact_receipts<F: FnOnce() -> bool>(retained: bool, has_receipts: F) ->
     ensures if retained { !compact } else { has_receipts.ensures((), compact) },
 {
     !retained && has_receipts()
+}
+
+pub fn selection_format(value:Option<Option<&str>>) -> (out:Result<(), &'static str>)
+    ensures out == if value is None || (value matches Some(Some(s)) && s@ == "reachable-graph/v1"@)
+        { Ok(()) } else { Err("unsupported selection_evidence representation") },
+{
+    match value {
+        None => Ok(()),
+        Some(Some(s)) if s == "reachable-graph/v1" => Ok(()),
+        _ => Err("unsupported selection_evidence representation"),
+    }
+}
+
+pub fn profile_environment<F:FnOnce()->bool>(registered:bool, inherited:usize, allowed:F)
+    -> (out:Result<(), &'static str>)
+    requires !registered || inherited == 0 ==> allowed.requires(()),
+    ensures if registered && inherited > 0 {
+        out == Err("registered environments select inherited inputs in registration_config")
+    } else {
+        (allowed.ensures((),true) && out == Ok(())) ||
+        (allowed.ensures((),false) && out == Err("invalid or overlapping inherited operation environment key"))
+    },
+{
+    if registered && inherited != 0 {
+        return Err("registered environments select inherited inputs in registration_config");
+    }
+    if !allowed() { return Err("invalid or overlapping inherited operation environment key"); }
+    Ok(())
+}
+
+pub fn facts_path(needed:bool, path:Option<&str>) -> (out:Result<Option<&str>, &'static str>)
+    ensures out == if !needed { Ok(None) } else if path is None {
+        Err("v2 requires facts_config")
+    } else { Ok(path) },
+{
+    if !needed { return Ok(None); }
+    if path.is_none() { return Err("v2 requires facts_config"); }
+    Ok(path)
+}
+
+pub fn require_artifacts(count:usize) -> (out:Result<(), &'static str>)
+    ensures out == if count == 0 { Err("artifact declarations required") } else { Ok(()) },
+{
+    if count == 0 { Err("artifact declarations required") } else { Ok(()) }
+}
+
+pub fn report_directory(declared:bool) -> (out:Result<(), &'static str>)
+    ensures out == if declared { Ok(()) } else { Err("report must reside in declared artifact directory") },
+{
+    if declared { Ok(()) } else { Err("report must reside in declared artifact directory") }
 }
 
 pub fn profile_version(schema: &str, facts: bool) -> (needs_facts: Result<bool, &'static str>)

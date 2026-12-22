@@ -4,7 +4,7 @@ use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 551a11d8b3d7086ae50f1208dc30f6ef5fc84d27a7ae853865b2509cfd0fbf7a Use the Serde visitor protocol to deserialize a JSON value recursively.
+// verus-boundary 2627fa86dad7719f62acdb7ed5c4c39bdedd9e277897a012aa7ca0535b052515 Use the Serde visitor protocol to deserialize a JSON value recursively.
 fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     struct Strict;
     impl<'de> serde::de::Visitor<'de> for Strict {
@@ -55,21 +55,18 @@ fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D:
             }
             Ok(out.into())
         }
-        // verus-boundary 7fe43d86da6b9060d4b079d59314f577cae0d14e9ddf09ce32c48e3c311c2647 Use the Serde map entry API to reject an occupied key before deserializing its duplicate value.
+// verus-boundary d3165c1b3febe4932013bff4680978cb2168062efab7db22e4d2d93f5513bb5b Supply the Serde entry or duplicate diagnostic to read_member before requesting the nested value.
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Value, A::Error> {
             let mut out = serde_json::Map::new();
             while let Some(k) = a.next_key::<String>()? {
-                match out.entry(k) {
-                    serde_json::map::Entry::Occupied(entry) => {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate JSON member {}",
-                            entry.key()
-                        )));
-                    }
-                    serde_json::map::Entry::Vacant(entry) => {
-                        entry.insert(a.next_value::<StrictValue>()?.0);
-                    }
-                }
+                let slot = match out.entry(k) {
+                    serde_json::map::Entry::Occupied(entry) => Err(serde::de::Error::custom(
+                        format!("duplicate JSON member {}", entry.key()),
+                    )),
+                    serde_json::map::Entry::Vacant(entry) => Ok(entry),
+                };
+                let (entry, value) = read_member(slot, || a.next_value::<StrictValue>())?;
+                entry.insert(value.0);
             }
             Ok(Value::Object(out))
         }
@@ -84,12 +81,11 @@ fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D:
     d.deserialize_any(Strict)
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary feac18b0d90e2e0d1260ffd88859b478f5b1c5d2f96976e0f5eeb60fcfe6ba36 Require completion of the Serde input stream after reading the strict value.
+// verus-boundary 40580cf39f87156ec18d99ad6bceac13d81c354ba4ea1758af5b59fd9844e926 Feed the strict Serde result and end-of-stream check to admit_ordered.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
     let mut d = serde_json::Deserializer::from_slice(bytes);
-    let v = strict_json_value(&mut d).map_err(|e| e.to_string())?;
-    d.end().map_err(|e| e.to_string())?;
-    Ok(v)
+    let value = strict_json_value(&mut d).map_err(|e| e.to_string());
+    crate::route_query::admit_ordered(value, |_| d.end().map_err(|e| e.to_string()))
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 07e84e8af8a192d4d1a18cf88b8da235243cdbd3c171297d4a66008963552655 Decode the strict JSON value into the caller's Serde type.
@@ -107,6 +103,22 @@ pub fn digest<T: serde::Serialize>(value: &T) -> Result<String, String> {
 
 use vstd::prelude::*;
 verus! {
+/// A repeated name rejects the member before asking Serde for its value.
+pub fn read_member<K,V,E,F:FnOnce()->Result<V,E>>(slot: Result<K,E>, read:F)
+    -> (out:Result<(K,V),E>)
+    requires slot is Ok ==> read.requires(()),
+    ensures match slot {
+        Err(e) => out == Err(e),
+        Ok(k) => match out {
+            Ok((key,v)) => key == k && read.ensures((),Ok(v)),
+            Err(e) => read.ensures((),Err(e)),
+        },
+    },
+{
+    let key = slot?;
+    Ok((key, read()?))
+}
+
 pub fn complete_line(bytes: &[u8]) -> (complete: bool)
     ensures complete == (bytes.len() > 0 && bytes@[bytes.len()-1] == 10u8),
 {
