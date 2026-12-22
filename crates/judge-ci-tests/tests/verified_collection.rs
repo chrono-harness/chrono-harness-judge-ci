@@ -784,6 +784,11 @@ fn environment_literals_precede_inherited_inputs_and_declarations_must_be_unique
         "unit environment contains unregistered inherited input"
     );
     check(json!({"values":{"K":"value"},"inherit":["PATH"]})).unwrap();
+    check(json!({"values":{"K":"value"},"inherit":[null,"PATH","PATH",5]})).unwrap();
+    assert_eq!(
+        check(json!({"values":{"K":"other"},"inherit":["K"]})).unwrap_err(),
+        "unit environment differs from registered literal values"
+    );
     check(json!({"values":{"K":"value"}})).unwrap();
     check(json!({"values":{"K":"value"},"inherit":false})).unwrap();
     let ids = ["run", "lint", "run", "probe"];
@@ -3445,6 +3450,49 @@ fn unit_environment_identities_verify_the_producers_program_offline() {
     };
     validate(&record, false).unwrap();
     assert!(validate(&record, true).is_err());
+    // Recompute the commitment so these cases reach the actual candidate
+    // checks instead of failing the earlier process binding.
+    for (path, env, candidates) in [
+        (
+            executable,
+            identities.clone(),
+            json!([digest(&executable).unwrap(), "invalid"]),
+        ),
+        (
+            executable,
+            identities.clone(),
+            json!([digest(&"/other/judge").unwrap()]),
+        ),
+        (executable, json!({}), candidates.clone()),
+        (
+            "tools/judge",
+            identities.clone(),
+            json!([digest(&"tools/judge").unwrap()]),
+        ),
+        (
+            "/producer/tools/other",
+            identities.clone(),
+            json!([digest(&"/producer/tools/other").unwrap()]),
+        ),
+    ] {
+        let mut bad = record.clone();
+        bad["executable"] = json!(path);
+        bad["argv"] = json!([path]);
+        bad["environment"] = env;
+        bad["program_candidates_sha256"] = candidates;
+        bad["unit_environment_digest"] = json!(
+            digest(&json!([
+                bad["environment_digest"],
+                bad["environment"],
+                bad["program_candidates_sha256"]
+            ]))
+            .unwrap()
+        );
+        assert_eq!(
+            validate(&bad, false).unwrap_err(),
+            "unit judge command differs from profile"
+        );
+    }
     let mut ambiguous = record.clone();
     ambiguous["stdout"] = json!("different");
     ambiguous

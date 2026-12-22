@@ -26,6 +26,8 @@ use crate::{units::SCOPED_PROTOCOL, verified_collection::verified_text::equal_te
 use std::collections::BTreeSet;
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
+#[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(verus_keep_ghost)]
@@ -196,8 +198,8 @@ pub fn unique_declaration<F:Fn(usize)->bool>(count: usize, matches_id: F)
             forall|j:usize| j < i && found != Some(j) ==> #[trigger] matches_id.ensures((j,),false),
     {
         if matches_id(i) {
-            if let Some(k) = found {
-                assert(matches_id.ensures((k,),true));
+            if let Some(_k) = found {
+                assert(matches_id.ensures((_k,),true));
                 return None;
             }
             found = Some(i);
@@ -259,47 +261,120 @@ fn literals_match(actual:&std::collections::BTreeMap<String,String>,expected:&[L
     true
 }
 
-/// Only an explicit array constrains inherited keys. Literal keys remain allowed.
-fn permitted_keys(actual:&[&str], inherited:Option<&BTreeSet<&str>>, literals:&BTreeSet<&str>) -> (ok:bool)
-    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
-        vstd::std_specs::btree::btree_set_inv(literals),
-        inherited matches Some(keys) ==> vstd::std_specs::btree::btree_set_inv(keys),
-    ensures ok == match inherited {
-        None => true,
-        Some(keys) => forall|i:int| 0 <= i < actual.len() ==>
-            keys.deep_view().contains(actual@[i]@) || literals.deep_view().contains(actual@[i]@),
-    },
+spec fn names(rows:Seq<Literal>) -> Set<Seq<char>> {
+    rows.map_values(|row:Literal| row.0@).to_set()
+}
+
+spec fn inherited_names(entries:Seq<Option<&str>>) -> Set<Seq<char>> {
+    entries.filter(|entry:Option<&str>| entry.is_some())
+        .map_values(|entry:Option<&str>| entry.unwrap()@).to_set()
+}
+
+/// Only strings in an explicit inheritance array grant a key. Literal keys
+/// are allowed regardless of inheritance and are checked first.
+fn permitted_keys<'a>(actual:&std::collections::BTreeMap<String,String>, literals:&[Literal<'a>], entries:&[Option<&'a str>]) -> (ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(actual),
+        vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures ok == (forall|k:String| #[trigger] actual@.contains_key(k) ==>
+        names(literals@).contains(k@) || inherited_names(entries@).contains(k@)),
 {
-    let Some(keys)=inherited else {return true;};
-    for i in 0..actual.len()
+    let mut allowed = BTreeSet::new();
+    assert(allowed.deep_view() =~= names(literals@.take(0)));
+    for i in 0..literals.len()
         invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
-            inherited == Some(keys),
-            vstd::std_specs::btree::btree_set_inv(literals),vstd::std_specs::btree::btree_set_inv(keys),
-            forall|j:int| 0 <= j < i ==> keys.deep_view().contains(actual@[j]@) || literals.deep_view().contains(actual@[j]@),
+            vstd::std_specs::btree::btree_set_inv(&allowed),
+            allowed.deep_view() == names(literals@.take(i as int)),
     {
-        let key=actual[i];
-        let allowed=keys.contains(&key) || literals.contains(&key);
-        assert(allowed == (keys.deep_view().contains(actual@[i as int]@) || literals.deep_view().contains(actual@[i as int]@))) by {
+        let key = literals[i].0.as_str();
+        allowed.insert(key);
+        proof {
+            let keys = literals@.take(i as int).map_values(|row:Literal| row.0@);
+            assert(literals@.take(i+1).map_values(|row:Literal| row.0@) =~= keys.push(key@));
+            extend_names(keys,key@);
+        }
+    }
+    assert(literals@.take(literals.len() as int) =~= literals@);
+    let ghost granted = |entry:Option<&str>| entry.is_some();
+    assert(inherited_names(entries@.take(0)) =~= Set::<Seq<char>>::empty());
+    for i in 0..entries.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&allowed),
+            granted == (|entry:Option<&str>| entry.is_some()),
+            allowed.deep_view() == names(literals@).union(inherited_names(entries@.take(i as int))),
+    {
+        let entry = entries[i];
+        proof {
+            let prior = entries@.take(i as int);
+            assert(entries@.take(i+1) =~= prior.push(entry));
+            prior.lemma_filter_push(entry,granted);
+            if let Some(key) = entry {
+                let keys = prior.filter(granted).map_values(|v:Option<&str>| v.unwrap()@);
+                assert(entries@.take(i+1).filter(granted).map_values(|v:Option<&str>| v.unwrap()@)
+                    =~= keys.push(key@));
+                extend_names(keys,key@);
+            }
+        }
+        if let Some(key) = entry { allowed.insert(key); }
+        assert(allowed.deep_view() =~= names(literals@).union(inherited_names(entries@.take(i+1))));
+    }
+    assert(entries@.take(entries.len() as int) =~= entries@);
+    let mut keys = actual.keys();
+    let ghost all = keys.remaining();
+    let mut i = 0;
+    while i < actual.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_set_inv(&allowed),
+            allowed.deep_view() == names(literals@).union(inherited_names(entries@)),
+            all.unref().to_set() == actual@.dom(), i <= all.len() == actual.len(),
+            keys.remaining() == all.skip(i as int),
+            forall|j:int| 0 <= j < i ==> allowed.deep_view().contains(all[j]@),
+        decreases actual.len() - i,
+    {
+        let key = keys.next().unwrap();
+        let found = allowed.contains(&key.as_str());
+        assert(found == allowed.deep_view().contains(key@)) by {
             broadcast use vstd::laws_cmp::lemma_ref_obeys_cmp_spec;
             reveal(vstd::laws_cmp::obeys_cmp_ord);
         }
-        if !allowed {
-            assert(!keys.deep_view().contains(actual@[i as int]@));
-            assert(!literals.deep_view().contains(actual@[i as int]@));
+        if !found {
+            assert(all.unref()[i as int] == *key);
+            assert(actual@.contains_key(*key));
             return false;
         }
+        i += 1;
+        assert(keys.remaining() =~= all.skip(i as int));
+    }
+    assert forall|key:String| #[trigger] actual@.contains_key(key) implies allowed.deep_view().contains(key@) by {
+        let j = choose|j:int| 0 <= j < all.len() && all.unref()[j] == key;
+        assert(*all[j] == key);
     }
     true
 }
 
-pub fn environment_valid<F: FnOnce() -> bool>(literals: bool, allowed: F) -> (ok: Result<(), &'static str>)
-    requires literals ==> allowed.requires(()),
-    ensures if !literals { ok == Err("unit environment differs from registered literal values") }
-        else { (allowed.ensures((), true) && ok == Ok(())) ||
-            (allowed.ensures((), false) && ok == Err("unit environment contains unregistered inherited input")) },
+fn replay_environment(actual:&std::collections::BTreeMap<String,String>,
+    values:Option<&[Literal]>, inherit:Option<&[Option<&str>]>) -> (out:Result<(),&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(actual),
+        vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures out == match values {
+        None => Err("environment literals missing"),
+        Some(rows) => if exists|i:int| 0 <= i < rows.len() && !literal_holds(actual.deep_view(),rows@[i]) {
+            Err("unit environment differs from registered literal values")
+        } else if inherit matches Some(entries) && (exists|k:String| #[trigger] actual@.contains_key(k)
+            && !names(rows@).contains(k@) && !inherited_names(entries@).contains(k@)) {
+            Err("unit environment contains unregistered inherited input")
+        } else { Ok(()) },
+    },
 {
-    if !literals { return Err("unit environment differs from registered literal values"); }
-    if !allowed() { return Err("unit environment contains unregistered inherited input"); }
+    let Some(rows) = values else { return Err("environment literals missing"); };
+    if !literals_match(actual,rows) {
+        return Err("unit environment differs from registered literal values");
+    }
+    if let Some(entries) = inherit {
+        if !permitted_keys(actual,rows,entries) {
+            return Err("unit environment contains unregistered inherited input");
+        }
+    }
     Ok(())
 }
 
@@ -373,30 +448,144 @@ pub fn environment_mode(label: Option<&str>, prepared: bool, commitment: bool, c
     }
 }
 
-pub fn committed_program<P: FnOnce()->bool,F: FnOnce()->Result<bool,String>>(valid: bool, explicit: bool,
-    candidates: bool, same_path: P, search: F) -> (out: Result<bool,String>)
-    requires valid && explicit && !candidates ==> same_path.requires(()),
-        valid && !explicit ==> search.requires(()),
-    ensures if !valid { out matches Err(e) && e@ == "invalid unit environment identity"@ }
-        else if explicit && candidates { out == Ok(false) }
-        else if explicit { out matches Ok(ok) && same_path.ensures((),ok) }
-        else { search.ensures((),out) },
+fn committed_program<P:FnOnce()->bool,F:FnOnce()->Result<bool,String>>(
+    environment:&std::collections::BTreeMap<String,String>, program:&str, candidates:bool, same_path:P, search:F,
+) -> (out:Result<bool,String>)
+    requires same_path.requires(()), search.requires(()),
+        vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(environment),
+    ensures if exists|v:String| #[trigger] environment@.values().contains(v) && !digest_text(v@) {
+        out matches Err(e) && e@ == "invalid unit environment identity"@
+    } else if program.spec_bytes().contains(47u8) {
+        if candidates { out == Ok::<bool,String>(false) }
+        else { out matches Ok(ok) && same_path.ensures((),ok) }
+    } else { search.ensures((),out) },
 {
-    if !valid { return Err("invalid unit environment identity".to_string()); }
-    if explicit { return Ok(!candidates && same_path()); }
+    if !valid_identities(environment) { return Err("invalid unit environment identity".to_string()); }
+    if program.as_bytes().contains(&b'/') { return Ok(!candidates && same_path()); }
     search()
 }
 
-pub fn candidate_allowed(has_path: bool, absolute: bool, name: bool, valid: bool) -> (ok: bool)
-    ensures ok == (has_path && absolute && name && valid),
+fn valid_identities(env:&std::collections::BTreeMap<String,String>) -> (ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::std_specs::btree::btree_map_inv(env),
+    ensures ok == (forall|v:String| #[trigger] env@.values().contains(v) ==> digest_text(v@)),
 {
-    has_path && absolute && name && valid
+    let mut values = env.values();
+    let ghost all = values.remaining();
+    let mut i = 0;
+    while i < env.len()
+        invariant all.unref().to_set() == env@.values(), i <= all.len() == env.len(),
+            values.remaining() == all.skip(i as int),
+            forall|j:int| 0 <= j < i ==> digest_text(all[j]@),
+        decreases env.len() - i,
+    {
+        let value = values.next().unwrap();
+        if !digest(value.as_str()) {
+            assert(all.unref()[i as int] == *value);
+            assert(env@.values().contains(*value));
+            return false;
+        }
+        i += 1;
+        assert(values.remaining() =~= all.skip(i as int));
+    }
+    assert forall|v:String| #[trigger] env@.values().contains(v) implies digest_text(v@) by {
+        let j = choose|j:int| 0 <= j < all.len() && all.unref()[j] == v;
+        assert(*all[j] == v);
+    }
+    true
 }
 
-pub fn producer_command(path: bool, argv: bool) -> (result: Result<(), &'static str>)
-    ensures result == if path && argv { Ok(()) } else { Err("unit judge command differs from profile") },
+fn valid_candidates(rows:&[String]) -> (valid:bool)
+    ensures valid == (forall|i:int| 0 <= i < rows.len() ==> digest_text(rows@[i]@)),
 {
-    if path && argv { Ok(()) } else { Err("unit judge command differs from profile") }
+    for i in 0..rows.len()
+        invariant forall|j:int| 0 <= j < i ==> digest_text(rows@[j]@),
+    {
+        if !digest(rows[i].as_str()) {
+            assert(!digest_text(rows@[i as int]@));
+            return false;
+        }
+    }
+    true
+}
+
+fn listed(rows:&[String], value:&str) -> (found:bool)
+    ensures found == (exists|i:int| 0 <= i < rows.len() && rows@[i]@ == value@),
+{
+    for i in 0..rows.len()
+        invariant forall|j:int| 0 <= j < i ==> rows@[j]@ != value@,
+    {
+        if equal_text(rows[i].as_str(),value) {
+            assert(rows@[i as int]@ == value@);
+            return true;
+        }
+    }
+    false
+}
+
+/// Decode the list before testing eligibility. Even a matching executable
+/// cannot compensate for another malformed candidate identity.
+fn candidate_match<H:FnOnce()->Result<String,String>>(
+    candidates:Option<Vec<String>>, path:bool, absolute:bool, name:bool, hash:H,
+) -> (out:Result<bool,String>)
+    requires hash.requires(()),
+    ensures match candidates {
+        None => out matches Err(e) && e@ == "unit program candidate identities missing"@,
+        Some(rows) => if !path || !absolute || !name ||
+            (exists|i:int| 0 <= i < rows.len() && !digest_text(rows@[i]@)) {
+            out == Ok::<bool,String>(false)
+        } else { (out matches Err(e) && hash.ensures((),Err(e))) ||
+            (exists|value:String| #[trigger] hash.ensures((),Ok(value))
+                && out == Ok::<bool,String>(exists|i:int| 0 <= i < rows.len() && rows@[i]@ == value@)) },
+    },
+{
+    let Some(rows) = candidates else {
+        return Err("unit program candidate identities missing".to_string());
+    };
+    if !path || !absolute || !name || !valid_candidates(&rows) { return Ok(false); }
+    let value = hash()?;
+    Ok(listed(&rows,value.as_str()))
+}
+
+spec fn accepted_command(found:Result<bool,String>, argv:&[String], exe:&str, args:&[String],
+    out:Result<(),String>) -> bool {
+    match found {
+        Err(e) => out == Err(e),
+        Ok(matched) => if matched && argv_matches(argv,exe,args@) { out == Ok::<(),String>(()) }
+            else { out matches Err(e) && e@ == "unit judge command differs from profile"@ },
+    }
+}
+
+/// The label chooses exactly one source of program identity. In particular,
+/// missing PATH on the producer must never select this collector's PATH.
+fn producer_command<P:FnOnce(&str)->Result<bool,String>,C:FnOnce()->Result<bool,String>>(
+    label:Option<Option<&str>>,prepared:bool,commitment:bool,candidates:bool,path:Option<&str>,
+    plain:P,committed:C,argv:&[String],exe:&str,args:&[String],
+) -> (out:Result<(),String>)
+    requires forall|s:&str| plain.requires((s,)), committed.requires(()),
+    ensures match label {
+        Some(None) => out matches Err(e) && e@ == "unit environment representation must be a string"@,
+        Some(Some(name)) => if prepared || name@ != "sha256"@ {
+            out matches Err(e) && e@ == "unsupported unit environment representation"@
+        } else { exists|r:Result<bool,String>| #[trigger] committed.ensures((),r) && accepted_command(r,argv,exe,args,out) },
+        None => if commitment || candidates {
+            out matches Err(e) && e@ == "unit environment representation missing"@
+        } else { exists|search:&str,r:Result<bool,String>| #[trigger] plain.ensures((search,),r)
+            && search@ == (match path { Some(value) => value@, None => ""@ })
+            && accepted_command(r,argv,exe,args,out) },
+    },
+{
+    let kind = match label {
+        Some(None) => return Err("unit environment representation must be a string".to_string()),
+        Some(Some(name)) => Some(name),
+        None => None,
+    };
+    let found = match environment_mode(kind,prepared,commitment,candidates) {
+        Err(e) => return Err(e.to_string()),
+        Ok(false) => plain(match path { Some(value) => value, None => "" })?,
+        Ok(true) => committed()?,
+    };
+    if found && command_line(argv,exe,args) { Ok(()) }
+    else { Err("unit judge command differs from profile".to_string()) }
 }
 
 pub fn stored_report_error(schema: Option<&str>, expected: &str, path: Option<&str>, declared: &str)
@@ -512,26 +701,77 @@ impl Partition {
     }
 }
 
-pub struct VersionBinding<'a> {
-    pub program: &'a str,
-    pub declared: &'a str,
-    pub actual: &'a str,
-    pub digest: &'a str,
-    pub path: bool,
-    pub absolute: bool,
-    pub argv: bool,
-    pub root: bool,
-    pub environment: bool,
-    pub stdin: &'a str,
-    pub empty: &'a str,
+spec fn argv_matches(recorded:&[String], executable:&str, args:Seq<String>) -> bool {
+    recorded.len() == args.len() + 1 && recorded@[0]@ == executable@
+        && forall|i:int| 0 <= i < args.len() ==> recorded@[i+1]@ == args[i]@
+}
+
+/// Both producer and version processes must name the actual executable first.
+fn command_line(recorded:&[String], executable:&str, args:&[String]) -> (ok:bool)
+    ensures ok == argv_matches(recorded,executable,args@),
+{
+    if recorded.len() == 0 || recorded.len()-1 != args.len()
+        || !equal_text(recorded[0].as_str(),executable) { return false; }
+    for i in 0..args.len()
+        invariant recorded.len() == args.len()+1, recorded@[0]@ == executable@,
+            forall|j:int| 0 <= j < i ==> recorded@[j+1]@ == args@[j]@,
+    {
+        if !equal_text(recorded[i+1].as_str(),args[i].as_str()) {
+            assert(recorded@[i+1]@ != args@[i as int]@);
+            return false;
+        }
+    }
+    true
+}
+
+struct VersionBinding<'a> {
+    program: &'a str,
+    declared: Option<&'a str>,
+    actual: &'a str,
+    digest: &'a str,
+    path: bool,
+    absolute: bool,
+    argv: &'a [String],
+    executable: &'a str,
+    root: bool,
+    environment: bool,
+    stdin: &'a str,
+    empty: &'a str,
 }
 
 impl<'a> VersionBinding<'a> {
-    pub fn matches(&self) -> (ok: bool)
-        ensures ok == (self.program@ == self.declared@ && self.actual@ == self.digest@ && self.path && self.absolute && self.argv
-            && self.root && self.environment && self.stdin@ == self.empty@),
+    spec fn bound(&self, declared:&str, args:Seq<String>) -> bool {
+        self.program@ == declared@ && self.actual@ == self.digest@ && self.path && self.absolute
+            && argv_matches(self.argv,self.executable,args)
+            && self.root && self.environment && self.stdin@ == self.empty@
+    }
+
+    /// Decode arguments only for an intact process. Reject a bad binding
+    /// before its probe status or any optional feature replay.
+    fn replay<A:FnOnce()->Result<Vec<String>,String>, F:FnOnce()->Result<(),String>>(
+        &self, process:Result<(),String>, arguments:A, features:F,
+    ) -> (out:Result<(),String>)
+        requires process.is_ok() ==> arguments.requires(()), features.requires(()),
+        ensures match process {
+            Err(e) => out == Err(e),
+            Ok(()) => (out matches Err(e) && arguments.ensures((),Err(e))) ||
+                (exists|args:Vec<String>| #[trigger] arguments.ensures((),Ok(args)) &&
+                    match self.declared {
+                        None => out matches Err(e) && e@ == "tool program"@,
+                        Some(name) => if self.bound(name,args@) { features.ensures((),out) }
+                            else { out matches Err(e) && e@ == "unit tool version/binding mismatch"@ },
+                    }),
+        },
     {
-        self.program == self.declared && self.actual == self.digest && self.path && self.absolute && self.argv && self.root && self.environment && self.stdin == self.empty
+        process?;
+        let args = arguments()?;
+        let Some(declared) = self.declared else { return Err("tool program".to_string()); };
+        if self.program != declared || self.actual != self.digest || !self.path || !self.absolute
+            || !command_line(self.argv,self.executable,&args)
+            || !self.root || !self.environment || self.stdin != self.empty {
+            return Err("unit tool version/binding mismatch".to_string());
+        }
+        features()
     }
 }
 
@@ -972,6 +1212,116 @@ pub fn tools_match<V>(steps: &[(&String,&str)], declared: &std::collections::BTr
     distinct == declared.len()
 }
 
+type Definition<'a,D> = (Option<&'a str>, &'a D);
+
+spec fn matches_tool<D>(row:Definition<D>, id:&String) -> bool {
+    row.0 matches Some(name) && name@ == id@
+}
+
+spec fn sole_tool<D>(rows:Seq<Definition<D>>, id:&String, k:int) -> bool {
+    0 <= k < rows.len() && matches_tool(rows[k],id)
+        && forall|j:int| 0 <= j < rows.len() && j != k ==> !matches_tool(rows[j],id)
+}
+
+#[verifier::prophetic]
+spec fn tool_result<'a,T,D,F:Fn(&'a String,&'a T,&'a D)->Result<(),String>>(
+    row:(&'a String,&'a T), defs:Option<&[Definition<'a,D>]>, check:F, out:Result<(),String>,
+) -> bool {
+    match defs {
+        None => out matches Err(e) && e@ == "tool declarations missing"@,
+        Some(rows) => if exists|k:int| sole_tool(rows@,row.0,k) {
+            exists|k:int| sole_tool(rows@,row.0,k) && check.ensures((row.0,row.1,rows@[k].1),out)
+        } else { out matches Err(e) && e@ == "unit tool declaration missing/ambiguous"@ },
+    }
+}
+
+fn replay_tool<'a,T,D,F:Fn(&'a String,&'a T,&'a D)->Result<(),String>>(
+    row:(&'a String,&'a T), defs:Option<&[Definition<'a,D>]>, check:&F,
+) -> (out:Result<(),String>)
+    requires forall|d:&'a D| check.requires((row.0,row.1,d)),
+    ensures tool_result(row,defs,*check,out),
+{
+    let Some(rows) = defs else { return Err("tool declarations missing".to_string()); };
+    let id = row.0;
+    let same = |i:usize| -> (ok:bool)
+        requires i < rows.len(),
+        ensures ok == matches_tool(rows@[i as int],id),
+        { match rows[i].0 { Some(name) => equal_text(name,id.as_str()), None => false } };
+    let Some(k) = unique_declaration(rows.len(),same) else {
+        assert forall|j:int| !sole_tool(rows@,id,j) by {
+            if sole_tool(rows@,id,j) {
+                assert(!same.ensures((j as usize,),false));
+                let (a,b) = choose|a:usize,b:usize| a < b < rows.len() &&
+                    same.ensures((a,),true) && same.ensures((b,),true);
+                assert(matches_tool(rows@[a as int],id) && matches_tool(rows@[b as int],id));
+            }
+        }
+        return Err("unit tool declaration missing/ambiguous".to_string());
+    };
+    assert forall|j:int| 0 <= j < rows.len() && j != k implies !matches_tool(rows@[j],id) by {
+        assert(same.ensures((j as usize,),false));
+    }
+    assert(sole_tool(rows@,id,k as int));
+    check(id,row.1,rows[k].1)
+}
+
+#[verifier::prophetic]
+spec fn tool_passed<'a,T,D,F:Fn(&'a String,&'a T,&'a D)->Result<(),String>>(
+    row:(&'a String,&'a T),defs:Option<&[Definition<'a,D>]>,check:F,
+) -> bool {
+    exists|r:Result<(),String>| r.is_ok() && tool_result(row,defs,check,r)
+}
+
+spec fn tool_order<T>(rows:Seq<(&String,&T)>, tools:&std::collections::BTreeMap<String,T>) -> bool {
+    rows.len() == tools@.len() && rows.unref().to_set() == tools@.kv_pairs()
+        && vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&T)| *p.0))
+}
+
+/// Consume the actual BTreeMap in key order. No version process may be
+/// inspected before the plan's tool set agrees.
+fn replay_inventory<'a,T,D,F:Fn(&'a String,&'a T,&'a D)->Result<(),String>>(
+    steps:&[(&String,&str)], tools:&'a std::collections::BTreeMap<String,T>,
+    defs:Option<&[Definition<'a,D>]>, check:F,
+) -> (out:Result<(),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tools),
+        vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        forall|id:&'a String,t:&'a T,d:&'a D| check.requires((id,t,d)),
+    ensures if steps@.map_values(|p:(&String,&str)| p.0@).to_set().len() != tools@.len()
+            || (exists|i:int| 0 <= i < steps.len() && !has_tool(tools,steps@[i].0@)) {
+        out matches Err(e) && e@ == "unit tool set differs from plan"@
+    } else { exists|rows:Seq<(&'a String,&'a T)>| #[trigger] tool_order(rows,tools) && match out {
+        Ok(()) => forall|i:int| 0 <= i < rows.len() ==> tool_passed(rows[i],defs,check),
+        Err(e) => exists|i:int| 0 <= i < rows.len() && tool_result(rows[i],defs,check,Err(e))
+            && forall|j:int| 0 <= j < i ==> tool_passed(rows[j],defs,check),
+    } },
+{
+    if !tools_match(steps,tools) { return Err("unit tool set differs from plan".to_string()); }
+    let mut iter = tools.iter();
+    let ghost rows = iter.remaining();
+    assert(tool_order(rows,tools));
+    let mut i = 0;
+    while i < tools.len()
+        invariant forall|id:&'a String,t:&'a T,d:&'a D| check.requires((id,t,d)),
+            steps@.map_values(|p:(&String,&str)| p.0@).to_set().len() == tools@.len(),
+            forall|j:int| 0 <= j < steps.len() ==> has_tool(tools,steps@[j].0@),
+            tool_order(rows,tools), i <= rows.len() == tools.len(),
+            iter.remaining() == rows.skip(i as int),
+            forall|j:int| 0 <= j < i ==> tool_passed(rows[j],defs,check),
+        decreases tools.len() - i,
+    {
+        let row = iter.next().unwrap();
+        assert(row == rows[i as int]);
+        let result = replay_tool(row,defs,&check);
+        if let Err(e) = result { return Err(e); }
+        assert(result.is_ok());
+        assert(tool_passed(rows[i as int],defs,check));
+        i += 1;
+        assert(iter.remaining() =~= rows.skip(i as int));
+    }
+    Ok(())
+}
+
 pub fn tool_consumers<'a>(steps: &[(&String,&'a str)], tool: &str) -> (out: Vec<&'a str>)
     ensures out@ == steps@.filter(|p:(&String,&str)| p.0@ == tool@).map_values(|p:(&String,&str)| p.1),
 {
@@ -1132,6 +1482,30 @@ fn checked_git_path<H:FnOnce(&Vec<u8>)->String, P:FnOnce()->Result<String,String
 }
 
 /// A feature probe must return just the identity of the unit's own tool.
+type ProbeReply = (Option<usize>,Option<String>);
+
+/// Pass the complete operation subsequence in plan order for this tool only.
+fn replay_features<'a,F:FnOnce(&'static str,Vec<&'a str>)->Result<ProbeReply,String>>(
+    steps:&[(&String,&'a str)],id:&str,expected:&str,read:F,
+) -> (out:Result<(),String>)
+    requires forall|uses:Vec<&'a str>| read.requires(("retained-tool-v1",uses)),
+    ensures exists|uses:Vec<&'a str>| uses@ == steps@.filter(|p:(&String,&str)| p.0@ == id@)
+        .map_values(|p:(&String,&str)| p.1) &&
+        ((out matches Err(e) && read.ensures(("retained-tool-v1",uses),Err(e))) ||
+            (exists|r:ProbeReply| #[trigger] read.ensures(("retained-tool-v1",uses),Ok(r)) &&
+                if r.0 == Some(1usize) && (r.1 matches Some(s) && s@ == expected@) {
+                    out == Ok::<(),String>(())
+                } else { out matches Err(e) && e@ == "unit tool replay digest mismatch"@ })),
+{
+    let uses = tool_consumers(steps,id);
+    let (fields,observed) = read("retained-tool-v1",uses)?;
+    let value = match &observed { Some(s) => Some(s.as_str()), None => None };
+    match retained_tool_reply(fields,value,expected) {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 fn retained_tool_reply(fields:Option<usize>, observed:Option<&str>, expected:&str)
     -> (out:Result<(),&'static str>)
     ensures out == if fields == Some(1usize) && (observed matches Some(s) && s@ == expected@)
@@ -1211,75 +1585,68 @@ pub struct UnitOriginals {
 impl UnitOriginals {
     /// Verify the recorded command and its represented environment on the
     /// producer's host, including a bare program selected from its search path.
-    // verus-boundary b33613179870419c1f7dca65382c2cac465281828ff780086a412b7269a9fbd3 Decode the producer environment and supply native digests, paths and argv to environment_mode, process, committed_program, candidate_allowed and producer_command.
+    // verus-boundary 00b07e28455191e072a744e9eccd35bfb8ad12a02e797350e869c11e70ea1364 Project report fields, process bytes, path observations and native digests for producer_command, committed_program and candidate_match.
     pub fn validate_producer(&self, config: &CheckConfig) -> Result<(), String> {
         let producer = &self.producer;
         let original = &self.request;
         let wire = &self.report["judge"];
         let program = &config.judge.program;
-        let prepared = original.observations["preparation"].is_object();
-        let label = wire
-            .get("environment_representation")
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or("unit environment representation must be a string")
-            })
-            .transpose()?;
-        let candidates_present = wire.get("program_candidates_sha256").is_some();
-        let path_matches = match environment_mode(
-            label,
-            prepared,
+        let candidates = wire.get("program_candidates_sha256");
+        producer_command(
+            wire.get("environment_representation").map(Value::as_str),
+            original.observations["preparation"].is_object(),
             wire.get("unit_environment_digest").is_some(),
-            candidates_present,
-        )? {
-            false => {
-                process(
-                    producer,
-                    producer.environment_digest == crate::codec::digest(&producer.environment)?,
-                )?;
-                let search = producer
-                    .environment
-                    .get("PATH")
-                    .map(String::as_str)
-                    .unwrap_or("");
-                crate::files::program_candidates(&original.host_root, program, Some(search))?
-                    .contains(&producer.executable)
-            }
-            true => {
+            candidates.is_some(),
+            producer.environment.get("PATH").map(String::as_str),
+            |search| {
+                let env = crate::codec::digest(&producer.environment)?;
+                after_success(
+                    process(producer, producer.environment_digest == env),
+                    || {
+                        Ok(crate::files::program_candidates(
+                            &original.host_root,
+                            program,
+                            Some(search),
+                        )?
+                        .contains(&producer.executable))
+                    },
+                )
+            },
+            || {
                 let commitment = crate::codec::digest(&(
                     &producer.environment_digest,
                     &producer.environment,
                     &wire["program_candidates_sha256"],
                 ))?;
-                process(producer, wire["unit_environment_digest"] == commitment)?;
-                let explicit = program.contains('/');
-                committed_program(
-                    producer.environment.values().all(|value| digest(value)),
-                    explicit,
-                    candidates_present,
-                    || producer.executable == original.host_root.join(program),
+                after_success(
+                    process(producer, wire["unit_environment_digest"] == commitment),
                     || {
-                        let candidates: Vec<String> =
-                            serde_json::from_value(wire["program_candidates_sha256"].clone())
-                                .map_err(|_| "unit program candidate identities missing")?;
-                        Ok(candidate_allowed(
-                            producer.environment.contains_key("PATH"),
-                            producer.executable.is_absolute(),
-                            producer.executable.file_name() == Some(std::ffi::OsStr::new(program)),
-                            candidates.iter().all(|value| digest(value)),
-                        ) && candidates.contains(&crate::codec::digest(&producer.executable)?))
+                        committed_program(
+                            &producer.environment,
+                            program,
+                            candidates.is_some(),
+                            || producer.executable == original.host_root.join(program),
+                            || {
+                                candidate_match(
+                                    serde_json::from_value(
+                                        wire["program_candidates_sha256"].clone(),
+                                    )
+                                    .ok(),
+                                    producer.environment.contains_key("PATH"),
+                                    producer.executable.is_absolute(),
+                                    producer.executable.file_name()
+                                        == Some(std::ffi::OsStr::new(program)),
+                                    || crate::codec::digest(&producer.executable),
+                                )
+                            },
+                        )
                     },
-                )?
-            }
-        };
-        let expected_argv = std::iter::once(producer.executable.to_string_lossy().into_owned())
-            .chain(config.judge.args.iter().cloned());
-        producer_command(
-            path_matches,
-            expected_argv.eq(producer.argv.iter().cloned()),
+                )
+            },
+            &producer.argv,
+            &producer.executable.to_string_lossy(),
+            &config.judge.args,
         )
-        .map_err(String::from)
     }
 }
 
@@ -1835,33 +2202,25 @@ pub fn decode_unit_input(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4d6ca15c9acdc5b2d66ef69d22f92a730854d4cc24ec1fc1a44e776e0793b6ab Project literal, inherited and execution keys from JSON and the supplied map for literals_match, permitted_keys and environment_valid.
+// verus-boundary 51002f34bf4b70c1586d64b8f1c74fd680ff7ba59f731967e0d8ed89dafaa7d8 Borrow JSON literal and inheritance entries without filtering for replay_environment against the recorded map.
 pub fn check_environment(
     environment_policy: &Value,
     environment: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let literals = environment_policy["values"]
-        .as_object()
-        .ok_or("environment literals missing")?;
-    let expected = literals
-        .iter()
-        .map(|(key, value)| (key, value.as_str()))
-        .collect::<Vec<_>>();
-    environment_valid(literals_match(environment, &expected), || {
-        let inherited = environment_policy["inherit"]
-            .as_array()
-            .map(|items| items.iter().filter_map(Value::as_str).collect());
-        permitted_keys(
-            &environment.keys().map(String::as_str).collect::<Vec<_>>(),
-            inherited.as_ref(),
-            &literals.keys().map(String::as_str).collect(),
-        )
-    })
-    .map_err(String::from)
+    let values = environment_policy["values"].as_object().map(|fields| {
+        fields
+            .iter()
+            .map(|(key, value)| (key, value.as_str()))
+            .collect::<Vec<_>>()
+    });
+    let inherit = environment_policy["inherit"]
+        .as_array()
+        .map(|rows| rows.iter().map(Value::as_str).collect::<Vec<_>>());
+    replay_environment(environment, values.as_deref(), inherit.as_deref()).map_err(String::from)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8509d34a879ec48b4eb22b31e2be50624d474862d1648743e3f9fa38844adb84 Project declarations, tool_consumers and VersionBinding into version and feature replay, then check the route response with retained_tool_reply.
+// verus-boundary 01e19531604a2820ce0617c9d4796b0e9d92beb3ce816c87378086f4bffab1c5 Bind plan operations and JSON declarations to replay_inventory, process observations to VersionBinding and the route transport to replay_features.
 fn replay_tools(
     req: &Request,
     routes: &Path,
@@ -1873,63 +2232,61 @@ fn replay_tools(
         .iter()
         .map(|op| (&op.method.tool, op.method.operation.as_str()))
         .collect();
-    if !tools_match(&steps, &plan.tools) {
-        return Err("unit tool set differs from plan".into());
-    }
-    for (id, tool) in &plan.tools {
-        let definitions = declarations.as_array().ok_or("tool declarations missing")?;
-        let index = unique_declaration(definitions.len(), |i| definitions[i]["id"] == *id)
-            .ok_or("unit tool declaration missing/ambiguous")?;
-        let declaration = &definitions[index];
-        process(
-            &tool.version,
-            tool.version.environment_digest == crate::codec::digest(&tool.version.environment)?,
-        )?;
-        let mut argv = vec![tool.path.to_string_lossy().into_owned()];
-        argv.extend(strings(&declaration["version_argv"])?);
-        let binding = VersionBinding {
-            program: &tool.program,
-            declared: declaration["program"].as_str().ok_or("tool program")?,
-            actual: &tool.version.sha256,
-            digest: &tool.sha256,
-            path: tool.version.executable == tool.path,
-            absolute: tool.path.is_absolute(),
-            argv: tool.version.argv == argv,
-            root: tool.version.cwd == plan.root,
-            environment: tool.version.environment == plan.environment,
-            stdin: &tool.version.stdin_sha256,
-            empty: &sha256(&[]),
-        };
-        if !binding.matches() {
-            return Err("unit tool version/binding mismatch".into());
-        }
-        check_unit_version(
-            declaration,
-            tool.version.exit_code,
-            tool.version.failure.as_deref(),
-            |requirements| {
-                let consumers = tool_consumers(&steps, id);
-                let reply: Value = super::route_query::read(
-                    &req.host_root,
-                    &routes,
-                    "retained-tool-v1",
-                    &object!({
-                        "tool":tool, "program":tool.program, "version_argv":declaration["version_argv"],
-                        "environment":plan.environment, "root":plan.root,
-                        "version_requirements":requirements, "consumers":consumers
-                    }),
-                )?;
-                retained_tool_reply(
-                    reply.as_object().map(|fields| fields.len()),
-                    reply.get("sha256").and_then(Value::as_str),
-                    &tool.sha256,
+    let definitions = declarations.as_array().map(|items| {
+        items
+            .iter()
+            .map(|d| (d["id"].as_str(), d))
+            .collect::<Vec<_>>()
+    });
+    replay_inventory(
+        &steps,
+        &plan.tools,
+        definitions.as_deref(),
+        |id, tool, declaration| {
+            let version = &tool.version;
+            let intact = process(
+                version,
+                version.environment_digest == crate::codec::digest(&version.environment)?,
+            );
+            let binding = VersionBinding {
+                program: &tool.program,
+                declared: declaration["program"].as_str(),
+                actual: &version.sha256,
+                digest: &tool.sha256,
+                path: version.executable == tool.path,
+                absolute: tool.path.is_absolute(),
+                argv: &version.argv,
+                executable: &tool.path.to_string_lossy(),
+                root: version.cwd == plan.root,
+                environment: version.environment == plan.environment,
+                stdin: &version.stdin_sha256,
+                empty: &sha256(&[]),
+            };
+            binding.replay(intact, || strings(&declaration["version_argv"]), || {
+                check_unit_version(
+                    declaration,
+                    version.exit_code,
+                    version.failure.as_deref(),
+                    |requirements| {
+                        replay_features(&steps, id, &tool.sha256, |operation, consumers| {
+                            let reply: Value = super::route_query::read(
+                                &req.host_root,
+                                routes,
+                                operation,
+                                &object!({
+                                    "tool":tool, "program":tool.program, "version_argv":declaration["version_argv"],
+                                    "environment":plan.environment, "root":plan.root,
+                                    "version_requirements":requirements, "consumers":consumers
+                                }),
+                            )?;
+                            Ok((reply.as_object().map(|fields| fields.len()),
+                                reply.get("sha256").and_then(Value::as_str).map(str::to_owned)))
+                        })
+                    },
                 )
-                .map_err(String::from)
-            },
-        )?;
-    }
-
-    Ok(())
+            })
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]

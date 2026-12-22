@@ -654,6 +654,148 @@ mod publication {
     }
 
     #[test]
+    fn producer_identity_precedes_plan_replay_for_retained_reports() {
+        let f = Fixture::new("producer-order");
+        let (unit, _) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{unit}");
+        let mut locator = f.save_report(&unit, &serde_json::to_vec(&unit).unwrap(), "");
+        let path = f.root.join(UNIT);
+        let mut report: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let producer = &mut report["judge"];
+        producer["environment_representation"] = json!("sha256");
+        producer["unit_environment_digest"] = json!(
+            codec::digest(&json!([
+                producer["environment_digest"],
+                producer["environment"],
+                null
+            ]))
+            .unwrap()
+        );
+        // The profile names tools/judge explicitly, so a candidate list
+        // conflicts with the command even when the commitment still agrees.
+        for (fault, expected) in [
+            ("", ""),
+            ("explicit", "unit judge command differs from profile"),
+            ("argv", "unit judge command differs from profile"),
+            ("stream", "unit original process bytes or identity mismatch"),
+            ("label", "unit environment representation must be a string"),
+        ] {
+            let mut input = report.clone();
+            let judge = &mut input["judge"];
+            if fault == "explicit" {
+                judge["program_candidates_sha256"] = Value::Null;
+            }
+            if matches!(fault, "argv" | "stream" | "label") {
+                judge["argv"].as_array_mut().unwrap().push(json!("extra"));
+            }
+            if matches!(fault, "stream" | "label") {
+                judge["stdout"] = json!("different");
+            }
+            if fault == "label" {
+                judge["environment_representation"] = json!(false);
+            }
+            let bytes = serde_json::to_vec(&input).unwrap();
+            fs::write(&path, &bytes).unwrap();
+            locator["sha256"] = json!(hash(&bytes));
+            let (result, calls) = f.aggregate(vec![locator.clone()], "");
+            if fault.is_empty() {
+                assert_eq!(result["status"], "passed", "{calls:?} {result}");
+                assert_eq!(count(&calls, "check-plan-receipts-v1"), 1);
+            } else {
+                assert_eq!(result["status"], "failed", "{fault} {result}");
+                assert!(
+                    result["results"].to_string().contains(expected),
+                    "{fault} {result}"
+                );
+                assert_eq!(count(&calls, "check-scoped-plan-v1"), 0);
+                assert_eq!(count(&calls, "expand-record"), 0);
+            }
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn collection_checks_environment_then_all_tools_in_key_order_before_receipts() {
+        let mut f = Fixture::new("tool-order");
+        let (mut unit, _) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{unit}");
+        // build consumes compiler first. The second operation uses a
+        // separately registered alias that sorts before compiler.
+        let mut alias = f.data["documents"]["config"]["tools"][0].clone();
+        alias["id"] = json!("analyzer");
+        f.data["documents"]["config"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(alias);
+        f.data["documents"]["projects"]["projects"][0]["actions"]["check"]["tool"] =
+            json!("analyzer");
+        f.data["methods"]["check"][0]["tool"] = json!("analyzer");
+        f.data["order"]["operations"][1]["method"]["tool"] = json!("analyzer");
+        let plan = &mut unit["evidence"]["plan"];
+        plan["operations"] = f.data["order"]["operations"].clone();
+        plan["tools"]["analyzer"] = plan["tools"]["compiler"].clone();
+        let (ok, calls) = f.collect(&unit, "");
+        assert_eq!(ok["status"], "passed", "{calls:?} {ok}");
+        assert_eq!(count(&calls, "expand-record"), 2);
+        assert_eq!(count(&calls, "check-plan-receipts-v1"), 1);
+        for (fault, expected) in [
+            ("later", "unit tool version probe exited 9"),
+            ("earlier", "unit tool version probe exited 7"),
+            ("binding", "unit tool version/binding mismatch"),
+            (
+                "process",
+                "unit original process bytes or identity mismatch",
+            ),
+            ("set", "unit tool set differs from plan"),
+            (
+                "inherited",
+                "unit environment contains unregistered inherited input",
+            ),
+            (
+                "literal",
+                "unit environment differs from registered literal values",
+            ),
+        ] {
+            let mut invalid = unit.clone();
+            let plan = &mut invalid["evidence"]["plan"];
+            plan["tools"]["compiler"]["version"]["exit_code"] = json!(9);
+            let first = &mut plan["tools"]["analyzer"]["version"];
+            if fault != "later" {
+                first["exit_code"] = json!(7);
+            }
+            if matches!(fault, "binding" | "process") {
+                first["argv"][1] = json!("--other");
+            }
+            if fault == "process" {
+                first["stdout"] = json!("drift");
+            }
+            if matches!(fault, "set" | "inherited" | "literal") {
+                plan["tools"].as_object_mut().unwrap().remove("compiler");
+            }
+            if matches!(fault, "inherited" | "literal") {
+                plan["environment"]["EXTRA"] = json!("unexpected");
+            }
+            if fault == "literal" {
+                plan["environment"]["A"] = json!("drift");
+            }
+            let (failed, calls) = f.collect(&invalid, "");
+            assert_eq!(failed["status"], "failed", "{fault} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{fault} {failed}"
+            );
+            assert_eq!(
+                failed["evidence"]["collection_failure"]["rejected_report"]["unit"],
+                "ci"
+            );
+            assert_eq!(count(&calls, "retained-tool-v1"), 0);
+            assert_eq!(count(&calls, "expand-record"), 0);
+            assert_eq!(count(&calls, "check-plan-receipts-v1"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
     fn retained_tool_identity_precedes_receipt_expansion() {
         let mut f = Fixture::new("features");
         f.data["documents"]["config"]["tools"][0]["version_requirements"] =
