@@ -1332,6 +1332,9 @@ mod scoped_chain {
         ChangedTools,
         ToolsAndEnvironment,
         ActionArgs,
+        Collection,
+        AdoptAssignments,
+        CandidateAssignment,
         MultipleActions,
         MovedAction,
         Rebound,
@@ -1379,10 +1382,20 @@ mod scoped_chain {
         let read_canonical = matches!(case, FirstProfile | FirstInvalid);
         let transition = matches!(
             case,
-            ChangedTools | ToolsAndEnvironment | Blocked | ScheduleError | WrongRetirement
+            ChangedTools
+                | ToolsAndEnvironment
+                | Blocked
+                | ScheduleError
+                | WrongRetirement
+                | CandidateAssignment
         );
         let execute = case != ChangedTools;
-        let action = matches!(case, ActionArgs | MultipleActions | MovedAction | NewSchema);
+        // Collection verifies the checkout but does not admit a new invocation entry.
+        let admit_entry = execute && case != Collection;
+        let action = matches!(
+            case,
+            ActionArgs | Collection | MultipleActions | MovedAction | NewSchema
+        );
         let repair = matches!(
             case,
             Repair
@@ -1397,8 +1410,12 @@ mod scoped_chain {
         );
         let local = case == Inherited;
         let projects_blob = matches!(case, FirstProjects | FirstBadProjects);
-        let historical = matches!(case, HistoricEdges | HistoricProjectsOnly | WrongAdoption);
-        let invalid_base = matches!(case, DuplicateTool | BadAction) || historical;
+        let historical = matches!(
+            case,
+            HistoricEdges | HistoricProjectsOnly | WrongAdoption | AdoptAssignments
+        );
+        let invalid_base =
+            matches!(case, DuplicateTool | BadAction) || (historical && case != AdoptAssignments);
         let base = "a".repeat(40);
         let head = "b".repeat(40);
         let root = std::env::temp_dir().join(format!("judge-ci-{:?}-{}", case, std::process::id()));
@@ -1421,6 +1438,11 @@ mod scoped_chain {
         }
         if historical {
             profile["policy"]["required_inputs"] = json!([PROFILE, FILE]);
+            if case == AdoptAssignments {
+                profile["policy"]["bindings"] = json!({
+                    (TEST):["build","docs"], "test:tool":["build","lint"], "test:stable":["old"]
+                });
+            }
             if case == WrongAdoption {
                 profile["policy"]["adoption_base"] = json!("c".repeat(40));
             }
@@ -1471,13 +1493,27 @@ mod scoped_chain {
             projects["projects"][0]["actions"]["check"]["tool"] = json!("missing");
             projects["projects"][0]["actions"]["check"]["argv"] = json!(["bad\0argument"]);
         }
-        if first || case == NewSchema {
+        if first || matches!(case, NewSchema | Collection | AdoptAssignments) {
             projects["owners"] = json!(["app", "launcher"]);
             projects["scripts"] = json!([{"id":"launcher","actions":{}}]);
         }
+        if case == AdoptAssignments {
+            let docs = projects["projects"][0]["actions"]
+                .as_object_mut()
+                .unwrap()
+                .remove("unchanged")
+                .unwrap();
+            projects["scripts"][0]["actions"]["docs"] = docs;
+        }
         let mut old_projects = projects.clone();
         match case {
-            ActionArgs => {
+            AdoptAssignments => {
+                old_projects["projects"][0]["actions"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("lint");
+            }
+            ActionArgs | Collection => {
                 old_projects["projects"][0]["actions"]["check"]["argv"] = json!(["build", "old"])
             }
             MultipleActions => {
@@ -1526,12 +1562,18 @@ mod scoped_chain {
         } else {
             shard.clone()
         };
+        if case == AdoptAssignments {
+            map["schema_version"] = json!(1);
+            map.as_object_mut().unwrap().remove("execution_plans");
+        }
         let mut old_map = map.clone();
-        if case == HistoricEdges {
+        if matches!(case, HistoricEdges | AdoptAssignments) {
             old_map["files"]
                 .as_array_mut()
                 .unwrap()
                 .retain(|row| row["path"] != PROFILE);
+        }
+        if case == HistoricEdges {
             old_map["project_edges"] =
                 json!([{"from":"project:app","kind":"compile","to":"tool:historic"}]);
         }
@@ -1608,6 +1650,7 @@ mod scoped_chain {
                     continue;
                 }
                 let touched = (repair && path == SHARD)
+                    || (case == AdoptAssignments && matches!(path, PROJECTS | MAP | PROFILE))
                     || (action && path == PROJECTS)
                     || (matches!(case, MovedAction | Edges | MissingTarget | Rebound)
                         && path == MAP)
@@ -1722,7 +1765,8 @@ mod scoped_chain {
                     | FirstBadProjects
                     | MissingTarget
             );
-        let reached_closure = reached_assignments && case != ScheduleError;
+        let reached_closure = reached_assignments
+            && !matches!(case, ScheduleError | AdoptAssignments | CandidateAssignment);
         let reached_selection = reached_closure && case != FirstRemoved;
         if reached_selection {
             if !first {
@@ -1786,7 +1830,7 @@ mod scoped_chain {
                 assert_eq!(op, "check-invocation-v1");
                 assert_eq!(
                     input,
-                    &json!({"mode":"scoped-request","request":request,"config":config,"admit_entry":execute})
+                    &json!({"mode":"scoped-request","request":request,"config":config,"admit_entry":admit_entry})
                 );
                 calls.lock().unwrap().push(op.into());
                 if case == BadInvocation {
@@ -1825,8 +1869,7 @@ mod scoped_chain {
                                 .filter(|s| *s == "filemap-view-v1")
                                 .count()
                                 == 1;
-                        if historical {
-                            assert!(before);
+                        if historical && before {
                             assert!(input.get("config_path").is_none());
                             assert!(docs.get(PROFILE).is_none());
                         } else {
@@ -1849,17 +1892,31 @@ mod scoped_chain {
                     }
                     "scoped-execution-v1" => {
                         let mut bindings = json!({});
-                        for (key, plan) in input["filemap"]["execution_plans"].as_object().unwrap()
-                        {
-                            let owner = if key == TEST
-                                && input["projects"]["scripts"][0]["id"] == "legacy"
-                            {
-                                "script:legacy"
+                        if case == AdoptAssignments {
+                            assert_eq!(input["filemap"], json!({"schema_version":1}));
+                            bindings[TEST] = json!([{"operation":"build","owner":"project:app"}]);
+                            bindings["test:tool"] =
+                                json!([{"operation":"build","owner":"project:app"}]);
+                            if input["projects"] == projects {
+                                bindings["test:stable"] =
+                                    json!([{"operation":"old","owner":"project:app"}]);
                             } else {
-                                "project:app"
-                            };
-                            bindings[key] =
-                                json!([{"operation":plan["operations"][0],"owner":owner}]);
+                                assert_eq!(input["projects"], old_projects);
+                            }
+                        } else {
+                            for (key, plan) in
+                                input["filemap"]["execution_plans"].as_object().unwrap()
+                            {
+                                let owner = if key == TEST
+                                    && input["projects"]["scripts"][0]["id"] == "legacy"
+                                {
+                                    "script:legacy"
+                                } else {
+                                    "project:app"
+                                };
+                                bindings[key] =
+                                    json!([{"operation":plan["operations"][0],"owner":owner}]);
+                            }
                         }
                         bindings
                     }
@@ -1874,14 +1931,40 @@ mod scoped_chain {
                             input["execution_units"]["units"],
                             endpoint["policy"]["units"]
                         );
-                        let prior_binding = case == Rebound
-                            && calls
-                                .lock()
-                                .unwrap()
-                                .iter()
-                                .filter(|s| *s == "check-unit-assignments-v1")
-                                .count()
-                                == 1;
+                        let first_assignment = calls
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|s| *s == "check-unit-assignments-v1")
+                            .count()
+                            == 1;
+                        if case == AdoptAssignments {
+                            // Only this pair exists in full across the old project and script.
+                            // The mixed binding lacks lint and test:stable was not registered.
+                            assert!(first_assignment);
+                            assert_eq!(
+                                input["plans"],
+                                json!({
+                                    (TEST):{"operations":["build","docs"],"timeout_seconds":7,"output_limit_bytes":4096}
+                                })
+                            );
+                            return Ok((
+                                12,
+                                b"null".to_vec(),
+                                b"old assignment rejected\n".to_vec(),
+                            ));
+                        }
+                        if case == CandidateAssignment {
+                            assert_eq!(input["plans"].get("test:old").is_some(), first_assignment);
+                            if !first_assignment {
+                                return Ok((
+                                    13,
+                                    b"null".to_vec(),
+                                    b"candidate assignment rejected\n".to_vec(),
+                                ));
+                            }
+                        }
+                        let prior_binding = case == Rebound && first_assignment;
                         assert_eq!(
                             input["plans"][TEST],
                             plan(if prior_binding { "old" } else { "build" })
@@ -1951,7 +2034,7 @@ mod scoped_chain {
                             );
                         } else if case == Rebound {
                             assert_eq!(seeds, ["file:.chrono-harness/FILEMAP.json"]);
-                        } else if matches!(case, ActionArgs | MultipleActions) {
+                        } else if matches!(case, ActionArgs | Collection | MultipleActions) {
                             assert_eq!(seeds, ["file:projects", "project:app"]);
                         } else if case == MovedAction {
                             assert_eq!(
@@ -1988,6 +2071,7 @@ mod scoped_chain {
                                 Environment
                                     | Inherited
                                     | ActionArgs
+                                    | Collection
                                     | MultipleActions
                                     | MovedAction
                                     | Rebound
@@ -2136,7 +2220,7 @@ mod scoped_chain {
             &mut reader,
             &mut evidence,
             &mut String::new(),
-            execute,
+            admit_entry,
             execute,
         );
         let observed = evidence.finish(reader.finish().unwrap());
@@ -2164,8 +2248,15 @@ mod scoped_chain {
             anticipated.extend(["filemap-view-v1", "scoped-execution-v1"]);
         }
         if reached_assignments {
-            anticipated.extend(vec!["check-unit-assignments-v1"; if first { 1 } else { 2 }]);
-            if transition {
+            anticipated.extend(vec![
+                "check-unit-assignments-v1";
+                if first || case == AdoptAssignments {
+                    1
+                } else {
+                    2
+                }
+            ]);
+            if transition && case != CandidateAssignment {
                 anticipated.push("scheduling-tests-v1");
             }
         }
@@ -2252,6 +2343,37 @@ mod scoped_chain {
         assert!(old.contains(&json!("changed bound tool: fmt")));
         assert!(old.contains(&json!("changed environment")));
         assert_eq!(result.removed["test:old"].as_deref(), Some(TEST));
+    }
+
+    #[test]
+    fn historical_bindings_and_assignment_errors_stop_before_impact() {
+        for (case, expected) in [
+            (
+                Case::AdoptAssignments,
+                "check-unit-assignments-v1 exited 12: old assignment rejected",
+            ),
+            (
+                Case::CandidateAssignment,
+                "check-unit-assignments-v1 exited 13: candidate assignment rejected",
+            ),
+        ] {
+            let error = run(case).err().unwrap();
+            assert!(error.ends_with(expected), "{case:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn collection_executes_with_the_checked_environment_and_only_affected_owners() {
+        let collected = run(Case::Collection).unwrap();
+        assert_eq!(json!(collected.global_selected), json!([TEST]));
+        assert_eq!(
+            json!(collected.environment),
+            json!({"A":"local","B":"fixed"})
+        );
+        assert_eq!(
+            collected.selection_explanation["extra_selections"],
+            json!({(TEST):["changed operation: build"]})
+        );
     }
 
     #[test]
