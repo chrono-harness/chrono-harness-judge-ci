@@ -28,7 +28,10 @@ pub mod reply_validation {
 pub mod file_counts;
 #[cfg(not(verus_keep_ghost))]
 pub mod file_counts {
-    pub use crate::files::{relative_bytes, stream_byte_count};
+    pub use crate::files::{
+        file_identity, first_file, program_search, relative_bytes, resolve_program,
+        stream_byte_count,
+    };
 }
 
 #[cfg(verus_keep_ghost)]
@@ -68,7 +71,8 @@ pub mod unit_protocol;
 #[cfg(not(verus_keep_ghost))]
 pub mod unit_protocol {
     pub use crate::units::{
-        assignment_affected, decorate, scope_protocol, unit_assignment, unit_schema, valid_limit,
+        assignment_affected, assignment_inputs, changed_assignments, decorate, scope_protocol,
+        separate_reports, unit_assignment, unit_schema, valid_limit,
     };
 }
 

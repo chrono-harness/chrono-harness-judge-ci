@@ -167,6 +167,166 @@ fn scoped_query_rejects_an_outside_profile_before_reading_it() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scheduling_rejects_profile_errors_in_input_order_before_querying_git() {
+    use serde_json::json;
+    use std::fs;
+    let root = std::env::temp_dir().join(format!("ci-profile-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("profile");
+    let request =
+        br#"{"operation":"schedule","profile":"profile","candidate":"abc","initial":true}"#;
+    let reject = |config: &serde_json::Value, expected: &str| {
+        fs::write(&path, serde_json::to_vec(config).unwrap()).unwrap();
+        assert_eq!(query(&root, request).unwrap_err(), expected);
+    };
+    let mut config = json!({
+        "schema":"chrono-ci-check/v3",
+        "judge":{"program":"judge","timeout_seconds":1,"output_limit_bytes":256},
+        "report_path":".chrono-harness/state/out",
+        "policy":{
+            "filemap":"files","projects":"projects","artifacts":[".chrono-harness/state/"],
+            "required_inputs":[], "operation_timeout_seconds":1,"operation_output_limit_bytes":64,
+            "collection_limits":{"manifest_bytes":0,"report_bytes":0}
+        }
+    });
+    let mut bad = config.clone();
+    bad["policy"]["selection_evidence"] = json!(null);
+    bad["policy"]["operation_timeout_seconds"] = json!(0);
+    reject(&bad, "unsupported selection_evidence representation");
+    bad["policy"]["selection_evidence"] = json!("reachable-graph/v1");
+    reject(&bad, "invalid operation bounds");
+    bad["policy"]["inherit_environment"] = json!(["BAD=KEY"]);
+    reject(
+        &bad,
+        "invalid or overlapping inherited operation environment key",
+    );
+    bad["policy"]["registration_config"] = json!("registered");
+    reject(
+        &bad,
+        "registered environments select inherited inputs in registration_config",
+    );
+    bad = config.clone();
+    bad["schema"] = json!("chrono-ci-check/v2");
+    reject(&bad, "v2 requires facts_config");
+    bad["policy"]["facts_config"] = json!("outside");
+    reject(&bad, "facts_config must reside in .chrono-harness/");
+    bad["policy"]["facts_config"] = json!(".chrono-harness/facts");
+    reject(&bad, "CI units require chrono-ci-check/v3");
+    bad = config.clone();
+    bad["policy"]["required_inputs"] = json!(["../left", "../right"]);
+    bad["policy"]["artifacts"] = json!([]);
+    reject(&bad, "artifact declarations required");
+    bad["policy"]["artifacts"] = json!([".chrono-harness/state/out"]);
+    reject(&bad, "report must reside in declared artifact directory");
+    bad["policy"]["artifacts"] = json!([".chrono-harness/state/"]);
+    reject(&bad, "invalid relative path: \"../left\"");
+
+    reject(&config, "invalid collection limit manifest_bytes: 0");
+    config["policy"]["collection_limits"]["manifest_bytes"] = json!(1);
+    reject(&config, "invalid collection limit report_bytes: 0");
+    config["policy"]["collection_limits"]["report_bytes"] = json!(1);
+    reject(&config, "v3 requires explicit units");
+    config["policy"]["units"] = json!({});
+    reject(&config, "v3 requires explicit shared_operations");
+    config["policy"]["shared_operations"] = json!({});
+    reject(&config, "CI units must be nonempty");
+    let unit = json!({"tests":["test:one"],"report_path":".chrono-harness/state/out-old"});
+    config["policy"]["units"] = json!({"a":unit,"b":unit});
+    let invalid = "CI unit report collision, undeclared artifact or empty test assignment";
+    reject(&config, invalid);
+    config["policy"]["units"]["b"]["report_path"] = json!(".chrono-harness/state/out");
+    reject(&config, invalid);
+    config["policy"]["units"]["b"]["report_path"] = json!(".chrono-harness/state/out/report");
+    reject(&config, "CI report paths overlap");
+    config["policy"]["units"]["b"]["tests"] = json!([]);
+    reject(&config, invalid);
+    config["policy"]["units"]["b"]["report_path"] = json!("outside");
+    reject(
+        &config,
+        "unit reports and collection manifests must reside in .chrono-harness/state/",
+    );
+    config["policy"]["units"]["!"] = json!({"tests":[],"report_path":"../x"});
+    reject(&config, "invalid CI unit ID: \"!\"");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    assert_eq!(
+        query(&root, request).unwrap_err(),
+        format!("symlink path is not allowed: {}", path.display())
+    );
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&root).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn program_resolution_and_identity_use_the_first_regular_file() {
+    use std::fs;
+    use verified_collection::file_counts::{
+        file_identity, first_file, program_search, resolve_program,
+    };
+    let root = std::env::temp_dir().join(format!("ci-program-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    for dir in ["a", "b", "c"] {
+        fs::create_dir(root.join(dir)).unwrap();
+    }
+    fs::create_dir(root.join("a/tool")).unwrap();
+    let data = vec![42; 65537];
+    fs::write(root.join("b/tool"), &data).unwrap();
+    fs::write(root.join("c/tool"), b"later").unwrap();
+    let path = resolve_program(&root, "tool", Some("missing:a:b:c")).unwrap();
+    assert_eq!(path, root.join("b/tool"));
+    assert_eq!(
+        file_identity(&path).unwrap(),
+        (digest(&data), data.len() as u64)
+    );
+    assert_eq!(
+        resolve_program(&root, "c/tool", Some("b")).unwrap(),
+        root.join("c/tool")
+    );
+    assert_eq!(
+        resolve_program(&root, "tool", Some("a")).unwrap_err(),
+        "executable not found: tool"
+    );
+    assert!(
+        file_identity(&root)
+            .unwrap_err()
+            .starts_with("not a regular input file: ")
+    );
+    assert!(
+        file_identity(&root.join("absent"))
+            .unwrap_err()
+            .contains("absent")
+    );
+    assert_eq!(
+        first_file(3, |i| {
+            assert!(i < 2);
+            i == 1
+        }),
+        Some(1)
+    );
+    assert_eq!(program_search(true, Some("ignored"), || panic!()), Ok(None));
+    assert_eq!(
+        program_search(false, Some("supplied"), || panic!()),
+        Ok(Some("supplied"))
+    );
+    assert_eq!(
+        program_search(false, None, || Some("host")),
+        Ok(Some("host"))
+    );
+    assert_eq!(
+        program_search::<&str, _>(false, None, || None),
+        Err("PATH is missing")
+    );
+    fs::remove_file(root.join("b/tool")).unwrap();
+    fs::remove_file(root.join("c/tool")).unwrap();
+    for dir in ["a/tool", "a", "b", "c"] {
+        fs::remove_dir(root.join(dir)).unwrap();
+    }
+    fs::remove_dir(&root).unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn full_schedule_requires_a_base_and_rejects_scoped_fields() {
     for request in [
         br#"{"operation":"full-schedule","profile":"p","candidate":"c"}"#.as_slice(),

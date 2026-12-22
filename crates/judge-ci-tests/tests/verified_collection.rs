@@ -139,6 +139,81 @@ fn duplicate_member_is_rejected_before_reading_its_value() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn strict_input_keeps_nested_values_and_rejects_trailing_content_before_conversion() {
+    use chrono_judge_ci::codec::{decode, digest, json};
+    let input = br#"{"group":[true,null,-1,18446744073709551615,0.5,"text","a\nb",{}]}"#;
+    assert_eq!(
+        json(input).unwrap(),
+        serde_json::json!({
+            "group":[true,null,-1,u64::MAX,0.5,"text","a\nb",{}]
+        })
+    );
+    assert!(
+        decode::<u8>(br#"{} false"#)
+            .unwrap_err()
+            .contains("trailing characters")
+    );
+    assert!(decode::<u8>(br#"{}"#).unwrap_err().contains("invalid type"));
+    assert!(
+        json(br#"[{"a":1,"\u0061":0}]"#)
+            .unwrap_err()
+            .contains("duplicate JSON member a")
+    );
+    assert!(json(b"1e999").is_err());
+    assert_eq!(
+        digest(&serde_json::json!({"b":2,"a":1})).unwrap(),
+        "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn report_paths_and_unit_changes_keep_membership_and_producer_scope_distinct() {
+    use chrono_judge_ci::wire::Unit;
+    use policy::unit_protocol::{assignment_inputs, changed_assignments, separate_reports};
+    assert!(separate_reports(&[
+        b"state/out",
+        b"state/out-old",
+        b"state/other"
+    ]));
+    assert!(!separate_reports(&[
+        b"state/out/a",
+        b"state/out-old",
+        b"state/out"
+    ]));
+    assert!(!separate_reports(&[b"state/out", b"state/out/"]));
+    assert_eq!(assignment_inputs(None::<u8>, Some(7)), Ok(None));
+    assert_eq!(
+        assignment_inputs(Some(1), None::<u8>),
+        Err("missing shared operations")
+    );
+    assert_eq!(assignment_inputs(Some(1), Some(7)), Ok(Some((1, 7))));
+    let before = Unit {
+        tests: vec!["a".into(), "b".into()],
+        report_path: "first".into(),
+    };
+    let after = Unit {
+        tests: vec!["b".into(), "c".into()],
+        report_path: "first".into(),
+    };
+    fn affected(old: Option<&Unit>, new: Option<&Unit>) -> Vec<String> {
+        changed_assignments(old, new)
+            .into_iter()
+            .cloned()
+            .collect::<Vec<_>>()
+    }
+    assert_eq!(affected(Some(&before), None), ["a", "b"]);
+    assert_eq!(affected(None, Some(&after)), ["b", "c"]);
+    assert_eq!(affected(Some(&before), Some(&after)), ["a", "c"]);
+    let moved = Unit {
+        report_path: "next".into(),
+        ..after
+    };
+    assert_eq!(affected(Some(&before), Some(&moved)), ["a", "b", "c"]);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn replacement_stays_blocked_until_its_own_plan_exists() {
     use chrono_judge_ci::{apply_retirement, missing_plans};
     use std::collections::{BTreeMap, BTreeSet};

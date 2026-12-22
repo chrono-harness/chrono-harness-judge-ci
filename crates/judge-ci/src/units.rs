@@ -35,6 +35,90 @@ pub fn unit_assignment(declared: bool, unique: bool, tests: usize) -> (ok: bool)
     declared && unique && tests != 0
 }
 
+/// Return the first invalid bound before inspecting the unit declarations.
+pub fn checked_units<T>(limits:Option<(u64,u64)>, maximum:u64, units:Option<T>, shared:bool)
+    -> (out:Result<T,UnitError>)
+    ensures match out {
+        Ok(value) => units == Some(value) && shared && (limits matches Some((m,r)) ==>
+            0 < m < maximum && 0 < r < maximum),
+        Err(UnitError::Manifest(m)) => limits matches Some((n,_)) && m == n && !(0 < m < maximum),
+        Err(UnitError::Report(r)) => limits matches Some((m,n)) && 0 < m < maximum
+            && r == n && !(0 < r < maximum),
+        Err(UnitError::Units) => units is None && (limits matches Some((m,r)) ==>
+            0 < m < maximum && 0 < r < maximum),
+        Err(UnitError::Shared) => units is Some && !shared && (limits matches Some((m,r)) ==>
+            0 < m < maximum && 0 < r < maximum),
+    },
+{
+    if let Some((m,r)) = limits {
+        if !valid_limit(m,maximum) { return Err(UnitError::Manifest(m)); }
+        if !valid_limit(r,maximum) { return Err(UnitError::Report(r)); }
+    }
+    let Some(declared) = units else { return Err(UnitError::Units); };
+    if !shared { return Err(UnitError::Shared); }
+    Ok(declared)
+}
+
+pub enum UnitError { Manifest(u64), Report(u64), Units, Shared }
+
+/// Native paths are compared as bytes, with a slash separating ancestors and children.
+pub open spec fn descendant(a:Seq<u8>, b:Seq<u8>) -> bool {
+    a.len() < b.len() && b[a.len() as int] == 47 && a == b.take(a.len() as int)
+}
+
+pub fn nested_report(a:&[u8], b:&[u8]) -> (nested:bool)
+    ensures nested == descendant(a@,b@),
+{
+    if a.len() >= b.len() || b[a.len()] != b'/' { return false; }
+    let mut i = 0;
+    while i < a.len()
+        invariant i <= a.len() < b.len(),
+            forall|j:int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a.len() - i,
+    {
+        if a[i] != b[i] {
+            assert(b@.take(a.len() as int)[i as int] == b@[i as int]);
+            return false;
+        }
+        i += 1;
+    }
+    assert(a@ =~= b@.take(a.len() as int));
+    true
+}
+
+pub fn separate_reports(paths:&[&[u8]]) -> (ok:bool)
+    ensures ok == (forall|i:int,j:int| 0 <= i < paths.len() && 0 <= j < paths.len()
+        ==> !descendant(paths@[i]@,paths@[j]@)),
+{
+    for i in 0..paths.len()
+        invariant forall|x:int,y:int| 0 <= x < i && 0 <= y < paths.len()
+            ==> !descendant(paths@[x]@,paths@[y]@),
+    {
+        for j in 0..paths.len()
+            invariant i < paths.len(),
+                forall|y:int| 0 <= y < j ==> !descendant(paths@[i as int]@,paths@[y]@),
+        {
+            if nested_report(paths[i],paths[j]) { return false; }
+        }
+    }
+    true
+}
+
+pub fn assignment_inputs<T,U>(units:Option<T>, shared:Option<U>)
+    -> (out:Result<Option<(T,U)>, &'static str>)
+    ensures out == match units {
+        None => Ok(None),
+        Some(t) => match shared {
+            Some(u) => Ok(Some((t,u))), None => Err("missing shared operations"),
+        },
+    },
+{
+    let Some(t) = units else { return Ok(None); };
+    match shared {
+        Some(u) => Ok(Some((t,u))), None => Err("missing shared operations"),
+    }
+}
+
 pub fn acceptance(unit: bool) -> (label: &'static str)
     ensures label == if unit { "unit-only; global completion requires collection" } else { "global" },
 {
@@ -103,7 +187,7 @@ pub(super) fn report_path(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ccd7f880e9c24cdcc1f9d0d6f574c7ffa5a292377287c9ca6845ac26f67023b8 Decode unit_schema inputs and enumerate native report paths using valid_limit, unit_assignment and artifact_matches.
+// verus-boundary 853a31989f1261a98a4187785e15380b080c2ec303edb694fef84891873e8060 Project native unit declarations into unit_schema, checked_units, unit_assignment and separate_reports.
 pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), String> {
     if !unit_schema(
         &config.schema,
@@ -114,31 +198,31 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
     )? {
         return Ok(());
     }
-    if let Some(limits) = &policy.collection_limits {
-        for (name, value) in [
-            ("manifest_bytes", limits.manifest_bytes),
-            ("report_bytes", limits.report_bytes),
-        ] {
-            if !valid_limit(value, usize::MAX as u64) {
-                return Err(format!("invalid collection limit {name}: {value}"));
-            }
-        }
-    }
-    let units = policy.units.as_ref().ok_or("v3 requires explicit units")?;
-    policy
-        .shared_operations
-        .as_ref()
-        .ok_or("v3 requires explicit shared_operations")?;
+    let units = checked_units(
+        policy
+            .collection_limits
+            .as_ref()
+            .map(|v| (v.manifest_bytes, v.report_bytes)),
+        usize::MAX as u64,
+        policy.units.as_ref(),
+        policy.shared_operations.is_some(),
+    )
+    .map_err(|e| match e {
+        UnitError::Manifest(n) => format!("invalid collection limit manifest_bytes: {n}"),
+        UnitError::Report(n) => format!("invalid collection limit report_bytes: {n}"),
+        UnitError::Units => "v3 requires explicit units".to_string(),
+        UnitError::Shared => "v3 requires explicit shared_operations".to_string(),
+    })?;
     if units.is_empty() {
         return Err("CI units must be nonempty".into());
     }
-    let mut paths = BTreeSet::from([config.report_path.clone()]);
+    let mut paths = BTreeSet::from([config.report_path.as_bytes()]);
     for (key, unit) in units {
         id(key).map_err(|_| format!("invalid CI unit ID: {key:?}"))?;
         artifact_path(&unit.report_path)?;
         if !unit_assignment(
             policy.in_artifact_directory(&unit.report_path),
-            paths.insert(unit.report_path.clone()),
+            paths.insert(unit.report_path.as_bytes()),
             unit.tests.len(),
         ) {
             return Err(
@@ -146,20 +230,16 @@ pub(super) fn validate(config: &CheckConfig, policy: &Policy) -> Result<(), Stri
             );
         }
     }
-    for a in &paths {
-        for b in &paths {
-            if crate::artifact_matches(format!("{a}/").as_bytes(), b.as_bytes(), true) {
-                return Err("CI report paths overlap".into());
-            }
-        }
+    if !separate_reports(&paths.into_iter().collect::<Vec<_>>()) {
+        return Err("CI report paths overlap".into());
     }
     Ok(())
 }
 
 /// A report change affects all producers. A membership edit affects the moved tests.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 58db286d77583c2056ed05e1801d2775a7eeacefe634f6f86379384b063a3cf8 Enumerate the union of registered test sets and call assignment_affected on each test.
-pub(crate) fn changed_assignments<'a>(
+// verus-boundary ea6a22c35357c1e091c4672cf9c8d95b8c3d82a5d9a5ed01360633af690b209c Enumerate the union of registered test sets and call assignment_affected on each test.
+pub fn changed_assignments<'a>(
     before: Option<&'a Unit>,
     after: Option<&'a Unit>,
 ) -> BTreeSet<&'a String> {
@@ -173,21 +253,20 @@ pub(crate) fn changed_assignments<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1c70a8d893a0e0b7182853d56f480b2528f4c8b9b92296498365513374af93ed Send registered plans and shared operations to the route judge's assignment checker.
+// verus-boundary 5dbf8a6dd8a78a1d63b4061a6f35c8255c5e390f5164d5b1b3763067d2ab3908 Use assignment_inputs before the registered route lookup and pass the declared plans and shared operations.
 pub(super) fn assignments(
     root: &Path,
     query: &Query<'_>,
     candidate_tools: &BTreeMap<String, Value>,
     snapshot: &Snapshot,
 ) -> Result<(), String> {
-    let Some(units) = &snapshot.policy.units else {
+    let Some((units, shared)) = assignment_inputs(
+        snapshot.policy.units.as_ref(),
+        snapshot.policy.shared_operations.as_ref(),
+    )?
+    else {
         return Ok(());
     };
-    let shared = snapshot
-        .policy
-        .shared_operations
-        .as_ref()
-        .ok_or("missing shared operations")?;
     let routes = route_query::installed(root, candidate_tools, "chrono-judge-routes")?;
     let program = routes.to_str().ok_or("non-UTF8 routes executable")?;
     query.read(
