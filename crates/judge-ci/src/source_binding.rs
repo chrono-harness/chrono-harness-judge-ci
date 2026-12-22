@@ -1,6 +1,6 @@
 //! CI submits the methods and original receipt to the same fixed candidate Git reader.
 #[cfg(verus_keep_ghost)]
-use super::verified_text::equal_text;
+use super::{binding_original, verified_text::equal_text};
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection::verified_text::equal_text;
 #[cfg(not(verus_keep_ghost))]
@@ -25,18 +25,60 @@ pub struct BindingMethod<'a, C> {
     pub output_limit_bytes: usize,
 }
 
-/// Retain the original stdout for each registered native runner command.
-pub fn native_original(tool: &str, argv: &[String]) -> (needed: bool)
-    ensures needed == (tool@ == "chrono-harness"@ && argv.len() >= 4
+pub open spec fn needs_native(tool: &str, argv: &[String]) -> bool {
+    tool@ == "chrono-harness"@ && argv.len() >= 4
         && argv@[0]@ == "native-source-v1"@
         && ((argv.len() == 4 && (argv@[1]@ == "lean-check"@ || argv@[1]@ == "python-unittest"@))
             || (argv.len() == 5 && (argv@[1]@ == "lake-config"@ || argv@[1]@ == "python-case"@))
-            || (argv.len() == 6 && argv@[1]@ == "lean-import"@))),
+            || (argv.len() == 6 && argv@[1]@ == "lean-import"@))
+}
+
+/// Retain the original stdout for each registered native runner command.
+pub fn native_original(tool: &str, argv: &[String]) -> (needed: bool)
+    ensures needed == needs_native(tool,argv),
 {
     equal_text(tool,"chrono-harness") && argv.len() >= 4 && equal_text(argv[0].as_str(),"native-source-v1")
         && ((argv.len() == 4 && (equal_text(argv[1].as_str(),"lean-check") || equal_text(argv[1].as_str(),"python-unittest")))
             || (argv.len() == 5 && (equal_text(argv[1].as_str(),"lake-config") || equal_text(argv[1].as_str(),"python-case")))
             || (argv.len() == 6 && equal_text(argv[1].as_str(),"lean-import")))
+}
+
+pub fn native_outputs(rows: &[(&str,&str,&[String])]) -> (names:StringHashSet)
+    ensures names.well_formed(), forall|name: Seq<char>| #[trigger] names@.contains(name)
+        <==> exists|j:int| 0 <= j < rows.len() && rows@[j].0@ == name
+            && needs_native(rows@[j].1,rows@[j].2),
+{
+    let mut names = StringHashSet::new();
+    for i in 0..rows.len()
+        invariant names.well_formed(), forall|name: Seq<char>| #[trigger] names@.contains(name)
+            <==> exists|j:int| 0 <= j < i && rows@[j].0@ == name
+                && needs_native(rows@[j].1,rows@[j].2),
+    {
+        let (name,tool,argv) = rows[i];
+        if native_original(tool,argv) { names.insert(name.to_string()); }
+    }
+    names
+}
+
+pub fn compiler_required(compiled:&StringHashSet, operation:&str) -> (yes:bool)
+    requires compiled.well_formed(),
+    ensures yes == compiled@.contains(operation@),
+{
+    compiled.contains(operation)
+}
+
+pub fn output_original<'a,T>(compiled:&StringHashSet, native:&StringHashSet, operation:&str,
+    state:&str, original:Option<(T,&'a [u8])>) -> (out:Option<(T,&'a [u8])>)
+    requires compiled.well_formed(), native.well_formed(),
+    ensures match (original,out) {
+        (None,None) => true,
+        (Some((receipt,bytes)),Some((identity,sent))) => identity == receipt &&
+            if state@ == "passed"@ && (compiled@.contains(operation@) || native@.contains(operation@))
+            { sent == bytes } else { sent.len() == 0 },
+        _ => false,
+    },
+{
+    binding_original(state,compiler_required(compiled,operation) || native.contains(operation),original)
 }
 
 pub fn compiler_outputs<C, E>(prepared: Result<(), E>, methods: &[BindingMethod<C>])
@@ -71,12 +113,12 @@ pub(super) struct Binding<'a> {
     reader: &'a Reader,
     root: &'a Path,
     compiler_outputs: StringHashSet,
-    native_outputs: std::collections::BTreeSet<String>,
+    native_outputs: StringHashSet,
 }
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> Binding<'a> {
-    // verus-boundary dc967991a1a701d24ee1d9eceaf0f69542bcfeff50ee3f31cd2785d0ca483b8f Project native methods for compiler_outputs and native_original after asking the reader to prepare bindings.
+    // verus-boundary 5b5cdb570edaadabaee6ba3b54868df82ba286890c0220cb0fac5eb3bbfa8e3b Submit registered methods and project their commands into compiler_outputs and native_outputs after reader preparation.
     pub fn prepare(
         reader: &'a Reader,
         root: &'a Path,
@@ -97,11 +139,18 @@ impl<'a> Binding<'a> {
             json!({"op":"prepare-output-binding","methods":methods,"registry":registry}),
         );
         let compiler_outputs = compiler_outputs(prepared, &methods)?;
-        let native_outputs = operations
-            .iter()
-            .filter(|step| native_original(&step.method.tool, &step.method.argv))
-            .map(|step| step.method.operation.clone())
-            .collect();
+        let native_outputs = native_outputs(
+            &operations
+                .iter()
+                .map(|step| {
+                    (
+                        step.method.operation.as_str(),
+                        step.method.tool.as_str(),
+                        step.method.argv.as_slice(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
         Ok(Self {
             native_outputs,
             reader,
@@ -110,21 +159,23 @@ impl<'a> Binding<'a> {
         })
     }
 
-    // verus-boundary 06d70d435c37d962e681e79fe17d853cc1ca4f42b36860cc58b4b75ce7256741 Expose the operation lookup in the StringHashSet returned by compiler_outputs.
+    // verus-boundary d2205d90b7965363767e60b0b921289c183b687ceee471f6ade47035bd67fef8 Use compiler_required for the proof coverage decision separately from native stdout retention.
     pub fn requires_compiler_output(&self, operation: &str) -> bool {
-        self.compiler_outputs.contains(operation)
+        compiler_required(&self.compiler_outputs, operation)
     }
 
-    // verus-boundary 55865359229edd0cf973873915b6c6b88fbc5656083770dc558ed728024eee7b Encode binding_original and the native compiler artifacts for the runner's bind-operation-output exchange.
+    // verus-boundary eb1e063d2ac5335a96205fbdfbc0bba1353a02c7646592df7aa70759d6f7ba31 Serialize the receipt selected by output_original and submit its argv, exit and artifacts to the fixed reader.
     pub fn check(
         &self,
         state: &str,
         operation: &str,
         receipt: Option<&Receipt>,
     ) -> Result<(), String> {
-        let original = binding_original(
+        let original = output_original(
+            &self.compiler_outputs,
+            &self.native_outputs,
+            operation,
             state,
-            self.requires_compiler_output(operation) || self.native_outputs.contains(operation),
             receipt.map(|r| (r, r.process.stdout_bytes.as_slice())),
         )
         .map(|(r, stdout)| {

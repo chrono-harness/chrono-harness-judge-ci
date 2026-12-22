@@ -286,6 +286,181 @@ fn environment_literals_precede_inherited_inputs_and_declarations_must_be_unique
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn registered_routes_and_ordered_selection_reject_key_or_value_drift() {
+    use policy::route_reply::{admit_ordered, registered_program, selection_rows};
+    assert_eq!(registered_program("routes", None), Some("routes"));
+    assert_eq!(registered_program("routes", Some(None)), None);
+    assert_eq!(registered_program("routes", Some(Some(""))), None);
+    assert_eq!(
+        registered_program("routes", Some(Some("/tools/routes"))),
+        Some("/tools/routes")
+    );
+    let a = "a".to_string();
+    let b = "b".to_string();
+    let rows = [(&a, &10), (&b, &20)];
+    let unused = |_: &String, _: &i32| panic!("compared a plan before checking all keys");
+    assert!(selection_rows(&["a"], &rows, unused).is_err());
+    assert!(selection_rows(&["a", "b\0"], &rows, unused).is_err());
+    assert!(selection_rows(&["b", "a"], &rows, unused).is_err());
+    let verify = |rows: &Vec<(&String, &i32)>| {
+        selection_rows(&["a", "b"], rows, |id, value| {
+            if id == "a" {
+                *value == 10
+            } else {
+                *value == 20
+            }
+        })
+        .map_err(|_| "selection".to_string())
+    };
+    assert_eq!(admit_ordered(Ok(rows.to_vec()), verify).unwrap(), rows);
+    assert_eq!(
+        admit_ordered(Ok(vec![(&a, &10), (&b, &19)]), verify).unwrap_err(),
+        "selection"
+    );
+    assert_eq!(
+        admit_ordered::<u8, _>(Err("routes".into()), |_| panic!("read failed")).unwrap_err(),
+        "routes"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn scoped_replay_binds_plan_and_precedes_root_selection_and_scheduling() {
+    use policy::route_reply::{accept_preparation, check_scoped_plan};
+    use serde_json::json;
+    let plan = json!({"identity":"p","operations":["build","verify"]});
+    let binding = json!({"unit":"a"});
+    let replay = |id| {
+        check_scoped_plan(&plan, "p", &binding, "report.json", |op, input| {
+            assert_eq!(op, "check-scoped-plan-v1");
+            assert_eq!(
+                input,
+                &json!({"plan":plan,"binding":binding,"report_path":"report.json"})
+            );
+            serde_json::from_value(json!({"plan":id})).map_err(|e| e.to_string())
+        })
+    };
+    let unused = || panic!("checked selection");
+    assert_eq!(
+        accept_preparation(replay("q"), || panic!("read root"), unused, false).unwrap_err(),
+        "E_PLAN_IDENTITY: routes returned a different plan"
+    );
+    assert_eq!(
+        accept_preparation(replay("p"), || Err("root".into()), unused, false).unwrap_err(),
+        "root"
+    );
+    let mismatch = "E_PLAN_BINDING: prepared plan differs from request";
+    assert_eq!(
+        accept_preparation(replay("p"), || Ok(false), unused, true).unwrap_err(),
+        mismatch
+    );
+    assert_eq!(
+        accept_preparation(replay("p"), || Ok(true), || false, true).unwrap_err(),
+        mismatch
+    );
+    assert_eq!(
+        accept_preparation(replay("p"), || Ok(true), || true, false).unwrap_err(),
+        mismatch
+    );
+    assert_eq!(
+        accept_preparation(replay("p"), || Ok(true), || true, true),
+        Ok(())
+    );
+    assert_eq!(
+        check_scoped_plan(&plan, "p", &binding, "report.json", |_, _| Err(
+            "lost reply".into()
+        ))
+        .unwrap_err(),
+        "lost reply"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn route_process_errors_precede_writer_identity_and_decode_failures() {
+    use policy::route_reply::accept_reply;
+    let reason = || panic!("unexpected diagnostic");
+    let decode = || -> Result<u8, String> { panic!("decoded an untrusted reply") };
+    let skip = || -> Result<String, String> { panic!("observed an untrusted executable") };
+    assert_eq!(
+        accept_reply(
+            false,
+            || "exit".into(),
+            || panic!("inspected writer"),
+            "a",
+            skip,
+            decode
+        )
+        .unwrap_err(),
+        "exit"
+    );
+    assert_eq!(
+        accept_reply(true, reason, || Err("writer".into()), "a", skip, decode).unwrap_err(),
+        "writer"
+    );
+    assert_eq!(
+        accept_reply(true, reason, || Ok(()), "a", || Err("stat".into()), decode).unwrap_err(),
+        "stat"
+    );
+    assert_eq!(
+        accept_reply(true, reason, || Ok(()), "a", || Ok("b".into()), decode).unwrap_err(),
+        "E_PLAN_BINDING: routes executable changed"
+    );
+    let read = |raw: &[u8]| {
+        accept_reply(
+            true,
+            reason,
+            || Ok(()),
+            "a",
+            || Ok("a".into()),
+            || chrono_judge_ci::codec::decode::<u8>(raw),
+        )
+    };
+    assert_eq!(read(b"17"), Ok(17));
+    assert!(read(b"{}").is_err());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn native_and_compiler_output_sets_keep_the_original_bytes_without_sharing_coverage() {
+    use policy::output_contracts::{
+        BindingMethod, compiler_outputs, compiler_required, native_outputs, output_original,
+    };
+    let args = ["native-source-v1", "lean-check", "src", "out"].map(str::to_owned);
+    let methods = [BindingMethod {
+        operation: "compiler",
+        argv: &[],
+        output_contract: Some(&1u8),
+        output_limit_bytes: 32,
+    }];
+    let compiled = compiler_outputs(Ok::<_, ()>(()), &methods).unwrap();
+    let native = native_outputs(&[
+        ("ordinary", "tool", &args),
+        ("native", "chrono-harness", &args),
+        ("native", "tool", &args),
+        ("short", "chrono-harness", &args[..3]),
+    ]);
+    assert!(compiler_required(&compiled, "compiler"));
+    assert!(!compiler_required(&compiled, "native"));
+    let bytes = &[0u8, 255, 42][..];
+    let output =
+        |id: &str, status: &str| output_original(&compiled, &native, id, status, Some((73, bytes)));
+    for id in ["compiler", "native"] {
+        assert_eq!(output(id, "passed"), Some((73, bytes)));
+        assert_eq!(output(id, "failed"), Some((73, &[][..])));
+        assert_eq!(output(id, "blocked"), Some((73, &[][..])));
+    }
+    for id in ["ordinary", "short", "native\0"] {
+        assert_eq!(output(id, "passed"), Some((73, &[][..])));
+    }
+    assert_eq!(
+        output_original::<u8>(&compiled, &native, "native", "passed", None),
+        None
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn partitions_and_tool_consumers_preserve_the_plan_order_and_exact_set() {
     use policy::unit_admission::{outside, tool_consumers, tools_match};
     use std::collections::{BTreeMap, BTreeSet};
