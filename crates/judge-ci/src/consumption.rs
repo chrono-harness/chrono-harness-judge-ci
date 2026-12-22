@@ -672,7 +672,7 @@ impl<I: std::io::Write, O: std::io::Read, C> ScopedDocuments for (&Connected<I, 
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 9808384fa4523b7585062f87f3c663bf08b45cdbd3ac357db41872ff78ffad1d Supply fixed Git views to load_endpoints and adopted_configuration. Iterate the initial and expanded document paths through cache_document before validate_delta.
+// verus-boundary b4666b309c31139f14186fe7ea442d98aedb418e09ed48d677e8752db61f0030 Supply fixed Git views to load_endpoints and adopted_configuration. Iterate the initial and expanded document paths through cache_document before validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -708,9 +708,9 @@ pub fn check_scoped<'a>(
             unavailable: BTreeMap::new(),
         };
         let chains = contract(s.adoption.as_ref())?;
-        let Some((cfg, (effective, config))) = adopted_configuration(chains.len(), config, |path| {
-            source.configuration(oid, path)
-        })? else {
+        let Some((cfg, (effective, config))) =
+            adopted_configuration(chains.len(), config, |path| source.configuration(oid, path))?
+        else {
             return Ok(s);
         };
         s.config = config;
