@@ -402,6 +402,20 @@ fn session(
             "originals":{"config":q["endpoint"]}})
         }
         "blob-bytes" => {
+            if q["path"] == "src.rs" {
+                let side = if &q["commit"] == base {
+                    "base"
+                } else {
+                    assert_eq!(&q["commit"], head);
+                    "candidate"
+                };
+                assert_eq!(f["tree_modes"][side]["src.rs"], "120000");
+                log(&format!("link-{side}"));
+                if fault == "link-read" {
+                    return Err("link blob unavailable".into());
+                }
+                return Ok(f["link_bytes"][side].clone());
+            }
             if &q["commit"] == base && !f["history"].is_null() {
                 assert_eq!(q["path"], "profile");
                 return Ok(json!(serde_json::to_vec(&f["history"]["profile"]).unwrap()));

@@ -61,7 +61,7 @@ pub struct Evidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0701397301d3fd351df82ce5eacdf1d0d246bfe92fbf1d296e24ebdfd2895231 Decode ordered declarations, project chain_fields and iterate data outputs. Pass the original ID, value and evidence_id verdict to register_chain.
+// verus-boundary ea3b402c36855f3dbbeba473fb6f3a64b4af912756ee9d0a4e18532091e8fe86 Project identities and ordered data output fields for chain_fields and check_outputs. Pass the original ID, value and evidence_id verdict to register_chain.
 pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String> {
     let Some(value) = value else {
         return Ok(BTreeMap::new());
@@ -89,19 +89,18 @@ pub fn contract(value: Option<&Value>) -> Result<BTreeMap<String, Chain>, String
                 .map(|p| (p.operation.as_str(), p.verifier.as_str(), p.config.as_str())),
             relative_path,
         )?;
-        for (path, output) in &chain.data_outputs {
-            relative_path(path)?;
-            if !data_binding(
-                &output.producer,
-                &output.consumer,
-                chain.preparation.is_some(),
-            ) {
-                return Err(
-                    "E_CONSUMPTION_SCHEMA: data output requires producer and preparation consumer"
-                        .into(),
-                );
-            }
-        }
+        let outputs = chain
+            .data_outputs
+            .iter()
+            .map(|(path, output)| {
+                (
+                    path.as_str(),
+                    output.producer.as_str(),
+                    output.consumer.as_str(),
+                )
+            })
+            .collect::<Vec<_>>();
+        check_outputs(&outputs, chain.preparation.is_some(), relative_path)?;
         let evidence = evidence_id(chain.evidence.test.as_bytes());
         register_chain(&mut rows, chain.id.clone(), chain, evidence)?;
     }
@@ -338,7 +337,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8cb96405421f9aab23ab3910f45de9570f7f5fe80fe86ab6d758c3402febe283 Supply startup_unit with JSON fields and unit lookup. Project method buckets and ordered tool IDs for sole_method and startup_tool. Read commands, profiles and evidence from native documents.
+// verus-boundary 59da3c9ca17d0601a2a02f9adc3f8de6f591346e79cda2e6e17b07a43edb4991 Supply startup_unit with JSON fields and unit lookup. Project method buckets and tool IDs for sole_method and startup_tool, profile arrays for profile_installations and claims for record_install.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -465,19 +464,18 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
         let name = nonempty(profile)?;
         let path = nonempty(&startup["profiles"][name]["config"])?;
         let config = s.document(path)?;
-        if config["schema"] != "chrono-bootstrap/v1" {
-            return Err("unsupported bootstrap profile".into());
-        }
-        let operations = config["operations"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-            .ok_or("missing producing operations")?;
-        let mut claims = Vec::with_capacity(operations.len());
-        let mut producers = Vec::with_capacity(operations.len());
-        for operation in operations {
-            let id = nonempty(operation)?;
-            method(id)?;
-            producers.push(id);
+        let (producers, install) = profile_installations(
+            config["schema"].as_str(),
+            config["operations"].as_array().map(Vec::as_slice),
+            config["install"].as_array().map(Vec::as_slice),
+            |operation| {
+                let id = nonempty(operation)?;
+                method(id)?;
+                Ok(id)
+            },
+        )?;
+        let mut claims = Vec::with_capacity(producers.len());
+        for &id in &producers {
             let outputs = &s.filemap["execution_scheduling"]["claims"][id]["outputs"];
             claims.push(
                 outputs
@@ -489,11 +487,7 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
                     .collect::<Vec<_>>(),
             );
         }
-        for output in config["install"]
-            .as_array()
-            .filter(|v| !v.is_empty())
-            .ok_or("missing installed outputs")?
-        {
+        for output in install {
             let source = nonempty(&output["source"])?;
             let destination = nonempty(&output["destination"])?;
             relative_path(source)?;
@@ -642,7 +636,7 @@ impl<I: std::io::Write, O: std::io::Read, C> ScopedDocuments for (&Connected<I, 
 /// The scoped adapter delegates admission and evidence obligations to this owner.
 /// Both endpoints are immutable candidate-readable data; no old executable runs.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2754b1661ba1d46903c9acd844c002a8103e79cfe5d1336ed3419fcd677bd5de Project the same ordered chains for both passes of chain_paths. Read fixed Git documents through cache_document and retain the endpoint observations for validate_delta.
+// verus-boundary d1659637e4587a77d3cca2e19ba2578a100c77c900f01a9bd0f56aeddcd1e87a Project ordered chains for chain_paths. Supply load_documents with the fixed Git reader and cache_document, then pass the endpoint observations to validate_delta.
 pub fn check_scoped<'a>(
     source: &impl ScopedDocuments,
     base: Option<&str>,
@@ -695,16 +689,26 @@ pub fn check_scoped<'a>(
             check: None,
             profiles: Vec::new(),
         });
-        let load_paths = |s: &mut Endpoint, paths: BTreeSet<String>| {
-            for path in paths {
-                cache_document(&mut s.documents, &mut s.unavailable, &path, || read(&path));
-            }
-        };
-        load_paths(&mut s, initial);
-        let mut referenced = s.config_paths.clone();
-        chain_paths(&mut referenced, &declarations, |c| s.paths(c));
-        load_paths(&mut s, referenced);
-        Ok(s)
+        Ok(load_documents(
+            s,
+            initial,
+            |mut endpoint, paths| {
+                for path in paths {
+                    cache_document(
+                        &mut endpoint.documents,
+                        &mut endpoint.unavailable,
+                        &path,
+                        || read(&path),
+                    );
+                }
+                endpoint
+            },
+            |endpoint| {
+                let mut referenced = endpoint.config_paths.clone();
+                chain_paths(&mut referenced, &declarations, |c| endpoint.paths(c));
+                referenced
+            },
+        ))
     };
     let (old, new) = load_endpoints(base, candidate, load)?;
     validate_delta(old.as_ref(), &new, changed, affected)
@@ -882,6 +886,22 @@ fn adopted_configuration<'a,T,F:FnOnce(&'a str)->Result<T,String>>(
         return Err("E_CONSUMPTION: registration_config required for adopted contract".to_string());
     };
     Ok(Some((path,resolve(path)?)))
+}
+
+/// Both passes use the same reader. Expand only from the first cache and
+/// give the second pass that cache together with the entire expanded set.
+fn load_documents<T,L:Fn(T,Names)->T,E:FnOnce(&T)->Names>(
+    endpoint:T,initial:Names,load:L,expand:E) -> (out:T)
+    requires load.requires((endpoint,initial)),
+        forall|first:T| load.ensures((endpoint,initial),first) ==> expand.requires((&first,)),
+        forall|first:T,paths:Names| load.ensures((endpoint,initial),first) &&
+            expand.ensures((&first,),paths) ==> load.requires((first,paths)),
+    ensures exists|first:T,paths:Names| load.ensures((endpoint,initial),first) &&
+        expand.ensures((&first,),paths) && load.ensures((first,paths),out),
+{
+    let first=load(endpoint,initial);
+    let paths=expand(&first);
+    load(first,paths)
 }
 
 /// Keep the first observation across the two passes, including a failed read.
@@ -1441,6 +1461,57 @@ fn same_names(actual:&[&str],expected:&[&str]) -> (same:bool)
     true
 }
 
+#[verifier::prophetic]
+spec fn resolved<'a,T,F:Fn(&'a T)->Result<&'a str,String>>(op:&'a T,resolve:&F)->bool {
+    exists|id:&str| resolve.ensures((op,),Ok(id))
+}
+
+/// A bad schema wins over any array error. Resolve every producing method
+/// in order before requiring the nonempty installation list.
+fn profile_installations<'a,T,U,F:Fn(&'a T)->Result<&'a str,String>>(
+    schema:Option<&str>,operations:Option<&'a [T]>,install:Option<&'a [U]>,resolve:F)
+    -> (out:Result<(Vec<&'a str>,&'a [U]),String>)
+    requires forall|op:&'a T| resolve.requires((op,)),
+    ensures if !(schema matches Some(s) && s@ == "chrono-bootstrap/v1"@) {
+        out matches Err(e) && e@ == "unsupported bootstrap profile"@
+    } else {match operations {
+        Some(ops) if ops.len() > 0 => match out {
+            Err(e) => (exists|i:int| 0 <= i < ops.len() && resolve.ensures((&ops@[i],),Err(e)) &&
+                forall|j:int| 0 <= j < i ==> resolved(&ops@[j],&resolve)) ||
+                (e@ == "missing installed outputs"@ && !(install matches Some(v) && v.len() > 0) &&
+                    forall|j:int| 0 <= j < ops.len() ==> resolved(&ops@[j],&resolve)),
+            Ok((ids,rows)) => install == Some(rows) && rows.len() > 0 && ids.len() == ops.len() &&
+                forall|i:int| 0 <= i < ops.len() ==> resolve.ensures((&ops@[i],),Ok(ids@[i])),
+        },
+        _ => out matches Err(e) && e@ == "missing producing operations"@,
+    }},
+{
+    if !matches!(schema,Some(s) if s == "chrono-bootstrap/v1") {
+        return Err("unsupported bootstrap profile".to_string());
+    }
+    let ops=match operations {
+        Some(v) if v.len() > 0=>v,
+        _=>return Err("missing producing operations".to_string()),
+    };
+    let mut ids=Vec::with_capacity(ops.len());
+    for i in 0..ops.len()
+        invariant operations == Some(ops), ops.len() > 0, ids.len() == i,
+            schema matches Some(s) && s@ == "chrono-bootstrap/v1"@,
+            forall|op:&'a T| resolve.requires((op,)),
+            forall|j:int| 0 <= j < i ==> resolve.ensures((&ops@[j],),Ok(ids@[j])),
+            forall|j:int| 0 <= j < i ==> resolved(&ops@[j],&resolve),
+    {
+        let id=resolve(&ops[i])?;
+        assert(resolve.ensures((&ops@[i as int],),Ok(id)));
+        assert(resolved(&ops@[i as int],&resolve));
+        ids.push(id);
+    }
+    match install {
+        Some(rows) if rows.len() > 0=>Ok((ids,rows)),
+        _=>Err("missing installed outputs".to_string()),
+    }
+}
+
 fn verification_profile<'a,F:FnOnce(&'a str)->Option<bool>>(
     produce:&[String], verify:&'a [String], profiles:&[&str], build:F,
 ) -> (ok:bool)
@@ -1647,6 +1718,42 @@ pub fn data_binding(producer: &str, consumer: &str, prepared: bool) -> (ok: bool
     ensures ok == (prepared && producer@ != ""@ && consumer@ != ""@),
 {
     prepared && producer != "" && consumer != ""
+}
+
+type OutputFields<'a> = (&'a str,&'a str,&'a str);
+
+#[verifier::prophetic]
+spec fn valid_output<'a,F:Fn(&'a str)->Result<(),String>>(
+    row:OutputFields<'a>,prepared:bool,relative:&F)->bool {
+    relative.ensures((row.0,),Ok(())) && prepared && row.1@ != ""@ && row.2@ != ""@
+}
+
+/// Check each path before its binding. A later invalid path cannot mask
+/// an earlier missing producer, consumer or preparation.
+fn check_outputs<'a,F:Fn(&'a str)->Result<(),String>>(
+    rows:&[OutputFields<'a>],prepared:bool,relative:F) -> (out:Result<(),String>)
+    requires forall|p:&'a str| relative.requires((p,)),
+    ensures match out {
+        Ok(())=>forall|i:int| 0 <= i < rows.len() ==> valid_output(rows@[i],prepared,&relative),
+        Err(e)=>exists|i:int| 0 <= i < rows.len() &&
+            (forall|j:int| 0 <= j < i ==> valid_output(rows@[j],prepared,&relative)) &&
+            (relative.ensures((rows@[i].0,),Err(e)) ||
+             (relative.ensures((rows@[i].0,),Ok(())) &&
+                (!prepared || rows@[i].1@ == ""@ || rows@[i].2@ == ""@) &&
+                e@ == "E_CONSUMPTION_SCHEMA: data output requires producer and preparation consumer"@)),
+    },
+{
+    for i in 0..rows.len()
+        invariant forall|p:&'a str| relative.requires((p,)),
+            forall|j:int| 0 <= j < i ==> valid_output(rows@[j],prepared,&relative),
+    {
+        let (path,producer,consumer)=rows[i];
+        relative(path)?;
+        if !data_binding(producer,consumer,prepared) {
+            return Err("E_CONSUMPTION_SCHEMA: data output requires producer and preparation consumer".to_string());
+        }
+    }
+    Ok(())
 }
 
 pub fn evidence_id(bytes: &[u8]) -> (ok: bool)

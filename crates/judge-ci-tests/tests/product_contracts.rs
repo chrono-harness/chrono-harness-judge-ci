@@ -794,6 +794,62 @@ mod publication {
     }
 
     #[test]
+    fn pinned_link_bytes_must_match_before_target_lookup_and_execution() {
+        let mut f = Fixture::new("link-target");
+        for side in ["base", "candidate"] {
+            f.data["tree_modes"][side]["src.rs"] = json!("120000");
+            f.data["link_bytes"][side] = json!(b"projects");
+        }
+        // Keep the existing two-mode DELTA and resolve a regular executable
+        // on the candidate side and a regular non-executable on the base.
+        f.data["tree_modes"]["candidate"]["projects"] = json!("100755");
+        let declare = |f: &mut Fixture, target: &str| {
+            let rows = f.data["documents"]["map"]["files"].as_array_mut().unwrap();
+            let row = rows.iter_mut().find(|row| row["path"] == "src.rs").unwrap();
+            row["symlink"] = json!(target);
+        };
+        let reject = |f: &Fixture, fault: &str, expected: &str, base: usize, candidate: usize| {
+            let (failed, calls) = f.judge(&f.request, fault);
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{expected} {failed}"
+            );
+            assert_eq!(count(&calls, "link-base"), base);
+            assert_eq!(count(&calls, "link-candidate"), candidate);
+            for name in ["closure-v1", "source-plan-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, name), 0, "{calls:?}");
+            }
+        };
+        reject(&f, "", "undeclared symlink: src.rs", 0, 0);
+        declare(&mut f, "absent");
+        reject(&f, "link-read", "link blob unavailable", 1, 0);
+        f.data["link_bytes"]["base"] = json!([255]);
+        reject(&f, "", "invalid utf-8", 1, 0);
+        f.data["link_bytes"]["base"] = json!(b"projects");
+        reject(&f, "", "symlink target mismatch: src.rs", 1, 0);
+        f.data["link_bytes"]["base"] = json!(b"absent");
+        reject(
+            &f,
+            "",
+            "symlink target is not a regular file or directory of regular files: src.rs",
+            1,
+            0,
+        );
+        declare(&mut f, "projects");
+        f.data["link_bytes"]["base"] = json!(b"projects");
+        f.data["link_bytes"]["candidate"] = json!(b"projects\n");
+        reject(&f, "", "symlink target mismatch: src.rs", 1, 1);
+        f.data["link_bytes"]["candidate"] = json!(b"projects");
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "link-base"), 1);
+        assert_eq!(count(&calls, "link-candidate"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
     fn required_paths_keep_policy_order_then_filemap_and_projects_on_each_tree() {
         let mut f = Fixture::new("required-modes");
         let reject = |f: &Fixture, path: &str| {

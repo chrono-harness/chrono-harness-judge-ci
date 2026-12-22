@@ -129,6 +129,49 @@ fn startup_commands_preserve_registered_arguments() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn profile_schema_precedes_ordered_producers_then_nonempty_installation() {
+    let mut s = host();
+    let reject = |s: &Endpoint, expected: &str| {
+        let error =
+            consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err();
+        assert_eq!(error, format!("E_CONSUMPTION: runner-startup: {expected}"));
+    };
+    let core = s.documents[CORE].clone();
+    let cache = s.documents[CACHE].clone();
+    // The consumer names cache before core. A later bad schema cannot hide
+    // the earlier missing install array.
+    s.documents.get_mut(CORE).unwrap()["schema"] = Value::Null;
+    s.documents.get_mut(CORE).unwrap()["operations"] = json!([]);
+    s.documents.get_mut(CORE).unwrap()["install"] = json!([]);
+    s.documents.get_mut(CACHE).unwrap()["install"] = Value::Null;
+    reject(&s, "missing installed outputs");
+    s.documents.insert(CACHE.to_owned(), cache);
+    reject(&s, "unsupported bootstrap profile");
+    s.documents.get_mut(CORE).unwrap()["schema"] = core["schema"].clone();
+    for ops in [json!([]), json!(false)] {
+        s.documents.get_mut(CORE).unwrap()["operations"] = ops;
+        reject(&s, "missing producing operations");
+    }
+    s.documents.get_mut(CORE).unwrap()["operations"] =
+        json!(["build.runner", "absent", "", "later"]);
+    reject(&s, "missing/ambiguous operation absent");
+    s.documents.get_mut(CORE).unwrap()["operations"][1] = json!("build.ci");
+    reject(&s, "expected nonempty string");
+    s.documents.get_mut(CORE).unwrap()["operations"] = core["operations"].clone();
+    reject(&s, "missing installed outputs");
+    s.documents.get_mut(CORE).unwrap()["install"] = json!([{}]);
+    reject(&s, "expected nonempty string");
+    s.documents.insert(CORE.to_owned(), core);
+    assert_eq!(
+        consumption::validate_delta(None, &s, &BTreeSet::new(), &BTreeSet::new())
+            .unwrap()
+            .required_tests,
+        paths(&["test:host-bootstrap-native-tests"])
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn startup_profiles_and_evidence_are_bound_to_the_current_consumer() {
     let reject = |s: &Endpoint, expected: &str| {
         let error =
@@ -227,6 +270,39 @@ fn installation_rejects_collisions_before_producers_and_data_before_missing_role
         .remove(1);
     s.documents.get_mut(CHECK).unwrap()["judge"]["program"] = Value::Null;
     reject(&s, "expected nonempty string");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn data_output_path_and_binding_errors_follow_key_order_before_evidence() {
+    let mut s = host();
+    let reject = |s: &Endpoint, expected: &str| {
+        let error =
+            consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err();
+        assert_eq!(error, expected);
+    };
+    let adoption = s.adoption.as_mut().unwrap();
+    let chain = &mut adoption["shared_startup"][0];
+    chain["evidence"]["test"] = json!("test:");
+    chain["data_outputs"] = json!({
+        "z/..":{"producer":"","consumer":""},
+        "b":{"producer":"produce","consumer":""},
+        "a":{"producer":"","consumer":"consume"}
+    });
+    let binding = "E_CONSUMPTION_SCHEMA: data output requires producer and preparation consumer";
+    reject(&s, binding);
+    let outputs = |s: &mut Endpoint, path: &str, key: &str| {
+        s.adoption.as_mut().unwrap()["shared_startup"][0]["data_outputs"][path][key] = json!("ok");
+    };
+    outputs(&mut s, "a", "producer");
+    reject(&s, binding);
+    outputs(&mut s, "b", "consumer");
+    reject(&s, r#"invalid relative path: "z/..""#);
+    s.adoption.as_mut().unwrap()["shared_startup"][0]["data_outputs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("z/..");
+    reject(&s, "E_CONSUMPTION_SCHEMA: evidence test identity");
 }
 
 #[cfg(not(verus_keep_ghost))]
