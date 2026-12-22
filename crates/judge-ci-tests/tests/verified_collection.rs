@@ -286,6 +286,146 @@ fn environment_literals_precede_inherited_inputs_and_declarations_must_be_unique
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn partitions_and_tool_consumers_preserve_the_plan_order_and_exact_set() {
+    use policy::unit_admission::{outside, tool_consumers, tools_match};
+    use std::collections::{BTreeMap, BTreeSet};
+    let ids = [
+        "z".to_string(),
+        "a".to_string(),
+        "ab".to_string(),
+        "a\0".to_string(),
+    ];
+    let selected = BTreeSet::from([ids[1].clone(), ids[0].clone()]);
+    let owned = BTreeSet::from([ids[1].clone()]);
+    assert_eq!(
+        outside(&ids.iter().collect::<Vec<_>>(), &selected),
+        ["ab", "a\0"]
+    );
+    assert_eq!(outside(&selected.iter().collect::<Vec<_>>(), &owned), ["z"]);
+    let steps = [
+        (&ids[0], "z"),
+        (&ids[1], "b"),
+        (&ids[0], "a"),
+        (&ids[0], "z"),
+    ];
+    let mut tools = BTreeMap::<String, ()>::new();
+    assert!(tools_match(&[], &tools));
+    tools.insert(ids[0].clone(), ());
+    assert!(!tools_match(&steps, &tools));
+    tools.insert(ids[3].clone(), ());
+    assert!(!tools_match(&steps, &tools));
+    tools.insert(ids[1].clone(), ());
+    assert!(!tools_match(&steps, &tools));
+    tools.remove(&ids[3]);
+    assert!(tools_match(&steps, &tools));
+    assert_eq!(tool_consumers(&steps, "z"), ["z", "a", "z"]);
+    assert_eq!(tool_consumers(&steps, "a"), ["b"]);
+    assert!(tool_consumers(&steps, "a\0").is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn receipt_batch_keeps_later_successes_and_replays_one_request_after_close() {
+    use policy::route_reply::check_receipts;
+    use policy::unit_admission::{after_success, expand_batch, supplied_receipts, take_error};
+    use serde_json::json;
+    use std::cell::RefCell;
+    let steps = ["z", "b", "a", "z", "a"];
+    let calls = RefCell::new(Vec::new());
+    let rows = expand_batch(steps.len(), |i| {
+        calls.borrow_mut().push(i);
+        if i == 1 || i == 4 {
+            Err("bad row")
+        } else {
+            Ok(i + 10)
+        }
+    });
+    assert_eq!(calls.into_inner(), [0, 1, 2, 3, 4]);
+    assert_eq!(
+        rows,
+        [Ok(10), Err("bad row"), Ok(12), Ok(13), Err("bad row")]
+    );
+    let queries = std::cell::Cell::new(0);
+    let send = |closed| {
+        after_success(closed, || {
+            let supplied = supplied_receipts(&steps, &rows);
+            assert_eq!(supplied, [("z", &10), ("a", &12), ("z", &13)]);
+            let planned = ["z", "a"];
+            check_receipts(
+                &json!({"identity":"p"}),
+                "p",
+                &planned,
+                |s| *s,
+                supplied,
+                |op, request| {
+                    queries.set(queries.get() + 1);
+                    assert_eq!(op, "check-plan-receipts-v1");
+                    assert_eq!(
+                        serde_json::to_value(request).unwrap(),
+                        json!({
+                            "plan":{"identity":"p"},"receipts":{"z":13,"a":12}
+                        })
+                    );
+                    serde_json::from_value(
+                        json!({"plan":"p","operations":{"a":null,"z":"route error"}}),
+                    )
+                    .map_err(|e| e.to_string())
+                },
+            )
+        })
+    };
+    assert_eq!(send(Err("close".into())).unwrap_err(), "close");
+    assert_eq!(queries.get(), 0);
+    let mut checks = send(Ok(())).unwrap();
+    assert_eq!(queries.get(), 1);
+    let z = "z".to_string();
+    assert_eq!(take_error(&mut checks, &z).as_deref(), Some("route error"));
+    assert_eq!(take_error(&mut checks, &z), None);
+    assert_eq!(checks.get("a"), Some(&None));
+    assert_eq!(take_error(&mut checks, &"a".into()), None);
+    assert!(checks.is_empty());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn all_failed_expansions_still_check_the_route_reply_and_every_planned_key() {
+    use policy::route_reply::check_receipts;
+    use policy::unit_admission::{expand_batch, supplied_receipts};
+    use serde_json::{Value, json};
+    let planned = ["z", "a"];
+    let rows = expand_batch(2, |_| Err::<u8, _>("bad row"));
+    let replay = |answer: Result<Value, String>| {
+        check_receipts(
+            &"plan",
+            "p",
+            &planned,
+            |s| *s,
+            supplied_receipts(&planned, &rows),
+            |_, request| {
+                assert_eq!(
+                    serde_json::to_value(request).unwrap()["receipts"],
+                    json!({})
+                );
+                serde_json::from_value(answer?).map_err(|e| e.to_string())
+            },
+        )
+    };
+    assert_eq!(replay(Err("runner".into())).unwrap_err(), "runner");
+    for wrong in [
+        json!({"plan":"q","operations":{"z":null,"a":null}}),
+        json!({"plan":"p","operations":{"z":null}}),
+        json!({"plan":"p","operations":{"z":null,"b":null}}),
+    ] {
+        assert_eq!(
+            replay(Ok(wrong)).unwrap_err(),
+            "E_PLAN_BINDING: routes returned different receipt operations"
+        );
+    }
+    assert!(replay(Ok(json!({"plan":"p","operations":{"z":null,"a":null}}))).is_ok());
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn replay_stops_at_the_first_expansion_route_or_binding_error_before_coverage() {
     use policy::unit_admission::{after_success, bind_receipt, expand_record, verify_in_order};
     use std::cell::RefCell;
