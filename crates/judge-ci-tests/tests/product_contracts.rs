@@ -1,5 +1,29 @@
 //! Verify the runner response protocol consumed by CI.
+#![allow(unexpected_cfgs)]
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+verus! {
+/// A later failure retains the first receipt and checks only through the failing row.
+pub fn publication_stops_with_the_original_prefix() {
+    use super::policy::judge_request::{publish_rows, published_prefix};
+    let rows = vec![1u8, 2u8, 3u8];
+    let mut results = Vec::new();
+    let mut receipts = Vec::new();
+    let inspect = |r: &u8| -> (v: u8) ensures v == *r, { *r };
+    let store = |r: &u8| -> (v: Option<Result<u8,String>>)
+        ensures if *r == 2 { v matches Some(Err(_)) } else { v == Some(Ok(*r)) },
+    { if *r == 2 { Some(Err("changed".to_string())) } else { Some(Ok(*r)) } };
+    let result = publish_rows(rows.as_slice(), &mut results, &mut receipts, inspect, store);
+    reveal_with_fuel(published_prefix, 5);
+    assert(result is Err);
+    assert(results@ =~= seq![1u8,2u8]);
+    assert(receipts@ =~= seq![1u8]);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn ci_rows_preserve_the_runner_protocol_in_both_directions() {
     use chrono_judge_ci::verified_collection::result_types::Status;
@@ -26,6 +50,7 @@ fn ci_rows_preserve_the_runner_protocol_in_both_directions() {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 mod publication {
     use chrono_judge_ci::{codec, wire::Request};
     use serde_json::{Value, json};

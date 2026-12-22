@@ -1765,6 +1765,10 @@ mod native_requirements;
 mod receipt_host;
 
 #[cfg(verus_keep_ghost)]
+#[path = "product_contracts.rs"]
+mod product_contracts;
+
+#[cfg(verus_keep_ghost)]
 #[path = "impact_query.rs"]
 mod impact_query;
 
