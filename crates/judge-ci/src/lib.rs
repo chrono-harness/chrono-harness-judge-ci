@@ -542,7 +542,7 @@ fn read_edges(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 72f2b0a5cf4ffaf6680e1bcbcef0947d65a3f018369635cf94cd9def483faa82 Resolve Git modes and FILEMAP rows for first_declaration, known_surface, tracked_issue, link_action and regular_blob_mode.
+// verus-boundary 6897e93cf7040ee76396cb1cc712dc4eab6b11bd02c0fe287a92e439b79d934e Project raw FILEMAP fields and supply file_declaration with the endpoint owner set and row insertion. Read Git modes and targets for tracked_issue and link_action.
 fn read_file_rows(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
@@ -558,16 +558,22 @@ fn read_file_rows(
     for f in array(fm, "files")? {
         let path = text(f, "path")?;
         relative_path(path)?;
-        if !owners.contains(text(f, "owner")?) {
-            return Err(format!("unknown file owner: {path}"));
-        }
-        if !known_surface(text(f, "surface")?) {
-            return Err(format!("unknown surface: {path}"));
-        }
-        text(f, "cost")?;
-        if !first_declaration(&mut files, path.to_string(), f.clone()) {
-            return Err(format!("duplicate FILEMAP path {path}"));
-        }
+        let Value::String(owner) = &f["owner"] else {
+            return Err("missing/string field owner".into());
+        };
+        file_declaration(
+            owners,
+            owner,
+            || text(f, "surface").map(known_surface),
+            || text(f, "cost"),
+            || first_declaration(&mut files, path.to_string(), f.clone()),
+        )
+        .map_err(|issue| match issue {
+            FileIssue::Owner => format!("unknown file owner: {path}"),
+            FileIssue::Surface => format!("unknown surface: {path}"),
+            FileIssue::Field(e) => e,
+            FileIssue::Duplicate => format!("duplicate FILEMAP path {path}"),
+        })?;
         nodes.insert(format!("file:{path}"));
     }
     for path in tree.keys() {
@@ -3920,6 +3926,47 @@ pub fn bound_operation(known: bool, first: bool) -> (ok: bool)
     ensures ok == (known && first),
 {
     known && first
+}
+
+enum FileIssue { Owner, Surface, Field(String), Duplicate }
+
+/// A malformed later field or duplicate path cannot mask an unknown owner.
+/// The insert callback consumes the row only after all fields are accepted.
+fn file_declaration<'a,S:FnOnce()->Result<bool,String>,C:FnOnce()->Result<&'a str,String>,I:FnOnce()->bool>(
+    owners:&std::collections::BTreeSet<String>,owner:&String,surface:S,cost:C,insert:I)
+    -> (out:Result<(),FileIssue>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(owners),
+        owners.deep_view().contains(owner@) ==> surface.requires(()),
+        owners.deep_view().contains(owner@) && surface.ensures((),Ok(true)) ==> cost.requires(()),
+        owners.deep_view().contains(owner@) && surface.ensures((),Ok(true)) &&
+            (exists|s:&str| cost.ensures((),Ok(s)))
+            ==> insert.requires(()),
+    ensures if !owners.deep_view().contains(owner@) {out == Err(FileIssue::Owner)}
+        else {
+            (out matches Err(FileIssue::Field(e)) && surface.ensures((),Err(e))) ||
+            (surface.ensures((),Ok(false)) && out == Err(FileIssue::Surface)) ||
+            (surface.ensures((),Ok(true)) && (
+                (out matches Err(FileIssue::Field(e)) && cost.ensures((),Err(e))) ||
+                ((exists|s:&str| cost.ensures((),Ok(s))) && (
+                    (insert.ensures((),true) && out == Ok(())) ||
+                    (insert.ensures((),false) && out == Err(FileIssue::Duplicate))
+                ))
+            ))
+        },
+{
+    if !owners.contains(owner) {return Err(FileIssue::Owner);}
+    match surface() {
+        Err(e)=>return Err(FileIssue::Field(e)),
+        Ok(false)=>return Err(FileIssue::Surface),
+        Ok(true)=>{}
+    }
+    match cost() {
+        Err(e)=>return Err(FileIssue::Field(e)),
+        Ok(_value)=>{assert(cost.ensures((),Ok(_value)));}
+    }
+    if !insert() {return Err(FileIssue::Duplicate);}
+    Ok(())
 }
 
 pub fn known_surface(name: &str) -> (ok: bool)

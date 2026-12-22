@@ -748,6 +748,148 @@ fn only_confirmed_missing_base_profiles_allow_scoped_adoption() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn scoped_contract_precedes_configuration_and_keeps_first_read_errors() {
+    use std::cell::RefCell;
+
+    struct Source {
+        endpoint: Endpoint,
+        calls: RefCell<Vec<String>>,
+    }
+    impl consumption::ScopedDocuments for Source {
+        fn read_json(&self, commit: &str, path: &str) -> Result<Value, String> {
+            assert_eq!(commit, "candidate");
+            self.calls.borrow_mut().push(path.into());
+            self.endpoint
+                .documents
+                .get(path)
+                .cloned()
+                .ok_or_else(|| format!("read {path}"))
+        }
+        fn contains(&self, _: &str, _: &str) -> Result<bool, String> {
+            panic!("no base tree on initial adoption")
+        }
+        fn configuration(&self, commit: &str, path: &str) -> Result<(String, Value), String> {
+            assert_eq!(commit, "candidate");
+            self.calls.borrow_mut().push(format!("resolve {path}"));
+            if path != POLICY {
+                return Err(format!("configuration {path} unavailable"));
+            }
+            Ok((path.to_owned(), self.endpoint.config.clone()))
+        }
+    }
+    let mut source = Source {
+        endpoint: host(),
+        calls: RefCell::new(Vec::new()),
+    };
+    let check = |s: &Source, config| {
+        s.calls.borrow_mut().clear();
+        consumption::check_scoped(
+            s,
+            None,
+            "candidate",
+            |_| Some((&s.endpoint.filemap, s.endpoint.startup.as_ref())),
+            config,
+            CHECK,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+    };
+    let original = source.endpoint.documents[CHECK].clone();
+    source
+        .endpoint
+        .documents
+        .insert(CHECK.into(), json!({"policy":{}}));
+    assert!(check(&source, Some("unused")).unwrap().checked.is_empty());
+    assert_eq!(*source.calls.borrow(), [CHECK]);
+
+    let mut invalid = original.clone();
+    let chain = &original["policy"]["causal_consumption"]["shared_startup"][0];
+    let mut duplicate = chain.clone();
+    duplicate["evidence"]["test"] = json!("test:");
+    let mut later = chain.clone();
+    later["producer"] = json!("");
+    for (row, expected) in [
+        (&duplicate, "E_CONSUMPTION_SCHEMA: evidence test identity"),
+        (chain, "E_CONSUMPTION_SCHEMA: duplicate chain"),
+    ] {
+        invalid["policy"]["causal_consumption"]["shared_startup"] = json!([chain, row, later]);
+        source
+            .endpoint
+            .documents
+            .insert(CHECK.into(), invalid.clone());
+        assert_eq!(check(&source, None).unwrap_err(), expected);
+        assert_eq!(*source.calls.borrow(), [CHECK]);
+    }
+    source.endpoint.documents.insert(CHECK.into(), original);
+    assert_eq!(
+        check(&source, None).unwrap_err(),
+        "E_CONSUMPTION: registration_config required for adopted contract"
+    );
+    assert_eq!(*source.calls.borrow(), [CHECK]);
+    assert_eq!(
+        check(&source, Some("bad")).unwrap_err(),
+        "configuration bad unavailable"
+    );
+    assert_eq!(*source.calls.borrow(), [CHECK, "resolve bad"]);
+
+    // The expanded set contains both initial paths again. Neither a cached
+    // success nor an unavailable document must cause a second read.
+    let units = source.endpoint.documents.remove(UNITS).unwrap();
+    assert_eq!(
+        check(&source, Some(POLICY)).unwrap_err(),
+        format!("E_CONSUMPTION: runner-startup: missing input {UNITS}: read {UNITS}")
+    );
+    for path in [STARTUP, UNITS, CORE] {
+        assert_eq!(
+            source.calls.borrow().iter().filter(|s| *s == path).count(),
+            1
+        );
+    }
+    source.endpoint.documents.insert(UNITS.into(), units);
+    let result = check(&source, Some(POLICY)).unwrap();
+    assert_eq!(
+        result.required_tests,
+        paths(&["test:host-bootstrap-native-tests"])
+    );
+    let calls = source.calls.borrow();
+    assert_eq!(calls[0], CHECK);
+    assert_eq!(calls[1], format!("resolve {POLICY}"));
+    assert_eq!(&calls[2..4], [STARTUP, UNITS]);
+    for path in [STARTUP, UNITS, CORE, CACHE, PREPARATION] {
+        assert_eq!(calls.iter().filter(|s| *s == path).count(), 1);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn directory_validation_preserves_json_equality_and_caller_precedence() {
+    let mut s = host();
+    let check =
+        |s: &Endpoint| consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new());
+    // The existing contract compares JSON values. It does not require strings.
+    for value in [Value::Null, json!({"path":"out"}), json!("目录/")] {
+        s.documents.get_mut(UNITS).unwrap()["job_gating"]["startup"]["directory"] = value.clone();
+        s.documents.get_mut(STARTUP).unwrap()["directory"] = value;
+        assert!(check(&s).is_ok());
+    }
+    let shared = &mut s.documents.get_mut(UNITS).unwrap()["job_gating"]["startup"];
+    shared["consumers"]["external"] = shared["consumers"]["unit_runner"].clone();
+    s.adoption.as_mut().unwrap()["shared_startup"][0]["consumer"] = json!("external");
+    for (actual, expected) in [
+        (Value::Null, "startup output directory mismatch"),
+        (json!("目录"), "startup output directory mismatch"),
+        (json!("目录/"), "internal unit caller required"),
+    ] {
+        s.documents.get_mut(STARTUP).unwrap()["directory"] = actual;
+        assert_eq!(
+            check(&s).unwrap_err(),
+            format!("E_CONSUMPTION: runner-startup: {expected}")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn scoped_adapter_reads_only_the_requested_endpoints_and_preserves_failures() {
     struct Documents {
         base: BTreeMap<String, Value>,

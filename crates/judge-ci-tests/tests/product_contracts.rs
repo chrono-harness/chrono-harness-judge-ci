@@ -794,6 +794,99 @@ mod publication {
     }
 
     #[test]
+    fn file_row_rejects_ownership_before_surface_cost_and_duplicate_path() {
+        let mut f = Fixture::new("row-priority");
+        let extra = json!({"path":"src.rs","owner":false});
+        f.data["documents"]["map"]["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(extra);
+        for (field, value, expected) in [
+            ("owner", Value::Null, "missing/string field owner"),
+            ("owner", json!("unknown"), "unknown file owner: src.rs"),
+            ("owner", json!("app"), "missing/string field surface"),
+            ("surface", json!("other"), "unknown surface: src.rs"),
+            ("surface", json!("product"), "missing/string field cost"),
+            ("cost", json!("unknown"), "duplicate FILEMAP path src.rs"),
+        ] {
+            let row = f.data["documents"]["map"]["files"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            row[field] = value;
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(expected),
+                "{expected} {failed}"
+            );
+            for name in ["closure-v1", "source-plan-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, name), 0, "{calls:?}");
+            }
+        }
+        f.data["documents"]["map"]["files"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{passed}");
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
+    fn affected_startup_checks_schema_and_purpose_before_directory_then_unit() {
+        let mut f = Fixture::new("startup-priority");
+        f.adopt_startup();
+        let shared = ".chrono-harness/ci/bootstrap-shared.json";
+        let units = ".chrono-harness/ci/units.json";
+        let original = f.data["startup"].clone();
+        f.data["startup"][shared]["schema"] = json!("unsupported");
+        f.data["startup"][shared]["directory"] = json!("wrong/");
+        f.data["startup"][units]["job_gating"]["startup"]["consumers"]["unit_runner"]["output_use"] =
+            json!("");
+        f.data["startup"][units]["units"]["runner"] = Value::Null;
+        for expected in [
+            "unsupported startup/units schema",
+            "expected nonempty string",
+            "startup output directory mismatch",
+            "dangling unit caller",
+        ] {
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"]
+                    .to_string()
+                    .contains(&format!("E_CONSUMPTION: runner-startup: {expected}")),
+                "{failed}"
+            );
+            assert_eq!(count(&calls, "source-plan-v1"), 0);
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+            match expected {
+                "unsupported startup/units schema" => {
+                    f.data["startup"][shared]["schema"] = original[shared]["schema"].clone()
+                }
+                "expected nonempty string" => {
+                    f.data["startup"][units]["job_gating"] = original[units]["job_gating"].clone()
+                }
+                "startup output directory mismatch" => {
+                    f.data["startup"][shared]["directory"] = original[shared]["directory"].clone()
+                }
+                _ => f.data["startup"][units]["units"] = original[units]["units"].clone(),
+            }
+        }
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{passed}");
+        assert_eq!(
+            passed["evidence"]["required_units"],
+            json!(["ci", "runner"])
+        );
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
     fn scoped_startup_reads_both_fixed_views_and_preserves_base_errors() {
         let mut f = Fixture::new("startup");
         let startup: Value = serde_json::from_str(include_str!("fixtures/startup.json")).unwrap();
