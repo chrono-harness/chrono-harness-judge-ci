@@ -895,11 +895,12 @@ fn chain_verdict<'a,T,F:Fn(ChainRow<'a,T>)->Result<bool,String>,V:Fn(&'a T)->Res
         Ok(None)=>Ok(None),
         Ok(Some((c,test)))=>match validate(c) {
             Err(e)=>Err(ChainIssue::Rejected(e)),
-            Ok(v)=>{assert(validate.ensures((c,),Ok(v))); Ok(Some(test))},
+            Ok(_value)=>{assert(validate.ensures((c,),Ok(_value))); Ok(Some(test))},
         }
     }
 }
 
+#[cfg(verus_keep_ghost)]
 type Accumulated = (Set<Seq<char>>,Set<Seq<char>>,Set<Seq<char>>);
 
 spec fn prefix_sets<'a,T>(rows:Seq<ChainRow<'a,T>>,seen:Seq<Option<&'a String>>,
