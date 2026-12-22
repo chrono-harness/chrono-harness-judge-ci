@@ -12,9 +12,11 @@ mise trust
 mise run harness-setup
 ```
 
-Setup installs the [pinned versions and platform checksums](../.config/mise/conf.d/chrono-harness.toml) and refreshes [CLAUDE.md](../CLAUDE.md), also available at [AGENTS.md](../AGENTS.md). Reread the guide after setup. If synchronization fails, the previous rules remain available. Restore access to the upstream source and run setup again.
+Each setup resolves the latest public stable release of each Chrono command in the [installation request](installer/request.json). It records the selected versions and platform checksums in `.chrono-harness/state/tool-selection/versions.toml` after verification. The [mise recipe](../.config/mise/conf.d/chrono-harness.toml) supplies defaults before selection and pins Rust and Verus. Reread [CLAUDE.md](../CLAUDE.md) after setup refreshes it. A rule sync failure leaves the previous rules available. Restore access and repeat setup.
 
-[Template answers](template-answers.yml) select the pinned policy. The `tool_versions` map accepts `stable`, `preview` or an exact release tag per tool. For a temporary switch, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. This selects the latest preview of each selected organization tool. Substitute `stable` or an exact `v` tag when appropriate. Repeat ordinary setup to restore the repository selection. [The CI installer](ci/install.sh) installs the registered check tools. Version selection applies equally to branches, tags and detached HEAD.
+[Template answers](template-answers.yml) select `stable`. Keep the rendered request in sync with any per-tool `tool_versions` overrides (`stable`, `preview` or an exact release tag). To override all selections temporarily, run `CHRONO_TOOL_CHANNEL=preview mise run harness-setup`. You can also specify `stable` or an exact `v` tag. Repeat ordinary setup to restore the repository selection.
+
+CI detection, unit execution and aggregation use the [fixed component actions](ci/fixed-components/action.yml) and the [CI installer](ci/install.sh). Dependency PRs update the action pins independently of ordinary setup.
 
 <a id="本仓验证"></a>
 ## Check a change

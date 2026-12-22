@@ -14,14 +14,16 @@ mise trust
 mise run harness-setup
 ```
 
-The [mise recipe](.config/mise/conf.d/chrono-harness.toml) pins versions and platform checksums. Run `mise exec -- ./check.sh` for changes to the [product](crates/judge-ci) and [native tests](crates/judge-ci-tests). The Git delta selects proofs and native consumers for CI admission and aggregation. Aggregation reads unit originals for the pinned candidate.
+Ordinary setup resolves the latest public stable release of each [requested Chrono command](.chrono-harness/installer/request.json). The [mise recipe](.config/mise/conf.d/chrono-harness.toml) keeps the fallback versions and the Rust/Verus pair. [CI components](.chrono-harness/ci/fixed-components/action.yml) have independent pins.
+
+Run `mise exec -- ./check.sh` for changes to the [product](crates/judge-ci) and [native tests](crates/judge-ci-tests). The Git delta selects proofs and native consumers for CI admission and aggregation. Aggregation reads unit originals for the pinned candidate.
 
 <a id="基础指令"></a>
 ## Shared rules
 
 [Rule selection](.chrono-harness/rules.json) uses `all` for current and future rules. Add `exclude` to omit IDs, choose `only` with `include` for a subset, or use `off` to disable inheritance. Run `mise run harness-setup` when starting work. An upstream fetch failure leaves the previous block in place. Keep host additions outside it.
 
-[Chinese rules at this revision](https://github.com/chrono-harness/chrono-harness-instructions/blob/8ca5c8c09a47aeececce1a963678d4263520e0eb/rules.json) · [Attribution](docs/licenses/methodology-attribution.md) · [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt)
+[Chinese rules at this revision](https://github.com/chrono-harness/chrono-harness-instructions/blob/c614b7dd001c307d78724ae830887942d8ea1264/rules.json) · [Attribution](docs/licenses/methodology-attribution.md) · [Apache-2.0](docs/licenses/trureturing-Apache-2.0.txt)
 
 <!-- chrono-instructions:begin -->
 Generated from registered rules. Edit sources and regenerate, not this file alone. Generation proves neither compliance nor executed checks.
@@ -126,6 +128,8 @@ Keep projects small and independent. Build production projects independently unl
 
 By default, develop only in Rust, formally verify Rust code with Verus, and write scripts only in `sh`. Apply the same defaults to tests, helper tools and one-off scripts. Do not use Python or other languages by default.
 
+Give every production Rust function a checkable behavioral postcondition. Use strict Verus to prove the implementation callers execute. Limit trusted boundaries to necessary external operations. Explain each boundary, bind it to the current source digest and retain behavior tests. Prove decisions and control flow. Check the full inventory at adoption and on registration changes. For ordinary changes select by impact at both endpoints. Require merge checks to reject missing or vacuous contracts, unscheduled proofs, proof failures and missing original evidence. Generating a guide does not run these checks.
+
 ## method.host-tools
 
 Develop real gaps. Follow the current specification; historical versions, formats, interfaces and execution paths need no compatibility. Update active consumers and registrations together, and remove branches, adapters and tests kept only for historical compatibility. When existing capability is insufficient, bind development to a real consumer and acceptance; create no empty calls, duplicate platforms or speculative extension layers. A new dependency, native toolchain requirement, custom mechanism/framework, defense or validation path needs a current requirement/consumer and an explanation of why proven solutions or existing capability are insufficient. Do not add them to support another unneeded mechanism or speculative future need. Separate common product behavior from host policy. Hosts explicitly register replaceable scripts, plugins, judges and config under .chrono-harness/; do not hardcode host instances or edit global config.
@@ -140,7 +144,9 @@ Register judges first. Assign applicable machine-checkable default/project rules
 
 ## policy.evolution
 
-Revise rules autonomously. Try existing rules first. Explain why judges/policies change, their impact and check costs; finish applicable checks/migration. Broader impact needs broader checks; self-checks and reviews prove no absolute correctness.
+Before changing or bypassing a regression safeguard, obtain explicit user authorization for the specific change. This includes this authorization rule, acceptance criteria, required tests and counterexamples, what runs, how results are combined, and branch or organization protections. Judge the effect, including indirect changes. Admin access and requests to fix CI do not grant this authorization. If it is missing, leave the safeguard in place, explain the proposed change and its impact, and continue independent work. Honor authorization already given within its scope. Run checks and repair implementations that preserve or restore the existing requirements autonomously.
+
+Try existing rules first. Explain why a judge or policy needs to change, its impact and verification cost. Complete the applicable checks and migration. Broader changes need broader checks. Self-checks and reviews cannot guarantee correctness.
 
 ## policy.mixed-warning
 
@@ -186,7 +192,7 @@ Obtain the original GitHub object, sign with chrono-instructions event-format --
 
 GitHub user.id and author_association describe the original object's author and repository relationship. Others can edit the body. Independently check the acting credential for permission decisions. Several accounts or bots may serve one principal. Check the credential's current permissions on the target and local authorization for the action. A signature grants no permission. Deduplicate by (principal, event), process identical signed content once and keep conflicting observations unknown. Check reported results against original execution evidence. [v5 signing and verification](https://github.com/chrono-harness/chrono-harness-instructions/blob/dev/README.md#github-工作事件)
 
-At the start of each new session run `chrono-instructions machine` on the originating device. Show its public name to the user once in the first response. If the tool is missing or fails, report the error and keep the name unknown. Never substitute a hostname, IP address, domain or system ID. For local v6 events omit machine in event-format. Both commands first read one public alias such as build-a from ~/.chrono-harness/machine. Only when absent, they use the SHA-256 digest of the system hostname to choose four hyphenated words from a fixed list. Identical hostnames give the same name. Renaming the host changes it. Set distinct aliases to separate identical hostnames or keep names stable across renames. Preserve the original value on relay or redelivery. A child initiating an event on another machine uses its own machine value. Names match [a-z0-9][a-z0-9._-]{0,99}. Ordinary events are self-reported. Use the signed v5 flow above to verify identity.
+At the start of each new session, locate `chrono-instructions` on the originating device with `command -v chrono-instructions`. Run the trusted installed binary with `machine`. If the command is a mise shim, first locate the installation with `MISE_OFFLINE=1 mise --no-config where http:chrono-instructions`. If it returns an absolute directory `dir`, run `"$dir/chrono-instructions" machine`. Do not load or trust project configuration, install tools or access the network for this lookup. Show the public name once in the first response. If lookup or execution fails, report the error and keep the name unknown. Never substitute a hostname, IP address, domain or system ID. For local v6 events omit machine in event-format. Both commands first read one public alias such as build-a from ~/.chrono-harness/machine. Only when absent, they use the SHA-256 digest of the system hostname to choose four hyphenated words from a fixed list. Identical hostnames give the same name. Renaming the host changes it. Set distinct aliases to separate identical hostnames or keep names stable across renames. Preserve the original value on relay or redelivery. A child initiating an event on another machine uses its own machine value. Names match [a-z0-9][a-z0-9._-]{0,99}. Ordinary events are self-reported. Use the signed v5 flow above to verify identity.
 
 Describe the actual work or outcome in each new GitHub issue, PR, comment or review. Leave a blank line and append this three-line frame. GitHub renders the middle summary. Its raw API body retains the two HTML comments and their correlation IDs. A frame can stand alone. Start each line in column one, preserve field order and spacing, and use the same fresh event ID at both ends.
 

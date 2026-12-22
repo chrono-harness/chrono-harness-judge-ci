@@ -92,9 +92,9 @@ pub fn installed_config() -> (s: &'static str) {
 pub fn tool_installer() -> (s: &'static str) { concat!(include_str!("../../../.chrono-harness/install-tools.sh"), "\0", include_str!("../../../.chrono-harness/installer/request.json"), "\0", include_str!("../../../.chrono-harness/setup-maintenance.sh")) }
 
 pub fn installer_digest_matches(digest: &String) -> (accepted: bool)
-    ensures accepted == (digest@ == "add562526f33b59c804358051bf37973e34af2f3337ce0dc588d2d5c94bded89"@),
+    ensures accepted == (digest@ == "e99d897a77cabfd49e82a788ff47d7af7e783d8b7eeb590ccfbd2bda289a19f8"@),
 {
-    *digest == "add562526f33b59c804358051bf37973e34af2f3337ce0dc588d2d5c94bded89".to_string()
+    *digest == "e99d897a77cabfd49e82a788ff47d7af7e783d8b7eeb590ccfbd2bda289a19f8".to_string()
 }
 }
 
