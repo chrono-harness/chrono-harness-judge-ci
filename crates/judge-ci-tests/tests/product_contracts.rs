@@ -1992,6 +1992,63 @@ mod publication {
     }
 
     #[test]
+    fn scoped_queries_stop_on_unit_lookup_checkout_or_reader_failure() {
+        let f = Fixture::new("query-errors");
+        for (op, fault, message, checkouts, observations) in [
+            ("schedule", "required-refused", "unit lookup refused", 0, 2),
+            ("collect", "required-refused", "unit lookup refused", 1, 2),
+            (
+                "collect",
+                "post",
+                "dirty tracked candidate inputs/index",
+                2,
+                2,
+            ),
+            (
+                "schedule",
+                "reader-exit",
+                "chrono-harness git-facts-v1",
+                0,
+                3,
+            ),
+            (
+                "collect",
+                "reader-exit",
+                "chrono-harness git-facts-v1",
+                2,
+                3,
+            ),
+        ] {
+            let mut request = json!({"operation":op,"base":f.data["base"],"candidate":f.data["head"],
+                "profile":"profile","initial":false});
+            if op == "collect" {
+                request["manifest"] = json!(MANIFEST);
+            }
+            let bytes = serde_json::to_vec(&json!({"entry":"query","request":request})).unwrap();
+            let (output, calls) = f.launch(&["drive"], &bytes, false, fault);
+            assert!(
+                output.status.success() && output.stderr.is_empty(),
+                "{calls:?} {output:?}"
+            );
+            let reply: Result<Value, String> = serde_json::from_slice(&output.stdout).unwrap();
+            let error = reply.unwrap_err();
+            if fault == "reader-exit" {
+                assert!(
+                    error.starts_with(message) && error.ends_with('9'),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(error, message);
+            }
+            assert_eq!(count(&calls, "required-units"), 1, "{calls:?}");
+            assert_eq!(count(&calls, "checkout-excluding"), checkouts, "{calls:?}");
+            assert_eq!(count(&calls, "observation"), observations, "{calls:?}");
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
     fn requirements_bind_both_endpoints_and_request_only_the_migration_original() {
         let mut f = Fixture::new("requirements");
         let binding = json!({"environment":{"inherited":{}},"processes_extra":null,
@@ -2021,9 +2078,18 @@ mod publication {
             match operation {
                 "schedule" | "collect" => {
                     request["initial"] = json!(false);
+                    let mut expected = f.request.clone();
+                    expected["observations"] = json!({});
                     if operation == "collect" {
                         request["manifest"] = json!(MANIFEST);
+                        expected["request_id"] = json!("collection-requirements");
+                        expected["scope"] = scope.clone();
+                    } else {
+                        expected["protocol"] = json!("chrono-ci-judge/v1");
+                        expected["request_id"] = json!("scheduling-requirements");
+                        expected.as_object_mut().unwrap().remove("scope");
                     }
+                    f.data["expected_query"] = expected;
                 }
                 "full-collect" => {
                     request["scope"] = scope.clone();
@@ -2066,6 +2132,18 @@ mod publication {
             assert_eq!(count(&calls, "git-facts-v1"), 1);
             assert_eq!(count(&calls, "execute-plan-v1"), 0);
             assert_eq!(count(&calls, "source-plan-v1"), 1);
+            if matches!(operation, "schedule" | "collect") {
+                assert_eq!(count(&calls, "check-invocation-v1"), 1, "{calls:?}");
+                assert_eq!(count(&calls, "required-units"), 1, "{calls:?}");
+                assert_eq!(
+                    reply["selection_explanation"]["closure"]["selected"],
+                    json!(["test:app"])
+                );
+                assert_eq!(
+                    reply.get("changed_paths").is_some(),
+                    operation == "schedule"
+                );
+            }
             if matches!(operation, "full-collect" | "prepared") {
                 assert_eq!(count(&calls, "impact-views-v1"), 2);
                 assert_eq!(

@@ -495,6 +495,9 @@ fn session(
         "checkout-index-issue" | "validate-request" => Value::Null,
         "required-units" | "unit-tests" => {
             assert_eq!(&q["units"], &config["execution_units"]["units"]);
+            if op == "required-units" && fault == "required-refused" {
+                return Err("unit lookup refused".into());
+            }
             if !f["runner_order"].is_null() {
                 assert_eq!(
                     q["selected"],
@@ -839,7 +842,14 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             Value::Null
         }
         "selected-host-config-v1" => f["documents"]["config"].clone(),
-        "check-invocation-v1" => Value::Null,
+        "check-invocation-v1" => {
+            if let Some(expected) = f.get("expected_query") {
+                assert_eq!(q["mode"], "scoped-request");
+                assert_eq!(q["admit_entry"], false);
+                assert_eq!(&q["request"], expected);
+            }
+            Value::Null
+        }
         "scoped-operations-v1" | "prepare-scoped-plan-v1" => {
             let selection = &q["graph"]["selected"];
             let runner = selection == &json!([EVIDENCE]);

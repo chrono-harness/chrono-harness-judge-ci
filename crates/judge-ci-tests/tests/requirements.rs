@@ -3062,6 +3062,26 @@ mod scoped_chain {
 }
 #[cfg(verus_keep_ghost)]
 verus! {
+pub fn queries_preserve_scope_and_stop_at_recheck(paths:u8, selected:u8) {
+    use super::policy::judge_request::{requirement_plan,finish_requirements};
+    let select = |keys:&u8| -> (out:Result<Vec<String>,String>)
+        requires *keys == selected,
+        ensures out matches Ok(units) && units.len() == 0,
+    { Ok(Vec::new()) };
+    let dirty = |_:&u8| -> (out:Result<(),String>)
+        ensures out matches Err(e) && e@ == "dirty"@,
+    { Err("dirty".to_string()) };
+    let finish = |reader:u8| -> (out:Result<u8,String>)
+        ensures out == Ok(reader),
+    { Ok(reader) };
+    let scheduled = finish_requirements(requirement_plan(None).mode,selected,paths,(),1u8,
+        select,dirty,finish);
+    assert(scheduled matches Ok(reply) && reply.changed_paths == Some(paths));
+    let collected = finish_requirements(requirement_plan(Some("manifest")).mode,selected,paths,(),2u8,
+        select,dirty,finish);
+    assert(collected matches Err(e) && e@ == "dirty"@);
+}
+
 pub fn registry_reuse_requires_the_selected_root() {
     use super::policy::git_terminal::registered_filemap_matches;
     use crate::expect;

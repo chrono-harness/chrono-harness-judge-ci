@@ -48,7 +48,11 @@ mod trace_source;
 #[cfg(not(verus_keep_ghost))]
 pub mod verified_consumption;
 #[cfg(verus_keep_ghost)]
-use super::request_wire::{adopted_base_matches, first_registration};
+use super::request_wire::{PROTOCOL, Scope, adopted_base_matches, first_registration};
+#[cfg(verus_keep_ghost)]
+use super::unit_protocol::selected_protocol;
+#[cfg(not(verus_keep_ghost))]
+use crate::units::selected_protocol;
 #[cfg(not(verus_keep_ghost))]
 use crate::wire::{adopted_base_matches, first_registration};
 #[cfg(not(verus_keep_ghost))]
@@ -1714,7 +1718,7 @@ pub fn full_scheduling_requirements(
 /// Scheduling uses the same scoped inventory without requiring a materialized host checkout.
 /// Registry bytes are still bound to the fixed candidate; this grants no check admission.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5eca873589991f50b2e8f7f69fd0cd4370b1a0e2c76575474a100d8f722a4e05 Load the scheduling profile, query inventory and encode the units selected through required_selection.
+// verus-boundary 409f745b4e28e60864ac94a628a434e568d056f1d73662a29cdb1b16d27aa60f Forward the scheduling coordinates without a manifest to scoped_requirements.
 pub fn scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1722,42 +1726,11 @@ pub fn scheduling_requirements(
     candidate: String,
     initial: bool,
 ) -> Result<Value, String> {
-    let req = Request {
-        protocol: PROTOCOL.into(),
-        request_id: "scheduling-requirements".into(),
-        host_root: root.into(),
-        config_path: profile.into(),
-        config_sha256: sha256(&fs::read(root.join(profile)).map_err(|e| e.to_string())?),
-        base,
-        candidate,
-        initial,
-        scope: None,
-        observations: object!({}),
-    };
-    let mut reader = Reader::default();
-    let mut evidence = source_observations::GitEvidence::default();
-    let i = inventory(
-        &req,
-        &HOST,
-        &mut reader,
-        &mut evidence,
-        &mut String::new(),
-        false,
-        false,
-    )?;
-    let required = verified_collection::required_selection(
-        &i.blocked,
-        i.p.units.as_ref(),
-        "scheduling requires registered units",
-        |units| units::required(root, units, &i.global_selected),
-        || format!("blocked global obligations: {:?}", i.blocked),
-    )?;
-    Ok(object!({"required_units":required,
-        "global_selected":i.global_selected,"changed_paths":i.paths,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}))
+    scoped_requirements(root, profile, None, base, candidate, initial)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b2815d036e3356e0319853bb4c2d0a2cde98ae19473538973a28c0c1bdd06ea6 Read collection inventory, run required_selection and check the checkout before encoding the result.
+// verus-boundary e0c122a41829ba0480ddddd21f8b26d635082c5ac1842c485aaa88dcb70b496b Forward the collection coordinates with the supplied manifest to scoped_requirements.
 pub fn collection_requirements(
     root: &Path,
     profile: &str,
@@ -1766,18 +1739,30 @@ pub fn collection_requirements(
     candidate: String,
     initial: bool,
 ) -> Result<Value, String> {
+    scoped_requirements(root, profile, Some(manifest), base, candidate, initial)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a0cb0a06694337d95d52f99d8db59494067a7403169ced9ab8ad1d3cb2c18d02 Bind profile bytes to requirement_plan, supply inventory and Reader callbacks to finish_requirements and serialize its result.
+fn scoped_requirements(
+    root: &Path,
+    profile: &str,
+    manifest: Option<&str>,
+    base: Option<String>,
+    candidate: String,
+    initial: bool,
+) -> Result<Value, String> {
+    let plan = requirement_plan(manifest);
     let req = Request {
-        protocol: units::SCOPED_PROTOCOL.into(),
-        request_id: "collection-requirements".into(),
+        protocol: plan.protocol.into(),
+        request_id: plan.id.into(),
         host_root: root.into(),
         config_path: profile.into(),
         config_sha256: sha256(&fs::read(root.join(profile)).map_err(|e| e.to_string())?),
         base,
         candidate,
         initial,
-        scope: Some(Scope::Collect {
-            manifest: manifest.into(),
-        }),
+        scope: plan.scope,
         observations: object!({}),
     };
     let mut reader = Reader::default();
@@ -1788,20 +1773,28 @@ pub fn collection_requirements(
         &mut reader,
         &mut evidence,
         &mut String::new(),
-        false,
-        true,
+        plan.mode.admit_entry,
+        plan.mode.verify_checkout,
     )?;
-    let required = verified_collection::required_selection(
-        &i.blocked,
-        i.p.units.as_ref(),
-        "collection requires registered units",
-        |units| units::required(root, units, &i.global_selected),
-        || format!("blocked global obligations: {:?}", i.blocked),
+    let reply = finish_requirements(
+        plan.mode,
+        i.global_selected,
+        i.paths,
+        i.selection_explanation,
+        reader,
+        |selected| {
+            verified_collection::required_selection(
+                &i.blocked,
+                i.p.units.as_ref(),
+                plan.missing,
+                |units| units::required(root, units, selected),
+                || format!("blocked global obligations: {:?}", i.blocked),
+            )
+        },
+        |reader| clean(reader, root, &req.candidate, &i.p, HOST.index),
+        |reader| Ok(evidence.finish(reader.finish()?)),
     )?;
-    clean(&reader, root, &req.candidate, &i.p, HOST.index)?;
-    Ok(
-        object!({"required_units":required,"global_selected":i.global_selected,"selection_explanation":i.selection_explanation,"git_facts":evidence.finish(reader.finish()?)}),
-    )
+    Ok(object!(reply))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -3396,9 +3389,84 @@ pub fn filemap_plans(version: Option<u64>, scoped: usize) -> (source: Result<boo
 }
 
 /// Collection checks the checkout without admitting a new invocation.
-struct InventoryMode {
-    admit_entry: bool,
-    verify_checkout: bool,
+pub(crate) struct InventoryMode {
+    pub(crate) admit_entry: bool,
+    pub(crate) verify_checkout: bool,
+}
+
+pub(crate) struct RequirementPlan {
+    pub(crate) protocol: &'static str,
+    pub(crate) id: &'static str,
+    pub(crate) scope: Option<Scope>,
+    pub(crate) mode: InventoryMode,
+    pub(crate) missing: &'static str,
+}
+
+/// Neither query admits a check. Only collection binds a manifest and checks the checkout.
+pub(crate) fn requirement_plan(manifest:Option<&str>) -> (plan:RequirementPlan)
+    ensures !plan.mode.admit_entry, plan.mode.verify_checkout == manifest.is_some(),
+        match manifest {
+            None => plan.scope.is_none() && plan.protocol@ == "chrono-ci-judge/v1"@ &&
+                plan.id@ == "scheduling-requirements"@ &&
+                plan.missing@ == "scheduling requires registered units"@,
+            Some(path) => (plan.scope matches Some(Scope::Collect {manifest:m}) && m@ == path@) &&
+                plan.protocol@ == "chrono-ci-judge/v2"@ &&
+                plan.id@ == "collection-requirements"@ &&
+                plan.missing@ == "collection requires registered units"@,
+        },
+{
+    let (scope,id,missing) = match manifest {
+        Some(path) => (Some(Scope::Collect { manifest:path.to_string() }),
+            "collection-requirements","collection requires registered units"),
+        None => (None,"scheduling-requirements","scheduling requires registered units"),
+    };
+    let mode = InventoryMode { admit_entry:false, verify_checkout:scope.is_some() };
+    RequirementPlan { protocol:selected_protocol(&scope,PROTOCOL), id, scope, mode, missing }
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+pub(crate) struct ScopedRequirements<T,X,G> {
+    pub(crate) required_units: Vec<String>,
+    pub(crate) global_selected: T,
+    #[cfg_attr(not(verus_keep_ghost), serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) changed_paths: Option<T>,
+    pub(crate) selection_explanation: X,
+    pub(crate) git_facts: G,
+}
+
+/// Select before rechecking the same reader. A refusal must not produce a partial reply.
+pub(crate) fn finish_requirements<T,X,R,G,S:FnOnce(&T)->Result<Vec<String>,String>,
+    C:FnOnce(&R)->Result<(),String>,F:FnOnce(R)->Result<G,String>>(
+    mode:InventoryMode, selected:T, paths:T, explanation:X, reader:R,
+    select:S, recheck:C, finish:F,
+) -> (out:Result<ScopedRequirements<T,X,G>,String>)
+    requires select.requires((&selected,)),
+        mode.verify_checkout && (exists|u:Vec<String>| select.ensures((&selected,),Ok(u)))
+            ==> recheck.requires((&reader,)),
+        (exists|u:Vec<String>| select.ensures((&selected,),Ok(u))) &&
+            (!mode.verify_checkout || recheck.ensures((&reader,),Ok(()))) ==> finish.requires((reader,)),
+    ensures match out {
+        Ok(reply) => select.ensures((&selected,),Ok(reply.required_units)) &&
+            (!mode.verify_checkout || recheck.ensures((&reader,),Ok(()))) &&
+            finish.ensures((reader,),Ok(reply.git_facts)) &&
+            reply.global_selected == selected && reply.selection_explanation == explanation &&
+            reply.changed_paths == (if mode.verify_checkout { None } else { Some(paths) }),
+        Err(e) => select.ensures((&selected,),Err(e)) ||
+            (exists|u:Vec<String>| select.ensures((&selected,),Ok(u)) &&
+                ((mode.verify_checkout && recheck.ensures((&reader,),Err(e))) ||
+                ((!mode.verify_checkout || recheck.ensures((&reader,),Ok(()))) &&
+                    finish.ensures((reader,),Err(e))))),
+    },
+{
+    let required_units = select(&selected)?;
+    assert(select.ensures((&selected,),Ok(required_units)));
+    let changed_paths = if mode.verify_checkout {
+        recheck(&reader)?;
+        None
+    } else { Some(paths) };
+    let git_facts = finish(reader)?;
+    Ok(ScopedRequirements { required_units, global_selected:selected, changed_paths,
+        selection_explanation:explanation, git_facts })
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
