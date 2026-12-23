@@ -936,6 +936,132 @@ mod publication {
     }
 
     #[test]
+    fn only_an_unregistered_endpoint_projects_local_programs_into_preparation() {
+        let mut f = Fixture::new("local-projection");
+        f.policy(
+            "tools",
+            json!({"compiler":"./compiler","audit":"./inspect"}),
+        );
+        let (failed, calls) = f.judge(&f.request, "missing-tool-source");
+        assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+        assert!(
+            failed["results"]
+                .to_string()
+                .contains("missing effective registration config"),
+            "{failed}"
+        );
+        assert_eq!(count(&calls, "registry-at"), 1);
+        for op in [
+            "filemap-at",
+            "tree-entries",
+            "prepare-scoped-plan-v1",
+            "execute-plan-v1",
+        ] {
+            assert_eq!(count(&calls, op), 0, "{calls:?}");
+        }
+        f.policy("registration_config", Value::Null);
+        f.policy("environment", json!({"A":"local"}));
+        f.data["expected_declarations"] = json!([
+            {"id":"audit","program":"./inspect","version_argv":["--version"]},
+            {"id":"compiler","program":"./compiler","version_argv":["--version"]}
+        ]);
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        for op in ["registry-at", "check-documents-v1", "ci-transition-v1"] {
+            assert_eq!(count(&calls, op), 0, "{calls:?}");
+        }
+        assert_eq!(count(&calls, "filemap-at"), 2);
+        assert_eq!(count(&calls, "prepare-scoped-plan-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
+    fn registered_tools_and_actions_reject_before_graph_or_execution() {
+        let mut f = Fixture::new("snapshot-tools");
+        f.policy("tools", json!({"ghost":"./local","ignored?":""}));
+        let reject = |f: &Fixture, cause: &str, contracts: usize| {
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(cause),
+                "{cause} {failed}"
+            );
+            assert_eq!(count(&calls, "compiler-output-v1"), contracts, "{calls:?}");
+            for op in ["closure-v1", "source-plan-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, op), 0, "{calls:?}");
+            }
+        };
+        let tools = f.data["documents"]["config"]["tools"].clone();
+        f.data["documents"]["config"]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"id":"compiler"}), json!({"id":"bad?"})]);
+        reject(&f, "duplicate registered tool compiler", 0);
+        f.data["documents"]["config"]["tools"] = tools;
+        let contract = json!({"version":"1","commit":"candidate"});
+        f.data["methods"]["check"][0]["output_contract"] = contract.clone();
+        // The second action must still validate its compiler contract before
+        // rejecting the name. A local tool cannot repair a registered endpoint.
+        for (name, tool, argument, cause) in [
+            ("bad?", "ghost", "\0", "invalid ID"),
+            ("build", "ghost", "\0", "unknown tool ghost"),
+            ("build", "compiler", "\0", "invalid action build"),
+            ("build", "compiler", "ok", "duplicate operation build"),
+        ] {
+            f.data["documents"]["projects"]["projects"][0]["actions"]["check"] = json!({"operation":name,"tool":tool,"argv":["ok",argument],"output_contract":contract});
+            if name == "bad?" {
+                let (failed, calls) = f.judge(&f.request, "contract-error");
+                assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+                assert!(
+                    failed["results"]
+                        .to_string()
+                        .contains("compiler contract refused"),
+                    "{failed}"
+                );
+                assert_eq!(count(&calls, "compiler-output-v1"), 1);
+                assert_eq!(count(&calls, "closure-v1"), 0);
+            }
+            reject(&f, cause, 1);
+        }
+        f.data["documents"]["projects"]["projects"][0]["actions"]["check"] = json!({"operation":"check","tool":"compiler","argv":["check"],"output_contract":contract});
+        for (binding, cause) in [
+            (json!([]), "invalid check binding test:app"),
+            (
+                json!(["build", "missing", "build"]),
+                "invalid bound operation missing",
+            ),
+            (
+                json!(["check", "build", "check", "missing"]),
+                "invalid bound operation check",
+            ),
+        ] {
+            f.data["documents"]["map"]["execution_plans"]["test:app"]["operations"] = binding;
+            reject(&f, cause, 1);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn registered_nodes_and_script_are_consumed_by_both_endpoint_graphs() {
+        let mut f = Fixture::new("snapshot-nodes");
+        f.data["documents"]["config"]["environment"]["inputs"] = json!([{"id":"fixture"}]);
+        f.data["documents"]["projects"]["owners"] = json!(["app", "launcher"]);
+        f.data["documents"]["projects"]["scripts"] = json!([{"id":"launcher","actions":{}}]);
+        let a = json!({"from":"tool:compiler","kind":"runtime-input","to":"input:fixture"});
+        let b = json!({"from":"input:fixture","kind":"runtime-input","to":"environment:A"});
+        let c = json!({"from":"environment:A","kind":"compile","to":"script:launcher"});
+        f.data["documents"]["map"]["project_edges"] = json!([a, b, c]);
+        f.data["expected_graph"] = json!([c,
+            {"from":"file:src.rs","kind":"test-execution","to":"test:app"},b,a]);
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "closure-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
     fn project_names_and_pair_refusals_stop_before_registration() {
         let mut f = Fixture::new("project-guard");
         let reject = |f: &Fixture, expected: &str, checks: usize| {

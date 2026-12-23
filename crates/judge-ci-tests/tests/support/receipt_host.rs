@@ -396,7 +396,17 @@ fn session(
             }
             tree
         }
+        "filemap-at" => {
+            assert_eq!(q["path"], "map");
+            assert!(matches!(q["endpoint"].as_str(), Some("base" | "candidate")));
+            json!({"values":{"map":f["documents"]["map"],"projects":f["documents"]["projects"]}})
+        }
         "registry-at" | "registry-snapshot" => {
+            if fault == "missing-tool-source" {
+                assert_eq!(q["config"], "config");
+                assert_eq!(q["endpoint"], "candidate");
+                return Ok(json!({"effective_path":"missing","values":f["documents"]}));
+            }
             if q["endpoint"] == "base" && !f["history"].is_null() {
                 let mut values = f["documents"].clone();
                 values["map"] = f["history"]["map"].clone();
@@ -809,6 +819,10 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                 &json!({"operation":"validate-contract",
                 "contract":f["methods"]["check"][0]["output_contract"]})
             );
+            if fault == "contract-error" {
+                eprintln!("compiler contract refused");
+                std::process::exit(7);
+            }
             Value::Null
         }
         "selected-host-config-v1" => f["documents"]["config"].clone(),
@@ -833,6 +847,9 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             assert_eq!(q["graph"]["methods"], f["methods"]);
             if op == "scoped-operations-v1" {
                 return order;
+            }
+            if let Some(declarations) = f.get("expected_declarations") {
+                assert_eq!(&q["declarations"], declarations);
             }
             assert_eq!(q["environment"], json!({"A":"local"}));
             assert_eq!(q["binding"]["candidate"], f["head"]);

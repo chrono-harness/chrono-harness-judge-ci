@@ -361,6 +361,8 @@ fn scheduling_rejects_profile_errors_in_input_order_before_querying_git() {
     bad = config.clone();
     bad["schema"] = json!("chrono-ci-check/v2");
     reject(&bad, "v2 requires facts_config");
+    bad["policy"]["facts_config"] = json!("../outside");
+    reject(&bad, "invalid relative path: \"../outside\"");
     bad["policy"]["facts_config"] = json!("outside");
     reject(&bad, "facts_config must reside in .chrono-harness/");
     bad["policy"]["facts_config"] = json!(".chrono-harness/facts");
@@ -369,10 +371,38 @@ fn scheduling_rejects_profile_errors_in_input_order_before_querying_git() {
     bad["policy"]["required_inputs"] = json!(["../left", "../right"]);
     bad["policy"]["artifacts"] = json!([]);
     reject(&bad, "artifact declarations required");
+    bad["policy"]["artifacts"] = json!(["目录/", "../escape/"]);
+    reject(&bad, "invalid relative path: \"../escape\"");
     bad["policy"]["artifacts"] = json!([".chrono-harness/state/out"]);
     reject(&bad, "report must reside in declared artifact directory");
     bad["policy"]["artifacts"] = json!([".chrono-harness/state/"]);
     reject(&bad, "invalid relative path: \"../left\"");
+
+    // Later invalid keys, adoption and bounds cannot mask the first local
+    // program failure. A registered endpoint ignores the local table.
+    bad["policy"]["required_inputs"] = json!([]);
+    bad["policy"]["tools"] = json!({"first":"ok","next":"","z?":""});
+    bad["policy"]["adoption_base"] = json!("abc");
+    bad["policy"]["operation_timeout_seconds"] = json!(0);
+    bad["policy"]["inherit_environment"] = json!(["A", "CHRONO_PROCESS_FDS"]);
+    reject(
+        &bad,
+        "invalid or overlapping inherited operation environment key",
+    );
+    bad["policy"]["inherit_environment"] = json!(["A", "B"]);
+    bad["policy"]["environment"] = json!({"B":"literal"});
+    reject(
+        &bad,
+        "invalid or overlapping inherited operation environment key",
+    );
+    bad["policy"]["inherit_environment"] = json!([]);
+    reject(&bad, "empty tool program");
+    bad["policy"]["tools"]["next"] = json!("second");
+    reject(&bad, "invalid ID \"z?\"");
+    bad["policy"]["registration_config"] = json!("registered");
+    reject(&bad, "expected full nonzero lowercase OID: abc");
+    bad["policy"]["adoption_base"] = json!("a".repeat(40));
+    reject(&bad, "invalid operation bounds");
 
     reject(&config, "invalid collection limit manifest_bytes: 0");
     config["policy"]["collection_limits"]["manifest_bytes"] = json!(1);
