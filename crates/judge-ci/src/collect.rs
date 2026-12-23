@@ -38,6 +38,7 @@ use super::original_sizes::ReportInput;
 use crate::originals::ReportInput;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection as collection_policy;
+use collection_policy::request_wire::{Scope as PreparedScope, scope_matches};
 
 verus! {
 /// A missing mandatory unit rejects the entire inventory before the first
@@ -657,6 +658,43 @@ fn read_stream<E,F:FnOnce(u64)->Result<Vec<u8>,E>>(remaining: &mut u64, read: F)
 {
     let reply = read(*remaining);
     restore_stream(remaining,reply)
+}
+
+/// Check a supplied binding before considering any competing report error.
+fn admit_preparation<'a,B,F:FnOnce(&'a B,u64)->Result<Option<PreparedScope>,String>>(
+    binding: Option<&'a B>, scope: &Option<PreparedScope>, transported: bool,
+    separate: bool, retained: bool, validate: F,
+) -> (out: Result<(),String>)
+    requires forall|b:&'a B| binding == Some(b) ==> validate.requires((b,67108864u64)),
+    ensures match binding {
+        None => if transported {
+            out matches Err(e) && e@ == "native short report missing original preparation"@
+        } else { response_admitted(retained,separate,out) },
+        Some(b) => exists|result:Result<Option<PreparedScope>,String>|
+            #[trigger] validate.ensures((b,67108864u64),result) && match result {
+                Err(e) => out == Err(e),
+                Ok(observed) => if !collection_policy::request_wire::scopes_equal(&observed,scope) {
+                    out matches Err(e) && e@ == "original preparation scope differs from collected unit"@
+                } else { response_admitted(retained,separate,out) },
+            },
+    },
+{
+    if let Some(b) = binding {
+        let observed = validate(b,64 * 1024 * 1024)?;
+        if !scope_matches(&observed,scope) {
+            return Err("original preparation scope differs from collected unit".to_string());
+        }
+    }
+    match preparation_error(binding.is_some(),transported,separate,retained) {
+        None => Ok(()),
+        Some(reason) => Err(reason.to_string()),
+    }
+}
+
+spec fn response_admitted(retained: bool, separate: bool, out: Result<(),String>) -> bool {
+    if retained && separate {
+        out matches Err(e) && e@ == "retained-stream report cannot contain a separate response"@
+    } else { out == Ok(()) }
 }
 
 fn restore_process<T,F:FnOnce(u64)->Result<(T,u64),String>,I:FnOnce()->Result<T,String>>(
@@ -1513,6 +1551,29 @@ pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (ne
     directory || reference || retained
 }
 
+/// The decoded stdout and the post-stream balance come from the same process.
+fn bind_git_original<T,F:FnOnce(&T,u64)->Result<Option<String>,String>>(
+    restored: Result<(T,u64),String>, directory: bool, reference: bool, retained: bool, bind: F,
+) -> (out: Result<(T,Option<String>),String>)
+    requires forall|p:&T,n:u64| restored == Ok((*p,n)) && (directory || reference || retained)
+        ==> bind.requires((p,n)),
+    ensures match restored {
+        Err(e) => out == Err(e),
+        Ok((process,left)) => if directory || reference || retained {
+            match out {
+                Err(e) => bind.ensures((&process,left),Err(e)),
+                Ok((p,path)) => p == process && bind.ensures((&process,left),Ok(path)),
+            }
+        } else { out == Ok((process,None)) },
+    },
+{
+    let (process,left) = restored?;
+    let path = if git_facts_needed(directory,reference,retained) {
+        bind(&process,left)?
+    } else { None };
+    Ok((process,path))
+}
+
 /// Do not publish a path until the bytes actually read match the requested original.
 fn checked_git_path<R:FnOnce(u64)->Result<Vec<u8>,String>,
     H:FnOnce(&Vec<u8>)->String, P:FnOnce()->Result<String,String>>(
@@ -1707,7 +1768,7 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary becc7119083d2d59166395b453e180212ebe5dade70353ab9cc88536b061e34e Decode JSON and portable bindings, passing the same budget through load_report, restore_process, read_stream and checked_git_path for native reads.
+// verus-boundary 47c7ce42a2affd036918d3cd3e0b0566ff843857d25d4962b07220b4c88136c0 Decode the native report and binding. Supply observed paths, bytes and replies to load_report, admit_preparation, restore_process and bind_git_original.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
@@ -1773,60 +1834,64 @@ pub fn unit_originals(
         .observations
         .get("preparation")
         .filter(|b| b.is_object());
-    if let Some(binding) = preparation {
-        originals::with_originals::<()>(
-            root,
-            object!({"operation":"validate-portable-binding","binding":binding,"transport":transport}),
-            |o| read(o, 64 * 1024 * 1024),
-        )?;
-        let prepared: PreparedCheck =
-            serde_json::from_value(binding["result"].clone()).map_err(|e| e.to_string())?;
-        if !crate::wire::scope_matches(&prepared.scope, &original.scope) {
-            return Err("original preparation scope differs from collected unit".into());
-        }
-    }
-    if let Some(error) = preparation_error(
-        preparation.is_some(),
+    let admitted = admit_preparation(
+        preparation,
+        &original.scope,
         transport.is_some(),
         report.get("response").is_some(),
         retained_streams,
-    ) {
-        return Err(error.into());
-    }
-    let (producer, remaining): (ProcessResult, _) = restore_process(
-        retained_streams,
-        remaining,
-        |mut remaining| {
-            let process = originals::with_originals(
+        |binding, limit| {
+            let checked = originals::with_originals::<()>(
                 root,
-                object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
-                |original| read_stream(&mut remaining, |limit| read(original, limit)),
-            )?;
-            Ok((process, remaining))
+                object!({"operation":"validate-portable-binding","binding":binding,"transport":transport}),
+                |o| read(o, limit),
+            );
+            after_success(checked, || {
+                let prepared: PreparedCheck =
+                    serde_json::from_value(binding["result"].clone()).map_err(|e| e.to_string())?;
+                Ok(prepared.scope)
+            })
         },
-        || serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string()),
-    )?;
-    let mut git_facts_path = None;
-    if git_facts_needed(
+    );
+    let restored = after_success(admitted, || {
+        restore_process(
+            retained_streams,
+            remaining,
+            |mut remaining| {
+                let process = originals::with_originals(
+                    root,
+                    object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
+                    |original| read_stream(&mut remaining, |limit| read(original, limit)),
+                )?;
+                Ok((process, remaining))
+            },
+            || serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string()),
+        )
+    });
+    let (producer, git_facts_path) = bind_git_original(
+        restored,
         original.observations.get("git_facts_directory").is_some(),
         report["response"]["evidence"]
             .get("git_facts_original")
             .is_some(),
         retained_streams,
-    ) {
-        let decoded = json(&producer.stdout_bytes)?;
-        if let Some(reference) =
-            originals::git_facts_reference(&original.observations, &decoded["evidence"])?
-        {
-            git_facts_path = Some(checked_git_path(
+        |producer: &ProcessResult, remaining| {
+            let decoded = json(&producer.stdout_bytes)?;
+            let Some(reference) =
+                originals::git_facts_reference(&original.observations, &decoded["evidence"])?
+            else {
+                return Ok(None);
+            };
+            checked_git_path(
                 remaining,
                 |limit| read(&reference, limit),
                 &reference.sha256,
                 |bytes| sha256(bytes),
                 || originals::original_path(root, &reference, transport),
-            )?);
-        }
-    }
+            )
+            .map(Some)
+        },
+    )?;
     Ok(UnitOriginals {
         report,
         request: original,
