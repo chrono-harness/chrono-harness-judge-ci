@@ -255,7 +255,7 @@ pub fn receive_project_diagnostics(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b04f9c5a5f5f97721cf0c8b926fd84d7ec8b89859d077416215e22d470f4f42a Join the projects process and its stream workers and provide their outcomes to accept_projects and admit_ordered with Results::validate.
+// verus-boundary 7189915286d1dec3e3791eb4d3aa30e2a4105372ab056137058a7ebd18cef6e6 Join the projects process and its stream workers and provide their outcomes to accept_projects and admit_ordered with Results::validate.
 pub(super) fn execute(
     root: &Path,
     plan: &Execution,
@@ -279,11 +279,13 @@ pub(super) fn execute(
         },
         diagnostics,
     };
-    let mut command = crate::storage::command(&crate::observed::installed(root)?, &projects)?;
+    let mut command = crate::storage::command_with_environment(
+        &crate::observed::installed(root)?,
+        &projects,
+        Some(&plan.environment),
+    )?;
     command
         .arg("execute-plan-v1")
-        .env_clear()
-        .envs(&plan.environment)
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

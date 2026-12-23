@@ -246,6 +246,18 @@ mod publication {
             if fault == "cli-carrier" {
                 command.env("CHRONO_PROCESS_FDS", "7,11");
             }
+            if matches!(fault, "inherited" | "lease-both") {
+                use std::os::{fd::AsRawFd, unix::process::CommandExt};
+                let file = fs::File::open(self.root.join("profile")).unwrap();
+                command.env("CHRONO_PROCESS_FDS", file.as_raw_fd().to_string());
+                // SAFETY: the child only invokes fcntl on the captured file before exec.
+                unsafe {
+                    command.pre_exec(move || {
+                        rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())
+                            .map_err(std::io::Error::from)
+                    });
+                }
+            }
             let stderr = if matches!(fault, "trace-closed" | "denied-closed") {
                 // A read-only descriptor gives the actual Unix stderr writer EBADF.
                 Stdio::from(fs::File::open(self.root.join("profile")).unwrap())
@@ -1912,6 +1924,64 @@ mod publication {
                 }
             }
         }
+        f.finish();
+    }
+
+    #[test]
+    fn isolated_routes_and_projects_preserve_the_inherited_lease() {
+        let f = Fixture::new("inherited-lease");
+        let (reply, calls) = f.judge(&f.request, "inherited");
+        assert_eq!(reply["status"], "passed", "{reply} {calls:?}");
+        for name in ["prepare-scoped-plan-v1", "execute-plan-v1"] {
+            assert_eq!(count(&calls, &format!("lease:{name}")), 1, "{calls:?}");
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn manifest_descriptors_reach_evidence_and_routes_only_after_a_complete_transfer() {
+        let mut f = Fixture::new("manifest-descriptors");
+        f.policy("report_publication", json!("fixture-reference"));
+        f.data["reference"] = json!(true);
+        let (unit, _) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed");
+        for (fault, cause) in [
+            ("lease-marker", "invalid retained descriptor transfer"),
+            ("lease-short", "incomplete retained descriptor transfer"),
+        ] {
+            let (rejected, calls) = f.collect(&unit, fault);
+            assert_eq!(rejected["status"], "failed", "{rejected} {calls:?}");
+            assert!(
+                rejected["results"].to_string().contains(cause),
+                "{rejected} {calls:?}"
+            );
+            assert_eq!(count(&calls, "lease-sent"), 1, "{calls:?}");
+            let transfer = calls.iter().position(|x| x == "retain-read").unwrap();
+            assert_eq!(
+                count(&calls[transfer..], "scoped-reference-publication"),
+                0,
+                "{calls:?}"
+            );
+            assert_eq!(count(&calls, "check-scoped-plan-v1"), 0, "{calls:?}");
+        }
+        let (accepted, calls) = f.collect(&unit, "lease");
+        assert_eq!(accepted["status"], "passed", "{accepted} {calls:?}");
+        let transfer = calls.iter().position(|x| x == "retain-read").unwrap();
+        assert_eq!(
+            count(&calls[..transfer], "lease:scoped-reference-publication"),
+            0
+        );
+        let after = &calls[transfer..];
+        assert_eq!(count(after, "scoped-reference-publication"), 2, "{calls:?}");
+        assert_eq!(
+            count(after, "lease:scoped-reference-publication"),
+            2,
+            "{calls:?}"
+        );
+        assert_eq!(count(after, "lease:check-scoped-plan-v1"), 1, "{calls:?}");
+        let (mixed, calls) = f.collect(&unit, "lease-both");
+        assert_eq!(mixed["status"], "passed", "{mixed} {calls:?}");
+        assert_eq!(count(&calls, "lease:check-scoped-plan-v1"), 1, "{calls:?}");
         f.finish();
     }
 

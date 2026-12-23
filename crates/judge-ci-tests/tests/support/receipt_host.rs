@@ -169,6 +169,50 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(not(verus_keep_ghost))]
+fn send_lease(marker: u8) {
+    use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+    use std::{io::IoSlice, mem::MaybeUninit, os::fd::AsFd};
+    let file = fs::File::open(".chrono-harness/state/manifest").unwrap();
+    let fds = [file.as_fd()];
+    let mut bytes = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+    let mut controls = SendAncillaryBuffer::new(&mut bytes);
+    assert!(controls.push(SendAncillaryMessage::ScmRights(&fds)));
+    assert_eq!(
+        sendmsg(
+            io::stdin(),
+            &[IoSlice::new(&[marker])],
+            &mut controls,
+            SendFlags::empty()
+        )
+        .unwrap(),
+        1
+    );
+    log("lease-sent");
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn observe_lease(op: &str, expected: &[&str]) {
+    use std::os::unix::fs::MetadataExt;
+    let Some(name) = env::var_os("CHRONO_PROCESS_FDS") else {
+        log(&format!("missing-lease:{op}"));
+        return;
+    };
+    let mut numbers = name.to_str().unwrap().split(',');
+    for path in expected {
+        let number: u32 = numbers.next().unwrap().parse().unwrap();
+        assert!(number >= 3);
+        let passed = fs::File::open(format!("/dev/fd/{number}"))
+            .unwrap()
+            .metadata()
+            .unwrap();
+        let wanted = fs::metadata(path).unwrap();
+        assert_eq!((passed.dev(), passed.ino()), (wanted.dev(), wanted.ino()));
+    }
+    assert!(numbers.next().is_none());
+    log(&format!("lease:{op}"));
+}
+
+#[cfg(not(verus_keep_ghost))]
 fn mock() {
     let args: Vec<_> = env::args().skip(1).collect();
     let root = env::current_dir().unwrap();
@@ -244,6 +288,7 @@ fn mock() {
             log(operation);
             let mut checkouts = 0;
             let mut late_exit = false;
+            let mut held = false;
             let mut seen = std::collections::BTreeSet::new();
             for line in input.by_ref().lines() {
                 let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -252,6 +297,26 @@ fn mock() {
                     .find_map(|key| frame[*key].as_str())
                     .unwrap();
                 log(op);
+                if op == "retain-read" && frame["path"] == ".chrono-harness/state/manifest" {
+                    held = true;
+                }
+                if held
+                    && op == "scoped-descriptors"
+                    && matches!(
+                        fault,
+                        "lease" | "lease-both" | "lease-marker" | "lease-short"
+                    )
+                {
+                    assert_eq!(operation, "retained-artifacts-v1");
+                    assert_eq!(frame, json!({"operation":"scoped-descriptors","offset":0}));
+                    println!("{}", json!({"Ok":if fault=="lease-short" {2} else {1}}));
+                    io::stdout().flush().unwrap();
+                    send_lease(if fault == "lease-marker" { 2 } else { 1 });
+                    continue;
+                }
+                if op == "scoped-reference-publication" && fault == "lease" {
+                    observe_lease(op, &[".chrono-harness/state/manifest"]);
+                }
                 if op == "checkout-excluding" {
                     checkouts += 1;
                 }
@@ -361,6 +426,22 @@ fn mock() {
         }
         op => {
             log(op);
+            if matches!(fault, "lease" | "lease-both") && op == "check-scoped-plan-v1" {
+                assert!(env::var_os("PATH").is_none());
+                if fault == "lease-both" {
+                    observe_lease(op, &["profile", ".chrono-harness/state/manifest"]);
+                } else {
+                    observe_lease(op, &[".chrono-harness/state/manifest"]);
+                }
+            }
+            if fault == "inherited" && matches!(op, "execute-plan-v1" | "prepare-scoped-plan-v1") {
+                assert!(env::var_os("PATH").is_none());
+                assert_eq!(
+                    env::var("A").ok(),
+                    (op == "execute-plan-v1").then(|| "local".to_owned())
+                );
+                observe_lease(op, &["profile"]);
+            }
             let request: Value = serde_json::from_reader(input).unwrap();
             println!("{}", single(&fixture, op, &request));
         }

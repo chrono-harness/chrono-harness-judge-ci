@@ -795,6 +795,44 @@ fn blocked_selection_precedes_missing_registration_and_unit_assignment() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn lease_binding_follows_isolation_and_skips_all_callbacks_on_failure() {
+    use policy::retained_session::bind_descriptors;
+    let run = |environment: Option<char>, carrier: Result<Option<Vec<char>>, &str>| {
+        bind_descriptors(
+            String::from("parent"),
+            environment,
+            carrier.map_err(String::from),
+            |_, literal| literal.to_string(),
+            |mut command| {
+                command.push('i');
+                command
+            },
+            |mut command, names| {
+                command.extend(names);
+                command
+            },
+        )
+    };
+    assert_eq!(run(None, Ok(None)).unwrap(), "parent");
+    assert_eq!(run(Some('p'), Ok(None)).unwrap(), "pi");
+    assert_eq!(run(None, Ok(Some(vec!['a', 'b']))).unwrap(), "parentab");
+    assert_eq!(
+        run(Some('p'), Ok(Some(vec!['i', 'a', 'b']))).unwrap(),
+        "piab"
+    );
+    let rejected = bind_descriptors(
+        (),
+        Some(()),
+        Err::<Option<Vec<u8>>, _>("bad prefix"),
+        |_, _| panic!("isolated a rejected command"),
+        |_| panic!("inherited after rejection"),
+        |_, _| panic!("bound after rejection"),
+    );
+    assert_eq!(rejected, Err("bad prefix"));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn inherited_descriptors_precede_live_sessions_and_runner_failures_precede_decode() {
     use policy::retained_session::descriptor_carrier;
     use policy::session_result::one_reply;

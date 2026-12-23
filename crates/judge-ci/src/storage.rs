@@ -67,15 +67,30 @@ impl Storage {
     }
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b713f52cd573b07e597af170e86f57c8ab03fed3cf724acf930e2b10a6a9fe37 Apply descriptor_carrier to the live descriptor names and inherited input before native exec setup.
+// verus-boundary 44cd80ec9d9b4b3e4956fb3a16c4d00d8411b120995425856e0e884aae0c4cc1 Use the ordinary process environment with the same descriptor binding as isolated commands.
 pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> {
-    let mut descriptors = Vec::new();
-    ACTIVE.with(|all| -> Result<(), String> {
-        for session in all.borrow().values().filter_map(Weak::upgrade) {
+    command_with_environment(runner, program, None)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b50853517693272c5b9f036ccb039fa334f33337c7fa6cf168756f2e6369b7b1 Supply live sessions in registry order to fold_rows. Apply descriptor_carrier and bind_descriptors before child-only fcntl calls in verify_in_order.
+pub(crate) fn command_with_environment(
+    runner: &Path,
+    program: &Path,
+    environment: Option<&BTreeMap<String, String>>,
+) -> Result<Command, String> {
+    const KEY: &str = "CHRONO_PROCESS_FDS";
+    let sessions: Vec<_> =
+        ACTIVE.with(|all| all.borrow().values().filter_map(Weak::upgrade).collect());
+    let descriptors = crate::fold_rows(
+        &sessions,
+        Vec::new(),
+        (),
+        &|mut descriptors, (), session| {
             session.borrow_mut().append_descriptors(&mut descriptors)?;
-        }
-        Ok(())
-    })?;
+            Ok(descriptors)
+        },
+    )?;
     let mut command = Command::new(runner);
     command.arg("exec-with-descriptors-v1").arg(program);
     let carrier = descriptor_carrier(
@@ -84,29 +99,45 @@ pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> 
             .map(|fd| fd.as_raw_fd().to_string())
             .collect(),
         || {
-            std::env::var_os("CHRONO_PROCESS_FDS")
+            std::env::var_os(KEY)
                 .map(|v| {
                     v.into_string()
-                        .map_err(|_| "non-UTF8 ownership descriptors")
+                        .map_err(|_| "non-UTF8 ownership descriptors".to_string())
                 })
                 .transpose()
         },
-    )?;
-    if let Some(carrier) = carrier {
-        use std::os::unix::process::CommandExt;
-        command.env("CHRONO_PROCESS_FDS", carrier.join(","));
-        // The child duplicates the descriptors in its own exec wrapper. The parent keeps close-on-exec set.
-        unsafe {
-            command.pre_exec(move || {
-                for fd in &descriptors {
-                    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())
-                        .map_err(std::io::Error::from)?;
-                }
-                Ok(())
-            });
-        }
-    }
-    Ok(command)
+    );
+    bind_descriptors(
+        command,
+        environment,
+        carrier,
+        |mut command, env| {
+            // Only the parent and live sessions supply ownership descriptors.
+            command.env_clear().envs(env).env_remove(KEY);
+            command
+        },
+        |mut command| {
+            if let Some(raw) = std::env::var_os(KEY) {
+                command.env(KEY, raw);
+            }
+            command
+        },
+        |mut command, names| {
+            use std::os::unix::process::CommandExt;
+            command.env(KEY, names.join(","));
+            // SAFETY: only fcntl on owned descriptors in the child. No allocation
+            // or locking after fork. The parent keeps close-on-exec set.
+            unsafe {
+                command.pre_exec(move || {
+                    crate::collect::verify_in_order(descriptors.len(), |i| {
+                        rustix::io::fcntl_setfd(&descriptors[i], rustix::io::FdFlags::empty()).err()
+                    })
+                    .map_err(|(_, error)| std::io::Error::from(error))
+                });
+            }
+            command
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -165,6 +196,40 @@ impl Session {
 
 use vstd::prelude::*;
 verus! {
+/// Isolation must precede ownership binding. Without local descriptors an
+/// ordinary command inherits automatically, an isolated one needs the raw key.
+pub fn bind_descriptors<C,P,T,E,I:FnOnce(C,P)->C,H:FnOnce(C)->C,L:FnOnce(C,Vec<T>)->C>(
+    command:C, environment:Option<P>, carrier:Result<Option<Vec<T>>,E>,
+    isolate:I, inherit:H, live:L,
+) -> (out:Result<C,E>)
+    requires
+        forall|p:P| environment == Some(p) ==> isolate.requires((command,p)),
+        forall|c:C| inherit.requires((c,)),
+        forall|c:C,n:Vec<T>| live.requires((c,n)),
+    ensures match carrier {
+        Err(e) => out == Err(e),
+        Ok(names) => out matches Ok(bound) && match environment {
+            None => match names {
+                Some(rows) => live.ensures((command,rows),bound),
+                None => bound == command,
+            },
+            Some(p) => exists|base:C| #[trigger] isolate.ensures((command,p),base) &&
+                match names {
+                    Some(rows) => live.ensures((base,rows),bound),
+                    None => inherit.ensures((base,),bound),
+                },
+        },
+    },
+{
+    let names = carrier?;
+    let isolated = environment.is_some();
+    let base = match environment { Some(p) => isolate(command,p), None => command };
+    Ok(match names {
+        Some(rows) => live(base,rows),
+        None => if isolated { inherit(base) } else { base },
+    })
+}
+
 /// Preserve the inherited prefix and the session's descriptor order.
 pub fn descriptor_carrier<T,E,F:FnOnce()->Result<Option<T>,E>>(mut names:Vec<T>, inherited:F)
     -> (out:Result<Option<Vec<T>>,E>)
