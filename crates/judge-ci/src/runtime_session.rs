@@ -113,18 +113,16 @@ impl Session {
         let input = self.socket.as_mut().ok_or("closed runner session")?;
         originals::transfer(&mut self.output, input, operation, read)
     }
-    // verus-boundary 03ff40d38b0d8f9aeb230a1dfcd14bab2adedd40bf4fb5803889df35b85d87d8 Shut down the socket, drain stdout and wait for the recorded child status.
+    // verus-boundary 68aa14e941d0346dcf09f8ba1342a9845695b6c8aea36fb7a72b57d4e3b932aa Shut down the socket, drain stdout and pass the native wait result and status formatter to session_exit.
     pub fn close(mut self) -> Result<(), String> {
         if let Some(socket) = self.socket.take() {
             let _ = socket.shutdown(std::net::Shutdown::Write);
         }
         std::io::copy(&mut self.output, &mut std::io::sink()).map_err(|e| e.to_string())?;
-        let status = self.child.wait().map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("{} exited {status}", self.name))
-        }
+        let waited = self.child.wait().map_err(|e| e.to_string());
+        session_exit(waited.map(|status| (status.success(), status)), |status| {
+            format!("{} exited {status}", self.name)
+        })
     }
 }
 #[cfg(not(verus_keep_ghost))]
@@ -141,6 +139,20 @@ impl Drop for Session {
 
 use vstd::prelude::*;
 verus! {
+/// A well-formed last response cannot substitute for a successful child exit.
+pub fn session_exit<S,E,F:FnOnce(S)->E>(waited:Result<(bool,S),E>, failure:F)
+    -> (out:Result<(),E>)
+    requires forall|s:S| waited == Ok((false,s)) ==> failure.requires((s,)),
+    ensures match waited {
+        Err(e) => out == Err(e),
+        Ok((true,_)) => out == Ok(()),
+        Ok((false,s)) => out matches Err(e) && failure.ensures((s,),e),
+    },
+{
+    let (success,status) = waited?;
+    if success { Ok(()) } else { Err(failure(status)) }
+}
+
 /// Joining the writer and waiting for the process precede any interpretation of its reply.
 pub fn one_reply<O,T,F:FnOnce(&O)->String,D:FnOnce(&O)->Result<T,String>>(
     writer:Result<Result<(),String>,String>, process:Result<(bool,O),String>,

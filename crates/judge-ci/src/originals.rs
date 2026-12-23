@@ -269,34 +269,38 @@ pub struct Context {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ea6e5aef5cf83624768f773b0c73c847ad04cca71379ff7f10cac4b07258c281 Ask the storage service to resolve a transported artifact.
+// verus-boundary 0880237ecf6ea14c48e0004365379e0983cb36b7ba60fb7e16a42bb4544f6a29 Resolve the transported artifact within Storage::with so a failed final close rejects the path.
 pub(super) fn original_path(
     root: &Path,
     original: &Original,
     transport: Option<&ArtifactTransport>,
 ) -> Result<String, String> {
-    Storage::open(root)?
-        .call(json!({"operation":"resolve-original","original":original,"transport":transport}))
+    Storage::with(root, |storage| {
+        storage
+            .call(json!({"operation":"resolve-original","original":original,"transport":transport}))
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8f04e2395d315df7f59a8c34702bb0f1381a41d10eaa4a42a437a38ae3965b4e Resolve the retained path, pass filesystem metadata to file_read_cap and actual bytes to bounded_original.
+// verus-boundary 643555e51c9ffe25277d10f825f7b24b6665915868791d9160af4157ad81590f Resolve the retained path, pass filesystem metadata to file_read_cap and actual bytes to bounded_original.
 pub(super) fn read_bounded(root: &Path, path: &str, limit: u64) -> Result<Vec<u8>, String> {
     crate::units::artifact_path(path)?;
-    let storage = Storage::open(root)?;
-    storage.call::<()>(json!({"operation":"retain-read","path":path}))?;
-    let full: std::path::PathBuf = storage.call(json!({"operation":"checked-path","path":path}))?;
-    let meta = fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
-    let cap = crate::collect::file_read_cap(meta.is_file(), meta.len(), limit)
-        .map_err(|_| format!("bounded collection input rejected: {path}"))?;
-    let mut bytes = Vec::new();
-    fs::File::open(full)
-        .map_err(|e| e.to_string())?
-        .take(cap)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    bounded_original(bytes, limit)
-        .map_err(|_| format!("bounded collection input exceeds limit: {path}"))
+    Storage::with(root, |storage| {
+        storage.call::<()>(json!({"operation":"retain-read","path":path}))?;
+        let full: std::path::PathBuf =
+            storage.call(json!({"operation":"checked-path","path":path}))?;
+        let meta = fs::symlink_metadata(&full).map_err(|e| e.to_string())?;
+        let cap = crate::collect::file_read_cap(meta.is_file(), meta.len(), limit)
+            .map_err(|_| format!("bounded collection input rejected: {path}"))?;
+        let mut bytes = Vec::new();
+        fs::File::open(full)
+            .map_err(|e| e.to_string())?
+            .take(cap)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        bounded_original(bytes, limit)
+            .map_err(|_| format!("bounded collection input exceeds limit: {path}"))
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]

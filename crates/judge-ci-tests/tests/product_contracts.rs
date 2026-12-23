@@ -370,6 +370,115 @@ mod publication {
         calls.iter().filter(|x| *x == name).count()
     }
 
+    const LATE: &str = "retained-artifacts-v1 exited exit status: 9";
+
+    fn transferred_report(f: &mut Fixture) -> Vec<u8> {
+        f.request["observations"] = json!({"preparation":{"request":{},
+            "result":{"schema":"prepared","request_sha256":"digest","source":"check","profile":"profile",
+            "base":f.data["base"],"candidate":f.data["head"],"scope":f.request["scope"],
+            "initial":false,"evidence":{},"originals":[]}}});
+        let (out, _) = f.cli("", 0);
+        let report = f.save_report(
+            &serde_json::from_slice(&out.stdout).unwrap(),
+            &out.stdout,
+            "",
+        );
+        fs::create_dir(f.root.join(".chrono-harness/state/download")).unwrap();
+        fs::rename(
+            f.root.join(UNIT),
+            f.root.join(".chrono-harness/state/download/ci"),
+        )
+        .unwrap();
+        f.data["transport"] = json!({"source_directory":".chrono-harness/state/",
+            "directory":".chrono-harness/state/download/"});
+        serde_json::to_vec(&json!({"operation":"unit-originals","profile":"profile",
+            "profile_sha256":f.request["config_sha256"],"unit":"ci","transport":f.data["transport"],
+            "report":{"path":UNIT,"sha256":report["sha256"]}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn transported_report_requires_both_independent_sessions_to_finish() {
+        let mut f = Fixture::new("transfer-close");
+        let input = transferred_report(&mut f);
+        let (ok, calls) = f.launch(&["requirements-v1"], &input, false, "");
+        assert_eq!(ok.status.code(), Some(0), "{ok:?} {calls:?}");
+        assert!(ok.stderr.is_empty());
+        let receipt: Value = serde_json::from_slice(&ok.stdout).unwrap();
+        assert_eq!(
+            receipt,
+            json!({"unit":"ci","report_sha256":hash(&fs::read(f.root.join(".chrono-harness/state/download/ci")).unwrap())})
+        );
+        let mut observations = vec![];
+        for fault in ["resolve-exit", "read-exit"] {
+            let (out, calls) = f.launch(&["requirements-v1"], &input, false, fault);
+            assert_eq!(count(&calls, "storage-eof-exit-9"), 1, "{calls:?}");
+            observations.push((out, calls));
+        }
+        for (i, (out, calls)) in observations.iter().enumerate() {
+            assert_eq!(out.status.code(), Some(2), "{observations:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                format!("E_REQUIREMENTS: {LATE}\n")
+            );
+            assert_eq!(count(calls, "retain-read"), i);
+            assert_eq!(count(calls, "validate-portable-binding"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn original_read_error_precedes_a_late_session_failure() {
+        let mut f = Fixture::new("read-close");
+        let input = transferred_report(&mut f);
+        for fault in ["read-error", "read-both"] {
+            let (out, calls) = f.launch(&["requirements-v1"], &input, false, fault);
+            assert_eq!(out.status.code(), Some(2), "{out:?} {calls:?}");
+            assert!(out.stdout.is_empty());
+            let both = fault == "read-both";
+            let suffix = if both {
+                format!("; closing retained originals: {LATE}")
+            } else {
+                String::new()
+            };
+            assert_eq!(count(&calls, "storage-eof-exit-9"), usize::from(both));
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                format!("E_REQUIREMENTS: retained path refused{suffix}\n")
+            );
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn global_retained_read_rejects_a_failed_storage_child() {
+        let f = Fixture::new("global-close");
+        let mut req = f.request.clone();
+        req["protocol"] = json!("chrono-ci-judge/v1");
+        req.as_object_mut().unwrap().remove("scope");
+        let (reply, calls) = f.judge(&req, "read-exit");
+        assert_eq!(reply["status"], "failed", "{calls:?} {}", reply["status"]);
+        assert_eq!(reply["results"][0]["cause"], LATE);
+        assert_eq!(reply["evidence"]["executed"], json!([]));
+        assert_eq!(count(&calls, "storage-eof-exit-9"), 1);
+        assert_eq!(count(&calls, "restore-scoped-process"), 0);
+        f.finish();
+    }
+
+    #[test]
+    fn shared_collection_reports_close_only_after_the_last_read() {
+        let f = Fixture::new("shared-close");
+        let (unit, _) = f.judge(&f.request, "");
+        let (reply, calls) = f.collect(&unit, "read-exit");
+        assert_eq!(reply["status"], "failed", "{calls:?}");
+        assert_eq!(reply["results"][0]["cause"], LATE);
+        assert_eq!(count(&calls, "storage-eof-exit-9"), 1);
+        assert_eq!(count(&calls, "checked-path"), 2);
+        assert_eq!(count(&calls, "check-plan-receipts-v1"), 1);
+        f.finish();
+    }
+
     #[test]
     fn retired_tests_append_only_selected_replacement_failures_in_order() {
         let mut f = Fixture::new("retired");
@@ -2205,6 +2314,23 @@ mod publication {
                     count(&calls, "retain-read"),
                     usize::from(operation == "full-collect")
                 );
+                if operation == "full-collect" {
+                    let (out, calls) = f.launch(
+                        &["requirements-v1"],
+                        &serde_json::to_vec(&request).unwrap(),
+                        false,
+                        "read-exit",
+                    );
+                    assert_eq!(count(&calls, "storage-eof-exit-9"), 1, "{calls:?}");
+                    assert_eq!(out.status.code(), Some(2), "{out:?} {calls:?}");
+                    assert!(out.stdout.is_empty());
+                    assert_eq!(
+                        String::from_utf8_lossy(&out.stderr),
+                        format!("E_REQUIREMENTS: {LATE}\n")
+                    );
+                    assert_eq!(count(&calls, "impact-views-v1"), 1);
+                    assert_eq!(count(&calls, "source-plan-v1"), 0);
+                }
             } else if operation == "collect" {
                 assert_eq!(count(&calls, "checkout-excluding"), 2);
             } else {

@@ -2065,6 +2065,31 @@ fn endpoint_and_failure_precedence() {
     expect(diagnostic_exit(0) == 0 && diagnostic_exit(1) == 2);
 }
 
+#[cfg(verus_keep_ghost)]
+fn independent_read_and_exit_keep_both_failures(id:u8, reply:Result<u8,u8>, waited:Result<(bool,u8),u8>) {
+    use policy::{retained_session::{use_and_close,CloseFailure}, session_result::session_exit};
+    let reason = |status:u8| -> (e:u8)
+        requires waited == Ok((false,status)),
+        ensures e == status,
+    { status };
+    let end = session_exit(waited,reason);
+    assert(end == match waited { Err(e) => Err(e), Ok((false,s)) => Err(s), Ok((true,_)) => Ok(()) });
+    let read = |handle:&u8| -> (r:Result<u8,u8>)
+        requires *handle == id,
+        ensures r == reply,
+    { reply };
+    let close = |handle:u8| -> (r:Result<(),u8>)
+        requires handle == id,
+        ensures r == end,
+    { end };
+    let result = use_and_close(id,read,close);
+    assert(result == match (reply,end) {
+        (Ok(v),Ok(())) => Ok(v),
+        (Err(first),Err(last)) => Err(CloseFailure::Both(first,last)),
+        (Err(e),Ok(())) | (Ok(_),Err(e)) => Err(CloseFailure::Single(e)),
+    });
+}
+
 #[cfg_attr(not(verus_keep_ghost), test)]
 fn session_frames_and_terminal_failures_stay_bound() {
     use policy::{diagnostic_status::terminal_matches, git_terminal::terminal_error, original_ack::admitted_bytes,
