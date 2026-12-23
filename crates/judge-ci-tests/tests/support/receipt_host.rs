@@ -797,6 +797,14 @@ fn session(
         }
         "validate-portable-binding" => {
             let scope = &q["binding"]["result"]["scope"];
+            if fault == "wrong-unit" || fault == "binding-refused" {
+                assert_eq!(scope, &json!({"kind":"unit","unit":"other"}));
+                assert_eq!(q["transport"], Value::Null);
+                if fault == "binding-refused" {
+                    return Err("portable binding refused".into());
+                }
+                return Ok(Value::Null);
+            }
             assert_eq!(scope["kind"], "unit");
             assert!(
                 scope["unit"] == "ci"
@@ -894,6 +902,11 @@ fn session(
             json!(root.join("absent"))
         }
         "checked-path" => json!(root.join(q["path"].as_str().unwrap())),
+        "restore-scoped-process" if fault == "process-refused" => {
+            assert!(q["limit"].as_u64().is_some());
+            assert!(q["process"].is_object());
+            return Err("stream recovery refused".into());
+        }
         "restore-scoped-process" => q["process"].clone(),
         _ => panic!("unexpected frame {op}"),
     })

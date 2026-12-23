@@ -359,6 +359,12 @@ mod publication {
                 if fault != "ambiguous" {
                     report.as_object_mut().unwrap().remove("response");
                 }
+                match fault {
+                    "stored-path" => report["retained_report"] = json!("unexpected"),
+                    "stored-schema" => report["schema"] = json!("chrono-check-report/v1"),
+                    "stored-failure" => report["transport_failure"] = json!("unavailable"),
+                    _ => {}
+                }
                 let mut saved = serde_json::to_vec(&report).unwrap();
                 report = json!({"schema":"chrono-check-reference/v1",
                     "original":{"path":ORIGINAL,"sha256":hash(&saved)}});
@@ -2156,6 +2162,92 @@ mod publication {
         let (mixed, calls) = f.collect(&unit, "lease-both");
         assert_eq!(mixed["status"], "passed", "{mixed} {calls:?}");
         assert_eq!(count(&calls, "lease:check-scoped-plan-v1"), 1, "{calls:?}");
+        f.finish();
+    }
+
+    #[test]
+    fn preparation_rejection_precedes_ambiguous_response_and_process_restore() {
+        let mut f = Fixture::new("restore-order");
+        f.policy("report_publication", json!("fixture-reference"));
+        f.data["reference"] = json!(true);
+        f.request["observations"] = json!({"preparation":{"request":{},
+            "result":{"schema":"prepared","request_sha256":"digest","source":"check","profile":"profile",
+            "base":f.data["base"],"candidate":f.data["head"],"scope":f.request["scope"],
+            "initial":false,"evidence":{},"originals":[]}}});
+        let (output, _) = f.cli("", 0);
+        let unit: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let mut conflict = unit.clone();
+        conflict["evidence"]["git_facts"] = f.data["facts"].clone();
+        conflict["evidence"]["git_facts_original"] =
+            json!({"path":"unused","sha256":"a".repeat(64)});
+        let conflict = serde_json::to_vec(&conflict).unwrap();
+        for (fault, expected) in [
+            ("stored-path", "original report path mismatch: ci"),
+            ("stored-schema", "unit transport failed: ci"),
+            ("stored-failure", "unit transport failed: ci"),
+            ("binding-refused", "portable binding refused"),
+            (
+                "wrong-unit",
+                "original preparation scope differs from collected unit",
+            ),
+            (
+                "ambiguous",
+                "retained-stream report cannot contain a separate response",
+            ),
+            ("process-refused", "stream recovery refused"),
+            ("conflict", "conflicting or invalid retained Git facts"),
+            ("", ""),
+        ] {
+            let wrong = matches!(fault, "wrong-unit" | "binding-refused");
+            f.request["observations"]["preparation"]["result"]["scope"]["unit"] =
+                if wrong { json!("other") } else { json!("ci") };
+            let separate = wrong || fault == "ambiguous";
+            let report = f.save_report(
+                &unit,
+                if expected.is_empty() {
+                    &output.stdout
+                } else {
+                    &conflict
+                },
+                if separate { "ambiguous" } else { fault },
+            );
+            let (reply, calls) = f.aggregate(vec![report], fault);
+            let stages: Vec<_> = calls
+                .iter()
+                .map(String::as_str)
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "validate-portable-binding" | "restore-scoped-process" | "expand-record"
+                    )
+                })
+                .collect();
+            if expected.is_empty() {
+                assert_eq!(reply["status"], "passed", "{reply}");
+                assert_eq!(
+                    stages,
+                    [
+                        "validate-portable-binding",
+                        "restore-scoped-process",
+                        "expand-record",
+                        "expand-record"
+                    ]
+                );
+            } else {
+                assert_eq!(reply["status"], "failed", "{reply}");
+                assert!(reply["results"].to_string().contains(expected), "{reply}");
+                if fault.starts_with("stored-") {
+                    assert!(stages.is_empty(), "{stages:?}");
+                } else if separate {
+                    assert_eq!(stages, ["validate-portable-binding"]);
+                } else {
+                    assert_eq!(
+                        stages,
+                        ["validate-portable-binding", "restore-scoped-process"]
+                    );
+                }
+            }
+        }
         f.finish();
     }
 
