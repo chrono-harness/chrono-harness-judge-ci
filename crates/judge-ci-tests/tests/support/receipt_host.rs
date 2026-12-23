@@ -803,7 +803,17 @@ fn session(
                 json!(["ci"])
             }
         }
-        "full-execution-units" => config["execution_units"].clone(),
+        "full-execution-units" => {
+            let mut block = config["execution_units"].clone();
+            match fault.as_str().unwrap() {
+                "no-registration" => block = Value::Null,
+                "no-report-limit" => block["collection_limits"]["report_bytes"] = Value::Null,
+                "missing-provider" => block["units"] = json!({}),
+                "short-report-limit" => block["collection_limits"]["report_bytes"] = json!(2),
+                _ => {}
+            }
+            block
+        }
         "scoped-reference-publication" => {
             assert_eq!(
                 q["config"]["policy"]["report_publication"],
