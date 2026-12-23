@@ -2979,6 +2979,34 @@ fn result(id: &str, status: Status, exit_code: Option<i32>) -> (out: CheckResult
 }
 
 #[cfg_attr(not(verus_keep_ghost), test)]
+fn collection_checks_preserve_a_rejected_prefix_and_both_late_causes() {
+    use policy::{collection_check, CollectionCheck};
+    let mut rows = vec![result("ci.inventory",Status::Passed,None)];
+    let first = collection_check(&mut rows,Err("close".to_string()),CollectionCheck::Storage);
+    assert(first matches Err(e) && e@ == "close"@ && rows.len() == 1);
+    let (status,mut rows) = policy::rejected_collection(rows,"refused".to_string());
+    rows.push(result("ci.unit.ci",Status::Passed,None));
+    assert(rows.len() == 2 && rows[1].id@ == "ci.unit.ci"@);
+    assert(status == Status::Failed && rows[0].status == Status::Failed);
+    assert(policy::report_failure(rows@));
+    let close = collection_check(&mut rows,Err("close".to_string()),CollectionCheck::Storage);
+    assert(close.is_ok() && rows.len()==3 && rows[2].id@ == "ci.retained-originals"@);
+    assert(rows[0].status == Status::Failed && rows[0].cause@ == "refused"@);
+    assert(rows@.drop_last()[1].id@ == "ci.unit.ci"@);
+    assert(rows[1].id@ == "ci.unit.ci"@);
+    assert(rows[2].cause@ == "close"@);
+    assert(policy::report_failure(rows@));
+    let check = collection_check(&mut rows,Err("dirty".to_string()),CollectionCheck::Snapshot);
+    let unchanged = collection_check(&mut rows,Ok(()),CollectionCheck::Snapshot);
+    assert(check.is_ok() && unchanged.is_ok() && rows.len()==4);
+    assert(rows[0].cause@ == "refused"@ && rows[1].id@ == "ci.unit.ci"@);
+    assert(rows[2].cause@ == "close"@ && rows[3].cause@ == "dirty"@);
+    assert(rows[3].id@ == "ci.post-snapshot"@);
+    let terminal = policy::response_status(&rows);
+    assert(terminal == Status::Failed);
+}
+
+#[cfg_attr(not(verus_keep_ghost), test)]
 fn unit_outcome_uses_the_complete_row_set_and_actual_exit() {
     let mut rows = Vec::new();
     expect(!policy::unit_outcome_matches(&rows, Status::NotRequired, 0));

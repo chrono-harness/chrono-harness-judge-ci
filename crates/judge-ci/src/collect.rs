@@ -1797,7 +1797,7 @@ fn expanded_receipt(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2024d6bf0c15528e70c9372e403b318c706b0705fcdca694c72a32e0ba6c5f58 Run the collector with a live retained storage session, propagating close failures.
+// verus-boundary 2ca0f2b85f897eb65cc5a116b193124bd55392e723af294184327aa10689f910 Bind the retained session to session_outcomes, then apply close_result before a response or collection_check to its actual rows.
 pub(super) fn collect(
     req: &Request,
     reader: &Reader,
@@ -1809,19 +1809,34 @@ pub(super) fn collect(
     declarations: &Value,
     environment_policy: &Value,
 ) -> Result<Response, String> {
-    crate::storage::Storage::with(&req.host_root, |_| {
-        collect_checked(
-            req,
-            reader,
-            manifest,
-            config,
-            snapshot,
-            selected,
-            methods,
-            declarations,
-            environment_policy,
-        )
-    })
+    use crate::storage::{Storage, close_message, close_result, session_outcomes};
+    let (reply, closed) = session_outcomes(
+        Storage::open(&req.host_root)?,
+        |_| {
+            collect_checked(
+                req,
+                reader,
+                manifest,
+                config,
+                snapshot,
+                selected,
+                methods,
+                declarations,
+                environment_policy,
+            )
+        },
+        Storage::close,
+    );
+    let mut response = match reply {
+        Ok(response) => response,
+        Err(error) => return close_result(Err(error), closed).map_err(close_message),
+    };
+    verified_collection::collection_check(
+        &mut response.results,
+        closed,
+        verified_collection::CollectionCheck::Storage,
+    )?;
+    Ok(response)
 }
 
 /// Check the whole inventory before consuming reports. A failed admission must

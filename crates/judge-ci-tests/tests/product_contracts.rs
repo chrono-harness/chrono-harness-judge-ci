@@ -644,7 +644,7 @@ mod publication {
         assert_eq!(count(&calls, "expand-record"), 3);
         assert_eq!(count(&calls, "check-plan-receipts-v1"), 2);
         reports[1]["sha256"] = json!(hash(&[]));
-        let (rejected, calls) = f.aggregate(reports, "");
+        let (rejected, calls) = f.aggregate(reports.clone(), "");
         assert_eq!(rejected["status"], "failed");
         assert!(
             rejected["results"]
@@ -656,6 +656,36 @@ mod publication {
         assert_eq!(failure["unverified_units"], json!(["runner"]));
         assert_eq!(failure["rejected_report"]["unit"], "runner");
         assert_eq!(count(&calls, "expand-record"), 2);
+        for (fault, id, cause) in [
+            ("read-exit", "ci.retained-originals", LATE),
+            (
+                "post",
+                "ci.post-snapshot",
+                "dirty tracked candidate inputs/index",
+            ),
+        ] {
+            let (reply, calls) = f.aggregate(reports.clone(), fault);
+            assert_eq!(reply["status"], "failed", "{reply} {calls:?}");
+            assert_eq!(count(&calls, "expand-record"), 2);
+            assert_eq!(
+                count(&calls, "storage-eof-exit-9"),
+                usize::from(fault == "read-exit")
+            );
+            assert_eq!(
+                reply["evidence"]["required_units"],
+                json!(["ci", "runner"]),
+                "{reply} {calls:?}"
+            );
+            assert_eq!(&reply["evidence"]["collection_failure"], failure);
+            let rows = reply["results"].as_array().unwrap();
+            let original = rejected["results"].as_array().unwrap();
+            assert_eq!(rows.len(), original.len() + 1);
+            assert_eq!(&rows[..original.len()], original);
+            assert_eq!(
+                rows.last().unwrap(),
+                &json!({"id":id,"status":"failed","cause":cause,"exit_code":null})
+            );
+        }
         let policy =
             f.data["startup"][".chrono-harness/ci/check.json"]["policy"]["causal_consumption"]
                 .clone();

@@ -41,19 +41,12 @@ impl Storage {
         })
         .map(Self)
     }
-    // verus-boundary c909e4e87c0c89f47c2b7f07e98e8e7eafeea65b91ecd33ddfdd6fb086a298b8 Supply the live handle and native close to use_and_close, then format any ordered errors.
+    // verus-boundary 0901563a5443b694d81ac4523e28fd7752b337c30d008ec39be68d96bfa60864 Supply the live handle and native close to use_and_close, then format any ordered errors.
     pub fn with<T>(
         root: &Path,
         use_storage: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        use_and_close(Self::open(root)?, use_storage, Self::close).map_err(
-            |failure| match failure {
-                CloseFailure::Both(error, close) => {
-                    format!("{error}; closing retained originals: {close}")
-                }
-                CloseFailure::Single(error) => error,
-            },
-        )
+        use_and_close(Self::open(root)?, use_storage, Self::close).map_err(close_message)
     }
     // verus-boundary 749f1e0fcd21979d9c5688c4076a2d7bca86b80c76bb9b12154606b0b5e3499c Pass Rc ownership to close_last and close the Unix session on the exclusive handle.
     pub fn close(self) -> Result<(), String> {
@@ -66,6 +59,16 @@ impl Storage {
         self.0.borrow_mut().call(op)
     }
 }
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e6beb4e3cf766bf23b8715a0a8670ec7657aafaa3031464299e7368893d27438 Render the ordered errors supplied by close_result.
+pub(super) fn close_message(failure: CloseFailure<String>) -> String {
+    match failure {
+        CloseFailure::Both(error, close) => format!("{error}; closing retained originals: {close}"),
+        CloseFailure::Single(error) => error,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 44cd80ec9d9b4b3e4956fb3a16c4d00d8411b120995425856e0e884aae0c4cc1 Use the ordinary process environment with the same descriptor binding as isolated commands.
 pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> {
@@ -299,6 +302,16 @@ pub fn descriptor_offset(before: usize, after: usize, n: usize, full: bool, offs
 pub enum CloseFailure<E> { Single(E), Both(E,E) }
 
 /// Borrow this handle for the work and consume it on either outcome.
+pub(crate) fn session_outcomes<S,T,E,W:FnOnce(&S)->Result<T,E>,C:FnOnce(S)->Result<(),E>>(
+    session:S, work:W, close:C,
+) -> (out:(Result<T,E>,Result<(),E>))
+    requires work.requires((&session,)), close.requires((session,)),
+    ensures work.ensures((&session,),out.0), close.ensures((session,),out.1),
+{
+    let result = work(&session);
+    (result, close(session))
+}
+
 pub fn use_and_close<S,T,E,W:FnOnce(&S)->Result<T,E>,C:FnOnce(S)->Result<(),E>>(
     session:S, work:W, close:C,
 ) -> (out:Result<T,CloseFailure<E>>)
@@ -307,8 +320,8 @@ pub fn use_and_close<S,T,E,W:FnOnce(&S)->Result<T,E>,C:FnOnce(S)->Result<(),E>>(
         #[trigger] work.ensures((&session,),r) && #[trigger] close.ensures((session,),c)
         && out == closed_result(r,c),
 {
-    let result = work(&session);
-    close_result(result, close(session))
+    let (result, closed) = session_outcomes(session,work,close);
+    close_result(result,closed)
 }
 
 pub open spec fn closed_result<T,E>(work:Result<T,E>, close:Result<(),E>) -> Result<T,CloseFailure<E>> {

@@ -552,6 +552,47 @@ pub fn rejected_collection(mut rows: Vec<CheckResult>, cause: String)
     (Status::Failed, rows)
 }
 
+pub enum CollectionCheck { Storage, Snapshot }
+
+fn append_failure(rows:&mut Vec<CheckResult>, id:&str, cause:String)
+    ensures final(rows).len() == old(rows).len() + 1,
+        final(rows)@.drop_last() == old(rows)@, final(rows)@.last().status == Status::Failed,
+        final(rows)@.last().id@ == id@, final(rows)@.last().cause == cause,
+        final(rows)@.last().exit_code.is_none(), report_status(final(rows)@) == Status::Failed,
+{
+    rows.push(CheckResult { id: id.to_string(), status: Status::Failed, cause, exit_code: None });
+    assert(report_failure(rows@));
+}
+
+/// The first infrastructure failure still rejects a clean collection. Once a
+/// rejection exists, preserve its rows and evidence and append the late cause.
+pub fn collection_check(rows:&mut Vec<CheckResult>, checked:Result<(),String>, stage:CollectionCheck)
+    -> (out:Result<(),String>)
+    ensures match checked {
+        Ok(()) => out == Ok(()) && final(rows)@ == old(rows)@,
+        Err(error) => if report_failure(old(rows)@) {
+            out == Ok(()) && final(rows).len() == old(rows).len() + 1 &&
+            final(rows)@.drop_last() == old(rows)@ && final(rows)@.last().status == Status::Failed &&
+            final(rows)@.last().cause == error && final(rows)@.last().exit_code.is_none() &&
+            report_status(final(rows)@) == Status::Failed &&
+            final(rows)@.last().id@ == match stage {
+                CollectionCheck::Storage => "ci.retained-originals"@,
+                CollectionCheck::Snapshot => "ci.post-snapshot"@,
+            }
+        } else { out == Err(error) && final(rows)@ == old(rows)@ },
+    },
+{
+    if let Err(error) = checked {
+        if first_failure(rows).is_none() { return Err(error); }
+        let id = match stage {
+            CollectionCheck::Storage => "ci.retained-originals",
+            CollectionCheck::Snapshot => "ci.post-snapshot",
+        };
+        append_failure(rows,id,error);
+    }
+    Ok(())
+}
+
 pub fn post_snapshot(rows: &mut Vec<CheckResult>, checked: Result<(),String>)
     ensures match checked {
         Ok(()) => final(rows)@ == old(rows)@,
@@ -562,8 +603,7 @@ pub fn post_snapshot(rows: &mut Vec<CheckResult>, checked: Result<(),String>)
     },
 {
     if let Err(error) = checked {
-        rows.push(CheckResult { id: "ci.post-snapshot".to_string(), status: Status::Failed, cause: error, exit_code: None });
-        assert(report_failure(rows@));
+        append_failure(rows,"ci.post-snapshot",error);
     }
 }
 
