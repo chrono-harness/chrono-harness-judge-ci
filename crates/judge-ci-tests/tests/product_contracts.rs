@@ -1969,8 +1969,44 @@ mod publication {
     }
 
     #[test]
+    fn changed_source_binding_stops_execution_and_preserves_prior_observations() {
+        let mut f = Fixture::new("source-binding");
+        f.data["facts"]["processes_extra"] = Value::Null;
+        f.data["transition_facts"] = json!({"environment":{"inherited":{}},"processes_extra":null,
+            "processes":["registered"]});
+        f.data["source_facts"] = json!({"environment":{"inherited":{}},"processes":["unbound"]});
+        let (reply, calls) = f.judge(&f.request, "");
+        assert_eq!(reply["status"], "failed", "{calls:?} {reply}");
+        assert!(
+            reply["results"]
+                .to_string()
+                .contains("E_GIT_FACTS: external command observed a different Git binding"),
+            "{reply}"
+        );
+        let mut expected = f.data["facts"].clone();
+        expected["processes"] = json!(["reader", "registered"]);
+        assert_eq!(reply["evidence"]["git_facts"], expected);
+        assert_eq!(count(&calls, "source-plan-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 0);
+        f.finish();
+    }
+
+    #[test]
     fn requirements_bind_both_endpoints_and_request_only_the_migration_original() {
-        let f = Fixture::new("requirements");
+        let mut f = Fixture::new("requirements");
+        let binding = json!({"environment":{"inherited":{}},"processes_extra":null,
+            "nested":{"processes":["private"]},"z":[3,4]});
+        let facts = |processes: Value| {
+            let mut value = binding.clone();
+            value["processes"] = processes;
+            value
+        };
+        f.data["facts"] = facts(json!(["reader"]));
+        f.data["after_clean"] = facts(json!(["reader", "rechecked"]));
+        f.data["transition_facts"] = facts(json!(["old", "new"]));
+        f.data["needed_facts"] = facts(json!(["needed"]));
+        f.data["ready_facts"] = facts(json!(["migrated"]));
+        f.data["source_facts"] = facts(json!(["source", "routes"]));
         let raw = b"selected migration bytes";
         fs::write(f.root.join(UNIT), raw).unwrap();
         let scope = json!({"kind":"collect","manifest":MANIFEST});
@@ -2005,6 +2041,12 @@ mod publication {
             } else {
                 "query"
             };
+            let config = if matches!(operation, "schedule" | "collect") {
+                ".chrono-harness/config.json"
+            } else {
+                "profile"
+            };
+            f.data["expected_git"] = json!({"config":config, "git_facts":binding});
             let (reply,calls)=f.run(json!({"entry":entry,"request":request,"migration":{"schema":"chrono-full-collection/v1",
                 "reports":[{"unit":"ci","path":UNIT,"sha256":hash(raw)}]}}),"");
             assert_eq!(
@@ -2013,7 +2055,14 @@ mod publication {
                 "{operation} {reply}"
             );
             assert_eq!(reply["required_units"], json!(["ci"]));
-            assert_eq!(reply["git_facts"]["processes"], json!(["reader"]));
+            let expected = match operation {
+                "full-collect" | "prepared" => {
+                    json!(["reader", "needed", "migrated", "source", "routes"])
+                }
+                "collect" => json!(["reader", "old", "new", "source", "routes", "rechecked"]),
+                _ => json!(["reader", "old", "new", "source", "routes"]),
+            };
+            assert_eq!(reply["git_facts"], facts(expected), "{operation} {calls:?}");
             assert_eq!(count(&calls, "git-facts-v1"), 1);
             assert_eq!(count(&calls, "execute-plan-v1"), 0);
             assert_eq!(count(&calls, "source-plan-v1"), 1);

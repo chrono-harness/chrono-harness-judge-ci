@@ -488,6 +488,9 @@ fn session(
             json!({"head":head,"tracked":if fault=="post" && checkouts==2 {vec!["src.rs"]}else{vec![]},
             "untracked":f.get("untracked").cloned().unwrap_or_else(||json!([])),"index_flags":[]})
         }
+        "observation" if checkouts == 2 && f.get("after_clean").is_some() => {
+            f["after_clean"].clone()
+        }
         "observation" => f["facts"].clone(),
         "checkout-index-issue" | "validate-request" => Value::Null,
         "required-units" | "unit-tests" => {
@@ -630,6 +633,11 @@ fn session(
 #[cfg(not(verus_keep_ghost))]
 fn observe(f: &Value, op: &str, q: &Value) -> Value {
     let docs = &f["documents"];
+    if matches!(op, "ci-transition-v1" | "source-plan-v1") {
+        if let Some(expected) = f.get("expected_git") {
+            assert_eq!(&q["git"], expected, "{op}");
+        }
+    }
     let selected = json!(["test:app"]);
     let endpoint =
         json!({"config":docs["config"],"filemap":docs["map"],"projects":docs["projects"]});
@@ -740,7 +748,7 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             } else {
                 json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":{}})
             };
-            json!({"previous":f["base"],"candidate":f["head"],"git_facts":null,"result":{"Ok":result}})
+            json!({"previous":f["base"],"candidate":f["head"],"git_facts":f["transition_facts"],"result":{"Ok":result}})
         }
         "source-plan-v1" => {
             assert_eq!(q["previous"]["commit"], f["base"]);
@@ -758,7 +766,7 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 );
                 log("source-evidence");
             }
-            json!({"previous":f["base"],"candidate":f["head"],"error":null,"git_facts":null})
+            json!({"previous":f["base"],"candidate":f["head"],"error":null,"git_facts":f["source_facts"]})
         }
         "impact-views-v1" => {
             let migration = &q["operation"]["migration"];
@@ -772,7 +780,12 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 );
                 json!({"ready":planning})
             };
-            json!({"request_id":"full","commits":[f["base"],f["head"]],"outcome":outcome})
+            let facts = if migration.is_null() {
+                &f["needed_facts"]
+            } else {
+                &f["ready_facts"]
+            };
+            json!({"request_id":"full","commits":[f["base"],f["head"]],"outcome":outcome,"git_facts":facts})
         }
         "endpoint-tests" | "collection-tests-v1" => {
             json!({"tests":selected,"retired_tests":[],"reached":["file:src.rs"],

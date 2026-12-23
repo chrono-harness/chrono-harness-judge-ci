@@ -23,14 +23,14 @@ pub struct GitEvidence {
 
 #[cfg(not(verus_keep_ghost))]
 impl GitEvidence {
-    // verus-boundary c5cdfb4c4efcff715bec5630719e13e44fbf8890baf13ebb2cc77da113e55297 Splice JSON process arrays in next_insertion order before final_facts, assuming an append-only bound reader.
-    pub fn finish(mut self, mut facts: Value) -> Value {
-        while let Some((at, rows)) = next_insertion(&mut self.external) {
-            // One append-only caller reader is used from inventory to publication.
-            facts["processes"]
-                .as_array_mut()
-                .expect("bound Git reader")
-                .splice(at..at, rows);
+    // verus-boundary d7fb6763cf654a1b8eb645c0969938341d378b0afffdbec6deea3944cfa6be24 Move the append-only reader's JSON array into merge_processes and return its rows in the observation selected by final_facts.
+    pub fn finish(self, mut facts: Value) -> Value {
+        let reader = facts
+            .get_mut("processes")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take);
+        if let Some(rows) = merge_processes(reader, self.external) {
+            facts["processes"] = Value::Array(rows);
         }
         let absent = facts.is_null();
         final_facts(absent, self.opening, facts)
@@ -75,24 +75,24 @@ impl GitEvidence {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 5831f53dad1e27e8d75aaa059c81dee30ed17bcc9a1956850c719f86eb597868 Project JSON fields other than processes and pass the original process count to binding_offset.
+// verus-boundary 0915ffd32866e8756c3b56616cbf744dfbe39a1918706e348a8568e240d6590f Present unique JSON fields and their array views to project_binding and encode the remaining fields as an object.
 pub(crate) fn binding(facts: &Value) -> Result<(Value, Option<usize>), String> {
-    let binding = facts
-        .as_object()
+    let fields = facts.as_object().map(|map| {
+        map.iter()
+            .map(|(key, value)| (key, value, value.as_array()))
+            .collect()
+    });
+    let (fields, offset) = project_binding(fields)?;
+    let binding = fields
         .map(|fields| {
             Value::Object(
                 fields
-                    .iter()
-                    .filter(|(key, _)| *key != "processes")
-                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .into_iter()
+                    .map(|(key, value, _)| (key.clone(), value.clone()))
                     .collect(),
             )
         })
         .unwrap_or(Value::Null);
-    let offset = binding_offset(
-        !binding.is_null(),
-        facts["processes"].as_array().map(Vec::len),
-    )?;
     Ok((binding, offset))
 }
 
@@ -149,6 +149,94 @@ pub fn next_insertion<T>(pending:&mut Vec<(usize,T)>) -> (row:Option<(usize,T)>)
     },
 {
     pending.pop()
+}
+
+/// The offsets refer to the same append-only caller history. Insert the last
+/// observation first, so even ties retain the original query order.
+pub open spec fn history<T>(reader:Seq<T>, batches:Seq<(usize,Vec<T>)>) -> Seq<T>
+    decreases batches.len(),
+{
+    if batches.len() == 0 { reader }
+    else {
+        let (at, rows) = batches.last();
+        history(reader.take(at as int) + rows@ + reader.skip(at as int), batches.drop_last())
+    }
+}
+
+pub fn merge_processes<T>(reader:Option<Vec<T>>, mut batches:Vec<(usize,Vec<T>)>)
+    -> (merged:Option<Vec<T>>)
+    requires batches.len() > 0 ==> reader.is_some(),
+        forall|i:int| 0 <= i < batches.len() ==> (#[trigger] batches@[i]).0 <= reader.unwrap().len(),
+    ensures match reader {
+        None => merged.is_none(),
+        Some(rows) => merged matches Some(out) && out@ == history(rows@,batches@),
+    },
+{
+    if batches.len() == 0 { return reader; }
+    let mut rows = reader.expect("bound Git reader");
+    let ghost result = history(rows@,batches@);
+    while batches.len() > 0
+        invariant result == history(rows@,batches@),
+            forall|i:int| 0 <= i < batches.len() ==> (#[trigger] batches@[i]).0 <= rows.len(),
+        decreases batches.len(),
+    {
+        let ghost before = rows@;
+        let ghost pending = batches@;
+        let (at, mut batch) = next_insertion(&mut batches).unwrap();
+        let ghost added = batch@;
+        assert(pending[pending.len()-1].0 <= before.len());
+        if !batch.is_empty() {
+            let mut tail = rows.split_off(at);
+            rows.append(&mut batch);
+            rows.append(&mut tail);
+        }
+        assert(rows@ =~= before.take(at as int) + added + before.skip(at as int));
+        assert forall|i:int| 0 <= i < batches.len() implies (#[trigger] batches@[i]).0 <= rows.len() by {
+            assert(batches@[i] == pending[i]);
+        }
+    }
+    Some(rows)
+}
+
+type Field<'a,T> = (&'a String,&'a T,Option<&'a Vec<T>>);
+
+/// The JSON adapter supplies unique keys and the array view of the same value.
+/// Remove only the top-level process field. Its original length is the offset.
+pub fn project_binding<'a,T>(fields:Option<Vec<Field<'a,T>>>)
+    -> (out:Result<(Option<Vec<Field<'a,T>>>,Option<usize>), &'static str>)
+    ensures match fields {
+        None => out == Ok((None,None)),
+        Some(input) => match out {
+            Ok((Some(rest),Some(n))) => exists|i:int| 0 <= i < input.len() &&
+                (#[trigger] input@[i]).0@ == "processes"@ &&
+                (input@[i].2 matches Some(rows) && n == rows.len()) &&
+                rest@ == input@.remove(i),
+            Err(e) => e == "E_GIT_FACTS: missing caller processes" &&
+                forall|i:int| 0 <= i < input.len() && (#[trigger] input@[i]).0@ == "processes"@
+                    ==> input@[i].2.is_none(),
+            _ => false,
+        },
+    },
+{
+    let Some(mut rows) = fields else { return Ok((None,binding_offset(false,None)?)); };
+    let ghost original = rows@;
+    let len = rows.len();
+    for i in 0..len
+        invariant fields.is_some(), fields.unwrap()@ == original,
+            rows@ == original, rows.len() == len,
+            forall|j:int| 0 <= j < i ==> (#[trigger] rows@[j]).0@ != "processes"@ ||
+                rows@[j].2.is_none(),
+    {
+        if rows[i].0.as_str() == "processes" {
+            if let Some(values) = rows[i].2 {
+                rows.remove(i);
+                assert(original[i as int].2 == Some(values));
+                assert(rows@ =~= original.remove(i as int));
+                return Ok((Some(rows),binding_offset(true,Some(values.len()))?));
+            }
+        }
+    }
+    Ok((Some(rows),binding_offset(true,None)?))
 }
 
 pub fn binding_offset(bound: bool, count: Option<usize>) -> (offset: Result<Option<usize>, &'static str>)

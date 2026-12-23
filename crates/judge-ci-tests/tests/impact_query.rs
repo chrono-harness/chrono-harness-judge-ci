@@ -24,6 +24,14 @@ pub fn rejected_batch_does_not_displace_prior_observations(at:usize, first:u8, s
     assert(right == Some((at,second)) && left == Some((at,first)));
     assert(rows@.len() == 0);
 }
+
+pub fn tied_batches_precede_the_later_reader_suffix(a:u8,b:u8,c:u8,d:u8,e:u8) {
+    use super::policy::git_rows::{history, merge_processes};
+    let reader = vec![a,e];
+    let batches = vec![(1usize,vec![b,c]),(1usize,vec![d])];
+    let out = merge_processes(Some(reader),batches).unwrap();
+    assert(out@ =~= seq![a,b,c,d,e]) by { reveal_with_fuel(history,3); }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -92,6 +100,11 @@ mod source_observations;
 fn source_plan_errors_are_ordered_and_only_bound_batches_are_inserted() {
     use source_observations::{GitEvidence, binding};
     assert_eq!(binding(&Value::Null).unwrap(), (Value::Null, None));
+    assert_eq!(binding(&json!(["processes"])).unwrap(), (Value::Null, None));
+    assert_eq!(
+        binding(&json!({"nested":{"processes":[]}})).unwrap_err(),
+        "E_GIT_FACTS: missing caller processes"
+    );
     assert_eq!(
         binding(&json!({"processes":false})).unwrap_err(),
         "E_GIT_FACTS: missing caller processes"
@@ -141,6 +154,24 @@ fn source_plan_errors_are_ordered_and_only_bound_batches_are_inserted() {
     let mut failed = GitEvidence::default();
     failed.opening = prefix.clone();
     assert_eq!(failed.finish(Value::Null), prefix);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn empty_history_has_a_bound_zero_offset_and_keeps_the_following_reader_rows() {
+    use source_observations::{GitEvidence, binding};
+    let (bound, offset) = binding(&json!({"processes":[]})).unwrap();
+    assert_eq!((bound.clone(), offset), (json!({}), Some(0)));
+    let mut evidence = GitEvidence::default();
+    for rows in [json!([]), json!(["first", "second"]), json!([])] {
+        evidence
+            .record(&bound, offset, json!({"processes":rows}))
+            .unwrap();
+    }
+    assert_eq!(
+        evidence.finish(json!({"processes":["tail"]})),
+        json!({"processes":["first","second","tail"]})
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
