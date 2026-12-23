@@ -41,19 +41,19 @@ impl Storage {
         })
         .map(Self)
     }
-    // verus-boundary e8ba8111fe3c989df717c399d41a7d012b9c84c3a2ef5561571b0bab86e48ae6 Acquire a retained session and apply close_result to callback and process close results.
+    // verus-boundary c909e4e87c0c89f47c2b7f07e98e8e7eafeea65b91ecd33ddfdd6fb086a298b8 Supply the live handle and native close to use_and_close, then format any ordered errors.
     pub fn with<T>(
         root: &Path,
-        use_storage: impl FnOnce() -> Result<T, String>,
+        use_storage: impl FnOnce(&Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let storage = Self::open(root)?;
-        let result = use_storage();
-        close_result(result, storage.close()).map_err(|failure| match failure {
-            CloseFailure::Both(error, close) => {
-                format!("{error}; closing retained originals: {close}")
-            }
-            CloseFailure::Single(error) => error,
-        })
+        use_and_close(Self::open(root)?, use_storage, Self::close).map_err(
+            |failure| match failure {
+                CloseFailure::Both(error, close) => {
+                    format!("{error}; closing retained originals: {close}")
+                }
+                CloseFailure::Single(error) => error,
+            },
+        )
     }
     // verus-boundary 749f1e0fcd21979d9c5688c4076a2d7bca86b80c76bb9b12154606b0b5e3499c Pass Rc ownership to close_last and close the Unix session on the exclusive handle.
     pub fn close(self) -> Result<(), String> {
@@ -233,12 +233,29 @@ pub fn descriptor_offset(before: usize, after: usize, n: usize, full: bool, offs
 
 pub enum CloseFailure<E> { Single(E), Both(E,E) }
 
-pub fn close_result<T,E>(work: Result<T,E>, close: Result<(),E>) -> (result: Result<T,CloseFailure<E>>)
-    ensures result == match (work,close) {
+/// Borrow this handle for the work and consume it on either outcome.
+pub fn use_and_close<S,T,E,W:FnOnce(&S)->Result<T,E>,C:FnOnce(S)->Result<(),E>>(
+    session:S, work:W, close:C,
+) -> (out:Result<T,CloseFailure<E>>)
+    requires work.requires((&session,)), close.requires((session,)),
+    ensures exists|r:Result<T,E>, c:Result<(),E>|
+        #[trigger] work.ensures((&session,),r) && #[trigger] close.ensures((session,),c)
+        && out == closed_result(r,c),
+{
+    let result = work(&session);
+    close_result(result, close(session))
+}
+
+pub open spec fn closed_result<T,E>(work:Result<T,E>, close:Result<(),E>) -> Result<T,CloseFailure<E>> {
+    match (work,close) {
         (Err(first),Err(last)) => Err(CloseFailure::Both(first,last)),
         (Err(error),_) | (_,Err(error)) => Err(CloseFailure::Single(error)),
         (Ok(value),Ok(())) => Ok(value),
-    },
+    }
+}
+
+pub fn close_result<T,E>(work: Result<T,E>, close: Result<(),E>) -> (result: Result<T,CloseFailure<E>>)
+    ensures result == closed_result(work,close),
 {
     match (work,close) {
         (Err(first),Err(last)) => Err(CloseFailure::Both(first,last)),

@@ -1797,7 +1797,7 @@ fn expanded_receipt(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d682d1968fe5f15395b6a63c7694128c3ba60b978c5e6dc8b7fe06d03bd94285 Run the collector with a live retained storage session, propagating close failures.
+// verus-boundary 2024d6bf0c15528e70c9372e403b318c706b0705fcdca694c72a32e0ba6c5f58 Run the collector with a live retained storage session, propagating close failures.
 pub(super) fn collect(
     req: &Request,
     reader: &Reader,
@@ -1809,7 +1809,7 @@ pub(super) fn collect(
     declarations: &Value,
     environment_policy: &Value,
 ) -> Result<Response, String> {
-    crate::storage::Storage::with(&req.host_root, || {
+    crate::storage::Storage::with(&req.host_root, |_| {
         collect_checked(
             req,
             reader,

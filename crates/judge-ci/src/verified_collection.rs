@@ -183,7 +183,7 @@ pub mod original_ack {
 pub mod session_result;
 #[cfg(not(verus_keep_ghost))]
 pub mod session_result {
-    pub use crate::runtime_session::{finish_reply, one_reply};
+    pub use crate::runtime_session::{finish_reply, one_reply, session_exit};
 }
 #[cfg(verus_keep_ghost)]
 #[path = "storage.rs"]
@@ -192,7 +192,7 @@ pub mod retained_session;
 pub mod retained_session {
     pub use crate::storage::{
         CloseFailure, close_last, close_result, descriptor_batch, descriptor_carrier,
-        descriptor_header, descriptor_offset, reuse_or_open,
+        descriptor_header, descriptor_offset, reuse_or_open, use_and_close,
     };
 }
 

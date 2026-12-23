@@ -103,7 +103,9 @@ mod product_cli;
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> std::process::ExitCode {
-    if env::args_os().len() == 1 {
+    if env::args_os().len() == 1
+        || env::args_os().nth(1).as_deref() == Some("requirements-v1".as_ref())
+    {
         return product_cli::main();
     }
     mock();
@@ -185,6 +187,7 @@ fn mock() {
         "git-facts-v1" | "judge-evidence-v1" | "retained-artifacts-v1" => {
             log(operation);
             let mut checkouts = 0;
+            let mut late_exit = false;
             let mut seen = std::collections::BTreeSet::new();
             for line in input.lines() {
                 let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
@@ -199,8 +202,19 @@ fn mock() {
                 let repeated = !fixture["startup"].is_null()
                     && !seen.insert((op.to_owned(), frame.to_string()));
                 let result = session(&fixture, op, &frame, checkouts, repeated);
+                if operation == "retained-artifacts-v1" {
+                    late_exit |= matches!(
+                        (op, fault),
+                        ("resolve-original", "resolve-exit")
+                            | ("checked-path", "read-exit" | "read-both")
+                    );
+                }
                 println!("{}", json!(result));
                 io::stdout().flush().unwrap();
+            }
+            if late_exit {
+                log("storage-eof-exit-9");
+                std::process::exit(9);
             }
             if operation == "git-facts-v1" && fault == "reader-exit" {
                 std::process::exit(9);
@@ -593,8 +607,13 @@ fn session(
                 scope["unit"] == "ci"
                     || (!f["runner_order"].is_null() && scope["unit"] == "runner")
             );
-            assert!(q["transport"].is_null());
+            assert_eq!(q["transport"], f["transport"]);
             Value::Null
+        }
+        "resolve-original" if !f["transport"].is_null() => {
+            assert_eq!(q["transport"], f["transport"]);
+            assert_eq!(q["original"]["path"], ".chrono-harness/state/ci");
+            json!(".chrono-harness/state/download/ci")
         }
         "resolve-original" => {
             assert!(q["transport"].is_null());
@@ -663,6 +682,9 @@ fn session(
         }
         "scoped-descriptors" => json!(0),
         "retain-read" => Value::Null,
+        "checked-path" if matches!(fault.as_str(), Some("read-error" | "read-both")) => {
+            return Err("retained path refused".into());
+        }
         "checked-path"
             if fault == "missing" && q["path"].as_str().unwrap().contains("/git-facts-") =>
         {
