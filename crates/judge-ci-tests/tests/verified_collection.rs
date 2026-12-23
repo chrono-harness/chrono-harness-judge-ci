@@ -2231,6 +2231,36 @@ fn exit_status_survives_diagnostic_delivery(code: u8, sink_accepts: bool) {
     assert(selected == code && rejected == 2);
 }
 
+#[cfg(verus_keep_ghost)]
+fn logger_cannot_replace_the_judgment_or_earlier_transport_error(code:u8, actual:Option<i32>) {
+    use policy::diagnostic_status::logged_exit;
+    let mismatch = |expected:u8| -> (e:u8)
+        requires expected == code,
+        ensures e == code,
+    { expected };
+    let completed = logged_exit(Ok(code),actual,mismatch);
+    assert(completed == if actual == Some(code as i32) { Ok(code) } else { Err(code) });
+    let failed = logged_exit(Err(42u8),actual,mismatch);
+    assert(failed == Err(42u8));
+}
+
+#[cfg(verus_keep_ghost)]
+fn version_never_reads_and_query_keeps_the_sentinel(detailed:bool) {
+    use policy::cli::{run_command,Command};
+    let display = |_:u8,cmd:Command| -> (reply:Result<(),String>)
+        requires cmd is Version,
+        ensures reply == Ok(()),
+    { Ok(()) };
+    let read = |_:u8,cmd:Command,bound:u64| -> (out:(&'static str,Result<u8,String>))
+        requires cmd == Command::Requirements(detailed), bound == 1048577,
+        ensures out.1 == Ok(7u8),
+    { ("query",Ok(7)) };
+    let version = run_command(Command::Version,0u8,display,read);
+    assert(version.1 == Ok(0));
+    let result = run_command(Command::Requirements(detailed),1u8,display,read);
+    assert(result.1 == Ok(7));
+}
+
 
 #[cfg(verus_keep_ghost)]
 fn exact_timeout_edges() {
@@ -3090,7 +3120,15 @@ fn cli_routes_requests_and_reports_flush_failures_after_a_failed_verdict() {
         assert!(bytes.is_empty());
         assert!(error.starts_with("E_REQUIREMENTS: "), "{error}");
     }
-    let excess = vec![0; 1048577];
+    // A truncated read would admit this valid JSON prefix and ignore the extra byte.
+    let mut excess = request.clone();
+    excess.resize(1048576, b' ');
+    assert_eq!(run(&[], &excess).0, 1);
+    excess.push(b'x');
+    assert_eq!(
+        run(&[], &excess),
+        (2, vec![], "E_REQUEST: request too large\n".into())
+    );
     assert_eq!(
         run(&["requirements-v1"], &excess).2,
         "E_REQUIREMENTS: request too large\n"
@@ -3258,6 +3296,20 @@ fn diagnostics_preserve_request_status_with_open_and_closed_writers() {
     }
 
     let mut bytes = Vec::new();
+    struct NoRead;
+    impl io::Read for NoRead {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("display command read stdin")
+        }
+    }
+    for flag in ["--help", "--version"] {
+        let mut errors = Vec::new();
+        assert_eq!(
+            cli::run(&[flag.into()], NoRead, || Closed, || &mut errors),
+            2
+        );
+        assert!(errors.starts_with(b"E_OUTPUT: "));
+    }
     for code in ["E_REQUEST", "E_REQUIREMENTS"] {
         bytes.clear();
         assert_eq!(

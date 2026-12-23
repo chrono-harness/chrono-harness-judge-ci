@@ -286,22 +286,16 @@ where
 
 /// Forward lifecycle and trace events to the diagnostics executable selected by the host.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d4162008e8393d677507cdc7f9c19dd104bbbab11abd42d28faa21db934123ac Resolve the working directory, run the native CLI logger and print its transport error.
+// verus-boundary e0d2fa43c647affa6e4485494029378f641d41e6d773656414d486e442aff0b3 Supply native logging metadata and descriptor presence to launch_cli and report the original error through finish.
 pub fn cli(run: impl FnOnce() -> u8) -> u8 {
-    // verus-boundary a1c258723a21ef98fb9b95a4afed092c9beb1a0a1b75ac973802fe812a3e8977 Use logging_enabled and local_program, admit a complete JSON reply through cli_ready, forward events through after_success and check terminal_matches.
-    fn logged(root: &Path, run: impl FnOnce() -> u8) -> Result<u8, String> {
-        let config = std::fs::symlink_metadata(root.join(".chrono-harness/logging.json"))
-            .map(|_| ())
-            .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e));
-        if !logging_enabled(config).map_err(|e| e.to_string())? {
-            return Ok(run());
-        }
+    // verus-boundary 039a02f3703f010f943987ead0dba74e6a9f4877ac33438126435fcabd3f24eb Bind the selected transport and local_program, admit cli_ready and relay through after_success before checking the joined child with logged_exit.
+    fn logged(root: &Path, inherited: bool, run: impl FnOnce() -> u8) -> Result<u8, String> {
         let local = root.join(".chrono-harness/bin/chrono-diagnostics");
         let program = crate::observed::local_program(local.is_file(), local, || {
             crate::files::resolve_program(root, "chrono-diagnostics", None)
         })?;
         let operation = std::env::args_os().nth(1).unwrap_or_default();
-        let mut command = if std::env::var_os("CHRONO_PROCESS_FDS").is_some() {
+        let mut command = if inherited {
             crate::storage::command(&crate::observed::installed(root)?, &program)?
         } else {
             std::process::Command::new(program)
@@ -363,23 +357,27 @@ pub fn cli(run: impl FnOnce() -> u8) -> u8 {
                 Ok(code)
             }));
         let status = child.wait().map_err(|e| e.to_string())?;
-        let code = result
+        let reply = result
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            .map_err(|e| e.to_string())?;
-        if !terminal_matches(Some(i32::from(code)), status.code(), 0) {
-            return Err(format!(
-                "diagnostics returned {status} for judge exit {code}"
-            ));
-        }
-        Ok(code)
-    }
-    std::env::current_dir()
-        .map_err(|e| e.to_string())
-        .and_then(|root| logged(&root, run))
-        .unwrap_or_else(|e| {
-            eprintln!("chrono-diagnostics: {e}");
-            2
+            .map_err(|e| e.to_string());
+        logged_exit(reply, status.code(), |code| {
+            format!("diagnostics returned {status} for judge exit {code}")
         })
+    }
+    let result = std::env::current_dir()
+        .map_err(|e| e.to_string())
+        .and_then(|root| {
+            let config = std::fs::symlink_metadata(root.join(".chrono-harness/logging.json"))
+                .map(|_| ())
+                .map_err(|e| (e.kind() == io::ErrorKind::NotFound, e.to_string()));
+            let inherited = std::env::var_os("CHRONO_PROCESS_FDS").is_some();
+            launch_cli(config, inherited, run, |carrier, work| {
+                logged(&root, carrier, work)
+            })
+        });
+    finish(result, |error| {
+        writeln!(io::stderr().lock(), "chrono-diagnostics: {error}").is_ok()
+    })
 }
 
 /// Preserve native stderr write errors from the configured diagnostic sink.
@@ -432,6 +430,54 @@ pub fn logging_enabled<E>(config:Result<(),(bool,E)>) -> (out:Result<bool,E>)
     match config {
         Ok(()) => Ok(true),
         Err((missing,e)) => if missing { Ok(false) } else { Err(e) },
+    }
+}
+
+/// Only a missing config bypasses the diagnostics process.
+pub(crate) fn launch_cli<E,R:FnOnce()->u8,L:FnOnce(bool,R)->Result<u8,E>>(
+    config:Result<(),(bool,E)>, inherited:bool, run:R, logged:L,
+) -> (out:Result<u8,E>)
+    requires config is Ok ==> logged.requires((inherited,run)),
+        config matches Err((true,_)) ==> run.requires(()),
+    ensures match config {
+        Ok(()) => logged.ensures((inherited,run),out),
+        Err((true,_)) => out matches Ok(code) && run.ensures((),code),
+        Err((false,error)) => out == Err(error),
+    },
+{
+    if logging_enabled(config)? { logged(inherited,run) } else { Ok(run()) }
+}
+
+/// A transport error takes precedence over the logger's exit status.
+pub(crate) fn logged_exit<E,F:FnOnce(u8)->E>(reply:Result<u8,E>, actual:Option<i32>, mismatch:F)
+    -> (out:Result<u8,E>)
+    requires forall|code:u8| reply == Ok(code) && actual != Some(code as i32) ==>
+        mismatch.requires((code,)),
+    ensures match reply {
+        Err(e) => out == Err(e),
+        Ok(code) => if actual == Some(code as i32) { out == Ok(code) }
+            else { out matches Err(e) && mismatch.ensures((code,),e) },
+    },
+{
+    let code = reply?;
+    if terminal_matches(Some(code as i32),actual,0) { Ok(code) } else { Err(mismatch(code)) }
+}
+
+/// Failed delivery of a diagnostic must not change the exit status.
+pub fn finish<E, F>(result: Result<u8, E>, diagnostic: F) -> (exit: u8)
+    where F: FnOnce(E) -> bool,
+    requires result is Err ==> diagnostic.requires((result.unwrap_err(),)),
+    ensures
+        exit == match result { Ok(status) => status, Err(_) => 2u8 },
+        result is Err ==> exists|written: bool|
+            #[trigger] diagnostic.ensures((result.unwrap_err(),), written),
+{
+    match result {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = diagnostic(error);
+            2
+        }
     }
 }
 

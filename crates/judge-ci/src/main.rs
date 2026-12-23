@@ -1,6 +1,11 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+pub use super::diagnostic_status::finish;
+#[cfg(not(verus_keep_ghost))]
+pub use chrono_judge_ci::verified_collection::diagnostic_status::finish;
+
+#[cfg(verus_keep_ghost)]
 use super::result_types::Status;
 #[cfg(not(verus_keep_ghost))]
 use chrono_judge_ci::verified_collection::result_types::Status;
@@ -78,20 +83,25 @@ pub fn dispatch<W,Q:FnOnce(W,Vec<u8>,bool)->Result<(),String>,
     }
 }
 
-pub fn finish<E, F>(result: Result<u8, E>, diagnostic: F) -> (exit: u8)
-    where F: FnOnce(E) -> bool,
-    requires result is Err ==> diagnostic.requires((result.unwrap_err(),)),
-    ensures
-        exit == match result { Ok(status) => status, Err(_) => 2u8 },
-        result is Err ==> exists|written: bool|
-            #[trigger] diagnostic.ensures((result.unwrap_err(),), written),
+/// Only judgment and query commands read stdin, with a sentinel byte to detect excess input.
+pub fn run_command<W,D:FnOnce(W,Command)->Result<(),String>,
+    R:FnOnce(W,Command,u64)->(&'static str,Result<u8,String>)>(
+    mode:Command, output:W, display:D, request:R,
+) -> (out:(&'static str,Result<u8,String>))
+    requires
+        (mode is Judge || mode is Requirements) ==> request.requires((output,mode,1048577u64)),
+        !(mode is Judge || mode is Requirements) ==> display.requires((output,mode)),
+    ensures if mode is Judge || mode is Requirements {
+        request.ensures((output,mode,1048577u64),out)
+    } else {
+        out.0 == "E_OUTPUT" && exists|reply:Result<(),String>|
+            #[trigger] display.ensures((output,mode),reply) &&
+            out.1 == match reply { Ok(()) => Ok(0u8), Err(e) => Err(e) }
+    },
 {
-    match result {
-        Ok(status) => status,
-        Err(error) => {
-            let _ = diagnostic(error);
-            2
-        }
+    match mode {
+        Command::Requirements(_) | Command::Judge => request(output,mode,1024 * 1024 + 1),
+        _ => ("E_OUTPUT",match display(output,mode) { Ok(()) => Ok(0), Err(e) => Err(e) }),
     }
 }
 }
@@ -126,65 +136,70 @@ pub fn help_text(mode: &Command) -> Option<&'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dd65fa6568bc7a5859746857dbf0a5210d52cd12173154eed53106535f5b2879 Supply native streams to dispatch and query_payload, flush the response and route failures through finish.
+// verus-boundary 90c58e7a8ca4fd35217346272cfcbe30a79e4b48ce4596cc84fb4b1082f6c78f Bind run_command to native display and bounded request streams, then dispatch and finish the selected request.
 pub(crate) fn run<W: Write, E: Write>(
     args: &[std::ffi::OsString],
     input: impl Read,
     output: impl FnOnce() -> W,
     errors: impl FnOnce() -> E,
 ) -> u8 {
-    let mode = invocation(args);
-    if let Some(text) = help_text(&mode) {
-        return finish(output().write_all(text.as_bytes()).map(|_| 0), |error| {
-            write_diagnostic(&mut errors(), "E_OUTPUT", &error.to_string())
-        });
-    }
-    if matches!(mode, Command::Version) {
-        return finish(
-            writeln!(output(), "chrono-judge-ci {}", env!("CARGO_PKG_VERSION")).map(|_| 0),
-            |error| write_diagnostic(&mut errors(), "E_OUTPUT", &error.to_string()),
-        );
-    }
-    let mut bytes = Vec::new();
-    let input = input
-        .take(1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())
-        .and_then(|_| request_bytes(bytes).map_err(str::to_owned));
-    let mut output = std::io::BufWriter::new(output());
-    let (code, result) = dispatch(
-        mode,
-        input,
-        &mut output,
-        |output, bytes, detailed| {
-            let root = std::env::current_dir().map_err(|e| e.to_string())?;
-            let response = chrono_judge_ci::requirements::query(&root, &bytes)?;
-            let response = query_payload(detailed, response, |mut response| {
-                chrono_judge_ci::originals::compact_requirements(&mut response)?;
-                Ok::<_, String>(response)
-            })?;
-            write_response(output, &response)
+    let (code, result) = run_command(
+        invocation(args),
+        output,
+        |output, mode| {
+            match help_text(&mode) {
+                Some(text) => output().write_all(text.as_bytes()),
+                None => writeln!(output(), "chrono-judge-ci {}", env!("CARGO_PKG_VERSION")),
+            }
+            .map_err(|e| e.to_string())
         },
-        |output, bytes| {
-            let request = chrono_judge_ci::codec::decode::<chrono_judge_ci::wire::Request>(&bytes)?;
-            let response = chrono_judge_ci::judge(&request);
-            let exit = response_exit(response.status);
-            let bytes = chrono_judge_ci::originals::encode_response(
-                &request,
-                response,
-                chrono_judge_ci::originals::retain_git_facts,
-            )?;
-            output
-                .write_all(&bytes)
-                .and_then(|()| output.flush())
-                .map_err(|e| e.to_string())?;
-            Ok(exit)
+        |output, mode, limit| {
+            let mut bytes = Vec::new();
+            let input = input
+                .take(limit)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|_| request_bytes(bytes).map_err(str::to_owned));
+            let mut output = std::io::BufWriter::new(output());
+            let (code, result) = dispatch(
+                mode,
+                input,
+                &mut output,
+                |output, bytes, detailed| {
+                    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+                    let response = chrono_judge_ci::requirements::query(&root, &bytes)?;
+                    let response = query_payload(detailed, response, |mut response| {
+                        chrono_judge_ci::originals::compact_requirements(&mut response)?;
+                        Ok::<_, String>(response)
+                    })?;
+                    write_response(output, &response)
+                },
+                |output, bytes| {
+                    let request =
+                        chrono_judge_ci::codec::decode::<chrono_judge_ci::wire::Request>(&bytes)?;
+                    let response = chrono_judge_ci::judge(&request);
+                    let exit = response_exit(response.status);
+                    let bytes = chrono_judge_ci::originals::encode_response(
+                        &request,
+                        response,
+                        chrono_judge_ci::originals::retain_git_facts,
+                    )?;
+                    output
+                        .write_all(&bytes)
+                        .and_then(|()| output.flush())
+                        .map_err(|e| e.to_string())?;
+                    Ok(exit)
+                },
+            );
+            (
+                code,
+                result.inspect_err(|e| {
+                    tracing::error!(event_id="cli.diagnostic", message=%format!("{code}: {e}"));
+                }),
+            )
         },
     );
-    finish(result, |e| {
-        tracing::error!(event_id="cli.diagnostic", message=%format!("{code}: {e}"));
-        write_diagnostic(&mut errors(), code, &e)
-    })
+    finish(result, |e| write_diagnostic(&mut errors(), code, &e))
 }
 
 #[cfg(not(verus_keep_ghost))]
