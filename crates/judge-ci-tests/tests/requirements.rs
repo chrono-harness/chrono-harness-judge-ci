@@ -641,6 +641,67 @@ fn scoped_reader_binds_each_frame_to_the_requested_endpoint_and_root() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn failed_tree_read_closes_input_before_drop_waits_for_the_child() {
+    use scheduling_git::{Connection, Reader};
+    use std::{
+        cell::{Cell, RefCell},
+        io::{self, BufReader, Write},
+    };
+
+    struct Pipe<'a>(&'a Cell<bool>, &'a mut Vec<u8>);
+    impl Write for Pipe<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.1.write(bytes)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for Pipe<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let closed = Cell::new(false);
+    let waits = Cell::new(0);
+    let mut sent = Vec::new();
+    let root = Path::new("host");
+    let error = {
+        let reader = Reader {
+            root: root.into(),
+            base: Some("same".into()),
+            candidate: "same".into(),
+            connection: Some(RefCell::new(Connection {
+                child: (&closed, &waits),
+                wait: |(closed, waits)| {
+                    assert!(closed.get());
+                    waits.set(waits.get() + 1);
+                    Err(io::Error::other("wait failed"))
+                },
+                input: Some(Pipe(&closed, &mut sent)),
+                output: BufReader::new(&b"{\"Err\":\"tree unavailable\"}\n"[..]),
+            })),
+        };
+        assert_eq!(
+            reader.tree(root, "other").err().unwrap(),
+            "E_GIT_FACTS: unexpected commit"
+        );
+        let error = reader.tree(root, "same").err().unwrap();
+        assert!(!closed.get());
+        assert_eq!(waits.get(), 0);
+        error
+    };
+    assert_eq!(error, "tree unavailable");
+    assert_eq!(waits.get(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&sent).unwrap(),
+        serde_json::json!({"op":"tree-entries","endpoint":"candidate","retain_output_modes":true})
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn reader_finish_prioritizes_wait_and_trailing_bytes_over_observation_errors() {
     use scheduling_git::{Connection, Reader, collected_inputs, reader_program};
     use std::{
@@ -917,6 +978,227 @@ fn inventory_resolves_only_the_selected_judge_table_and_declared_check_operation
         registered_check_nodes(&snapshot).unwrap_err(),
         "missing registered judge document: mac-judges.json"
     );
+    snapshot.values.insert(
+        "mac-judges.json".into(),
+        json!({"judges":[{"id":"b"},{"id":"a"},{"id":"b"}]}),
+    );
+    snapshot.values.get_mut("mac.json").unwrap()["canonical_check"]["inputs"]["local"]["operation"] =
+        json!(false);
+    assert_eq!(
+        registered_check_nodes(&snapshot).unwrap(),
+        [
+            "judge:b",
+            "judge:a",
+            "judge:b",
+            "operation:validate.delta",
+            "operation:prepare.ci"
+        ]
+    );
+    for (table, expected) in [
+        (
+            json!({"judges":[{"id":"b"},{}]}),
+            "registered judge ID missing",
+        ),
+        (json!({"judges":null}), "judge bindings missing"),
+    ] {
+        snapshot.values.insert("mac-judges.json".into(), table);
+        assert_eq!(registered_check_nodes(&snapshot).unwrap_err(), expected);
+    }
+    snapshot.values.insert("mac.json".into(), json!({}));
+    assert_eq!(
+        registered_check_nodes(&snapshot).unwrap_err(),
+        "missing judge registry path"
+    );
+    snapshot.values.remove("mac.json");
+    assert_eq!(
+        registered_check_nodes(&snapshot).unwrap_err(),
+        "missing effective registration config"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn route_projection_preserves_lookup_errors_and_only_appends_generated_rows() {
+    use scheduling_git::{Snapshot, route_documents};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    let tree = BTreeMap::from([
+        ("b".into(), ("100644".into(), "one".into())),
+        ("z".into(), ("100755".into(), "two".into())),
+        ("link".into(), ("120000".into(), "link".into())),
+    ]);
+    let source = json!({"effective_path":"cfg", "values":{
+        "cfg":{"registries":{"filemap":"map","projects":"projects"}},
+        "map":{"reserved_files":[{}],"files":[{"path":"declared"}]},
+        "filemap.shard.json":{"files":[{"path":"shard"}]}
+    }});
+    let snapshot = |doc: &Value| serde_json::from_value::<Snapshot>(doc.clone()).unwrap();
+    let mut missing = source.clone();
+    missing["values"]["cfg"]["registries"] = json!({});
+    let unchanged = route_documents(snapshot(&missing), None, |_, _| panic!("no tree")).unwrap();
+    assert_eq!(unchanged, snapshot(&missing).values);
+    for (refs, expected) in [
+        (json!({}), "missing registered FILEMAP path"),
+        (json!({"filemap":"map"}), "missing registered projects path"),
+    ] {
+        missing["values"]["cfg"]["registries"] = refs;
+        let error = route_documents(snapshot(&missing), Some(&tree), |_, _| {
+            panic!("invalid paths")
+        })
+        .unwrap_err();
+        assert_eq!(error, expected);
+    }
+    let mut plain = source.clone();
+    plain["values"]["map"] = json!({"files":[]});
+    let result = route_documents(snapshot(&plain), Some(&tree), |op, input| {
+        assert_eq!(op, "filemap-view-v1");
+        assert!(input.get("tree").is_none());
+        Ok(serde_json::from_value(json!({"filemap":{},"projects":{}})).unwrap())
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        "missing projected FILEMAP reservations"
+    );
+
+    let view = json!({
+        "filemap":{"files":[{"path":"z"},{"path":"declared"},{"path":"shard"},{},
+            {"path":"b"},{"path":"z","repeat":true}]},
+        "projects":{},
+        "file_origins":{
+            "b":{"path":"map","pointer":"/reserved_files/0"},
+            "z":{"path":"map","pointer":"/reserved_files/0"},
+            "shard":{"path":"filemap.shard.json","pointer":"/files/0"},
+            "declared":{"path":"map","pointer":"/reserved_files_extra/0"}
+        }
+    });
+    let project = |doc: &Value, v: &Value| {
+        route_documents(snapshot(doc), Some(&tree), |op, input| {
+            assert_eq!(op, "filemap-tree-view-v1");
+            assert_eq!(input["path"], "map");
+            assert_eq!(input["projects_path"], "projects");
+            assert_eq!(
+                input["tree"],
+                json!({"b":"100644","z":"100755","link":"120000"})
+            );
+            assert_eq!(input["documents"], doc["values"]);
+            Ok(serde_json::from_value(v.clone()).unwrap())
+        })
+    };
+    let result = project(&source, &view).unwrap();
+    assert_eq!(
+        result["map"],
+        json!({"files":[{"path":"declared"},{"path":"z"},{"path":"b"},{"path":"z","repeat":true}]})
+    );
+    assert_eq!(
+        result["filemap.shard.json"],
+        source["values"]["filemap.shard.json"]
+    );
+
+    let mut bad = view.clone();
+    bad["filemap"] = json!({"reserved_files":[]});
+    bad["file_origins"] = Value::Null;
+    assert_eq!(
+        project(&source, &bad).unwrap_err(),
+        "E_FILEMAP_RESERVATION: tree view did not consume reserved_files"
+    );
+    bad["filemap"] = json!({});
+    assert_eq!(
+        project(&source, &bad).unwrap_err(),
+        "E_FILEMAP_RESERVATION: missing file origins"
+    );
+    bad["file_origins"] = view["file_origins"].clone();
+    let mut no_files = source.clone();
+    no_files["values"]["map"]["files"] = Value::Null;
+    assert_eq!(
+        project(&no_files, &bad).unwrap_err(),
+        "E_FILEMAP_RESERVATION: missing root files"
+    );
+    assert_eq!(
+        project(&source, &bad).unwrap_err(),
+        "E_FILEMAP_RESERVATION: missing projected files"
+    );
+    bad["file_origins"]["z"]["path"] = json!("other");
+    for pointer in [
+        "/reserved_files/1",
+        "/reserved_files/0/x",
+        "/reserved_files/",
+    ] {
+        bad["file_origins"]["b"]["pointer"] = json!(pointer);
+        assert_eq!(
+            project(&no_files, &bad).unwrap_err(),
+            "E_FILEMAP_RESERVATION: invalid reservation origin for b"
+        );
+    }
+    bad["file_origins"]["b"]["pointer"] = json!("/reserved_files/0");
+    assert_eq!(
+        project(&source, &bad).unwrap_err(),
+        "E_FILEMAP_RESERVATION: invalid reservation origin for z"
+    );
+    for name in ["link", "absent"] {
+        let mut rejected = view.clone();
+        rejected["file_origins"][name] = json!({"path":"map","pointer":"/reserved_files/0"});
+        assert_eq!(
+            project(&source, &rejected).unwrap_err(),
+            format!("E_FILEMAP_RESERVATION: invalid reservation origin for {name}")
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn reservation_conflicts_scan_base_then_candidate_in_path_order() {
+    use scheduling_git::{FilemapReservations, InventoryTree, project_filemap};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    let base = InventoryTree::from([
+        ("m".into(), ("100644".into(), "old".into())),
+        ("z".into(), ("100644".into(), "last".into())),
+    ]);
+    let mut candidate = base.clone();
+    candidate.insert("a".into(), ("100644".into(), "new".into()));
+    candidate.get_mut("m").unwrap().1 = "changed".into();
+    candidate.remove("z");
+    let reserve = |tree: &InventoryTree, selector: &str| {
+        let docs = BTreeMap::from([(
+            "map".into(),
+            json!({"files":[],"reserved_files":[selector]}),
+        )]);
+        project_filemap("map", "pr", None, &docs, tree, |_, _| {
+            let origins = tree
+                .keys()
+                .map(|name| {
+                    (
+                        name.clone(),
+                        json!({"path":"map","pointer":"/reserved_files/0"}),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            Ok(serde_json::from_value(
+                json!({"filemap":{"files":[]},"file_origins":origins,"projects":{}}),
+            )
+            .unwrap())
+        })
+        .unwrap()
+        .1
+        .unwrap()
+    };
+    let old = reserve(&base, "first");
+    let check = |t: &InventoryTree| {
+        let new = reserve(t, "second");
+        FilemapReservations::check_delta(Some(&old), Some(&new), &base, t)
+    };
+    let expect = |name| {
+        format!(
+            "E_FILEMAP_RESERVATION: changed reserved path {name} requires unchanged base declarations"
+        )
+    };
+    assert_eq!(check(&candidate).unwrap_err(), expect("m"));
+    candidate.insert("m".into(), base["m"].clone());
+    assert_eq!(check(&candidate).unwrap_err(), expect("z"));
+    candidate.insert("z".into(), base["z"].clone());
+    assert_eq!(check(&candidate).unwrap_err(), expect("a"));
+    check(&base).unwrap();
 }
 
 #[cfg(not(verus_keep_ghost))]
