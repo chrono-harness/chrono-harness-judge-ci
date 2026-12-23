@@ -1745,6 +1745,7 @@ mod scoped_chain {
         ChangedTools,
         MovedReport,
         ToolsAndEnvironment,
+        TwoBoundTools,
         ActionArgs,
         Collection,
         AdoptAssignments,
@@ -1801,6 +1802,7 @@ mod scoped_chain {
             ChangedTools
                 | MovedReport
                 | ToolsAndEnvironment
+                | TwoBoundTools
                 | Blocked
                 | ScheduleError
                 | WrongRetirement
@@ -1899,7 +1901,7 @@ mod scoped_chain {
                 .unwrap()
                 .push(json!("test:old"));
         }
-        if matches!(case, Environment | ToolsAndEnvironment) {
+        if matches!(case, Environment | ToolsAndEnvironment | TwoBoundTools) {
             old_profile["policy"]["environment"]["A"] = json!("previous");
         }
         if local {
@@ -2057,6 +2059,9 @@ mod scoped_chain {
         if transition {
             old_map["execution_plans"]["test:old"] = plan("old");
             old_map["execution_scheduling"] = json!({"max_running":1,"resources":[],"claims":{}});
+            if case == TwoBoundTools {
+                old_map["execution_plans"]["test:old"]["operations"] = json!(["old", "docs"]);
+            }
         }
         let mut config = json!({"schema_version":5,"registries":{"filemap":MAP,"judges":"judges"},
             "tools":[{"id":"chrono-judge-registration","program":"./registration"},
@@ -2074,6 +2079,9 @@ mod scoped_chain {
         let mut old_config = config.clone();
         if transition {
             old_config["tools"][4]["program"] = json!("fmt-old");
+            if case == TwoBoundTools {
+                old_config["tools"][5]["program"] = json!("previous-docs");
+            }
         } else if case == DuplicateTool {
             old_config["tools"][5]["id"] = json!("fmt");
         }
@@ -2266,7 +2274,7 @@ mod scoped_chain {
         let selected = if first
             || matches!(
                 case,
-                Environment | ToolsAndEnvironment | Inherited | MovedReport
+                Environment | ToolsAndEnvironment | TwoBoundTools | Inherited | MovedReport
             ) {
             vec![TEST, "test:stable", "test:tool"]
         } else if transition || matches!(case, MovedAction | MultipleActions) {
@@ -2445,7 +2453,11 @@ mod scoped_chain {
                         Value::Null
                     }
                     "scheduling-tests-v1" => {
-                        assert_eq!(input[0]["operations"]["test:old"], json!(["old"]));
+                        if case == TwoBoundTools {
+                            assert_eq!(input[0]["operations"]["test:old"], json!(["old", "docs"]));
+                        } else {
+                            assert_eq!(input[0]["operations"]["test:old"], json!(["old"]));
+                        }
                         assert!(input[1]["operations"].get("test:old").is_none());
                         assert_eq!(input[0]["scheduling"]["max_running"], 1);
                         assert!(input[1]["scheduling"].is_null());
@@ -2862,6 +2874,39 @@ mod scoped_chain {
                 member
             ])
         );
+        assert_eq!(reasons.as_object().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn retired_test_keeps_both_bound_tools_and_its_prior_reasons() {
+        let result = run(Case::TwoBoundTools).unwrap();
+        assert_eq!(result.removed["test:old"].as_deref(), Some(TEST));
+        assert_eq!(
+            json!(result.global_selected),
+            json!([TEST, "test:stable", "test:tool"])
+        );
+        let reasons = &result.selection_explanation["extra_selections"];
+        assert_eq!(
+            reasons["test:old"],
+            json!([
+                "changed binding",
+                "changed bound tool: fmt",
+                "changed bound tool: text",
+                "changed environment",
+                "changed execution scheduling declaration",
+                "changed test action binding",
+                "changed unit assignment: ci"
+            ])
+        );
+        assert_eq!(
+            reasons["test:stable"],
+            json!(["changed bound tool: text", "changed environment"])
+        );
+        assert_eq!(
+            reasons["test:tool"],
+            json!(["changed bound tool: fmt", "changed environment"])
+        );
+        assert_eq!(reasons[TEST], json!(["changed environment"]));
         assert_eq!(reasons.as_object().unwrap().len(), 4);
     }
 
