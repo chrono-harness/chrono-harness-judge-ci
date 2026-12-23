@@ -387,7 +387,13 @@ fn mock() {
                 log("storage-eof-exit-9");
                 std::process::exit(9);
             }
-            if operation == "git-facts-v1" && fault == "reader-exit" {
+            if operation == "git-facts-v1" && fault.starts_with("coordinates-") {
+                log("coordinates-eof");
+                if fault == "coordinates-trailing" {
+                    println!("unexpected");
+                }
+            }
+            if operation == "git-facts-v1" && matches!(fault, "reader-exit" | "coordinates-exit") {
                 std::process::exit(9);
             }
         }
@@ -599,6 +605,12 @@ fn session(
             assert_eq!(&q["candidate"], head);
             if op == "prepared-collection" {
                 assert_eq!(q["context"], "ctx");
+                if fault
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("coordinates-"))
+                {
+                    return Ok(json!({"config":config,"request":{}}));
+                }
                 let runner = root
                     .join(".chrono-harness/bin/chrono-harness")
                     .canonicalize()
@@ -606,9 +618,21 @@ fn session(
                 let sha = chrono_judge_ci::verified_collection::file_counts::file_identity(&runner)
                     .unwrap()
                     .0;
-                json!({"config":config,"request":{"request_id":"full","config_path":"config","scope":q["scope"],
+                let mut header = json!({"config":config,"request":{"request_id":"full","config_path":"config","scope":q["scope"],
                     "base":{"commit":base,"root":root},"candidate":{"commit":head,"root":root},
-                    "runner":{"path":runner,"sha256":sha}}})
+                    "runner":{"path":runner,"sha256":sha}}});
+                match fault.as_str() {
+                    Some("runner-missing") => header["config"]["runner"] = Value::Null,
+                    Some("runner-relative") => {
+                        header["config"]["runner"]["path"] = json!("../runner")
+                    }
+                    Some("runner-moved") => header["request"]["runner"]["path"] = json!("other"),
+                    Some("runner-changed") => {
+                        header["request"]["runner"]["sha256"] = json!("changed")
+                    }
+                    _ => {}
+                }
+                header
             } else {
                 json!({"bound":true})
             }
@@ -738,6 +762,12 @@ fn session(
             f["after_clean"].clone()
         }
         "observation" => f["facts"].clone(),
+        "validate-request" if fault == "runner-refused" => {
+            assert_eq!(q["request"]["request_id"], "full");
+            assert_eq!(q["request"]["base"]["commit"], *base);
+            assert_eq!(q["request"]["candidate"]["commit"], *head);
+            return Err("collection validation refused".into());
+        }
         "checkout-index-issue" | "validate-request" => Value::Null,
         "required-units" | "unit-tests" => {
             assert_eq!(&q["units"], &config["execution_units"]["units"]);

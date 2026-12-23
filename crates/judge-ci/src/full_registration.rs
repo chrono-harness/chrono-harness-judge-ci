@@ -219,6 +219,23 @@ pub fn collection_runner_binding<F: FnOnce() -> Result<String, String>>(
     }
 }
 
+/// Only the bound runner can validate this exact collection request.
+pub(crate) fn validate_collection_request<'a,T,V:FnOnce(&'a T)->Result<(),String>>(
+    bound: Result<bool,String>, request: &'a T, validate: V,
+) -> (out: Result<(),String>)
+    requires bound == Ok(true) ==> validate.requires((request,)),
+    ensures match bound {
+        Err(e) => out == Err(e),
+        Ok(false) => out matches Err(e) && e@ == "E_EXECUTABLE_BINDING: registered collection runner differs"@,
+        Ok(true) => validate.ensures((request,),out),
+    },
+{
+    if !bound? {
+        return Err("E_EXECUTABLE_BINDING: registered collection runner differs".to_string());
+    }
+    validate(request)
+}
+
 pub fn collection_scope(kind: Option<&str>) -> (allowed: bool)
     ensures allowed == match kind { Some(kind) => kind@ == "collect"@, None => false },
 {

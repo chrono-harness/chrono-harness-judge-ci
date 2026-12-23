@@ -2276,6 +2276,39 @@ fn endpoint_and_failure_precedence() {
 }
 
 #[cfg(verus_keep_ghost)]
+fn collection_validation_requires_the_bound_request(id:u8, error:String, reply:Result<(),String>) {
+    use policy::registration_reply::validate_collection_request;
+    let mismatch = validate_collection_request(Ok(false),&id,
+        |_:&u8| -> Result<(),String> requires false { Ok(()) });
+    assert(mismatch matches Err(e) && e@ == "E_EXECUTABLE_BINDING: registered collection runner differs"@);
+    let unavailable = validate_collection_request(Err(error.clone()),&id,
+        |_:&u8| -> Result<(),String> requires false { Ok(()) });
+    assert(unavailable == Err::<(),String>(error));
+    let accepted = validate_collection_request(Ok(true),&id,
+        |request:&u8| -> (r:Result<(),String>) requires *request == id, ensures r == reply, { reply });
+    assert(accepted == reply);
+}
+
+#[cfg(verus_keep_ghost)]
+fn git_collection_closes_the_same_reader_even_on_decode_error(
+    id:u8, decoded:Result<u8,u8>, status:Result<(),u8>,
+) {
+    use policy::{retained_session::session_outcomes,git_terminal::closed_observation};
+    let collect = |reader:&u8| -> (r:Result<u8,u8>)
+        requires *reader == id,
+        ensures r == decoded,
+    { decoded };
+    let close = |reader:u8| -> (r:Result<(),u8>)
+        requires reader == id,
+        ensures r == status,
+    { status };
+    let (work,closed) = session_outcomes(id,collect,close);
+    let reply = closed_observation(work,closed);
+    assert(work == decoded && closed == status);
+    assert(reply == match status { Err(e) => Err(e), Ok(()) => decoded });
+}
+
+#[cfg(verus_keep_ghost)]
 fn independent_read_and_exit_keep_both_failures(id:u8, reply:Result<u8,u8>, waited:Result<(bool,u8),u8>) {
     use policy::{retained_session::{use_and_close,CloseFailure}, session_result::session_exit};
     let reason = |status:u8| -> (e:u8)

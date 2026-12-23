@@ -1518,7 +1518,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c1003e3fcc97a233ee33d3e05b03abccccdb8e7c7d96aa19eda234e087f64397 Bind the runner on disk, request the registered selection and send reader close status and the collection result to closed_observation.
+// verus-boundary 3878bd85ada55cb475e530ea0b1a41566aeb19f00f605aef42c9240aa99399ba Give session_outcomes the reader before decoding coordinates. Validate the bound runner and selection and send both results to closed_observation.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1537,10 +1537,11 @@ fn full_collection_at(
         HOST.spawn_git,
         HOST.wait_git,
     )?;
-    let original = header["request"].take();
-    let req = full_registration::Coordinates::deserialize(&original).map_err(|e| e.to_string())?;
-    let cfg = header["config"].take();
-    let result = (|| {
+    let collect = |reader: &Reader| {
+        let original = header["request"].take();
+        let req =
+            full_registration::Coordinates::deserialize(&original).map_err(|e| e.to_string())?;
+        let cfg = header["config"].take();
         let declared = cfg["runner"]["path"]
             .as_str()
             .ok_or("registered runner path")?;
@@ -1553,24 +1554,24 @@ fn full_collection_at(
             crate::files::no_symlink_parents(root, parent)?;
         }
         let runner = fs::canonicalize(root.join(declared)).map_err(|e| e.to_string())?;
-        if !full_registration::collection_runner_binding(
+        let bound = full_registration::collection_runner_binding(
             runner == Path::new(&req.runner.path),
             &req.runner.sha256,
             || crate::files::file_identity(&runner).map(|(sha256, _)| sha256),
-        )? {
-            return Err("E_EXECUTABLE_BINDING: registered collection runner differs".into());
-        }
-        crate::runtime_session::Session::query::<()>(
-            root,
-            "judge-evidence-v1",
-            object!({"operation":"validate-request","request":original}),
-        )?;
+        );
+        full_registration::validate_collection_request(bound, &original, |request| {
+            crate::runtime_session::Session::query(
+                root,
+                "judge-evidence-v1",
+                object!({"operation":"validate-request","request":request}),
+            )
+        })?;
         let query = Query::full(root, &cfg)?;
         let mut evidence = source_observations::GitEvidence::default();
         let (plans, migration) = full_registration::collection(
             &req,
             &original,
-            &reader,
+            reader,
             &query,
             &mut evidence,
             originals,
@@ -1619,8 +1620,9 @@ fn full_collection_at(
         Ok(
             object!({"required_units":units::required(root, &units, &selected)?,"global_selected":selected,"git_facts":git_facts,"filemap_git_facts":impact.git_facts}),
         )
-    })();
-    scheduling_git::closed_observation(result, reader.close())
+    };
+    let (result, closed) = storage::session_outcomes(reader, collect, Reader::close);
+    scheduling_git::closed_observation(result, closed)
 }
 /// Full scheduling reads complete trees and registry/semantic blobs, never exports host sources,
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
