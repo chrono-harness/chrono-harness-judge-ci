@@ -2730,26 +2730,67 @@ mod publication {
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply["global_selected"], json!(["test:app"]));
         assert_eq!(reply["required_units"], json!(["ci"]));
-        let ordered: Vec<_> = calls
+        let stages = [
+            "ci-transition-v1",
+            "endpoint-tests",
+            "global-selection",
+            "full-execution-units",
+            "full-operations-v1",
+            "required-units",
+            "source-plan-v1",
+        ];
+        assert_eq!(reply["changed_paths"], json!(["src.rs"]));
+        assert_eq!(reply["filemap_git_facts"], json!({"filemap":true}));
+        assert_eq!(
+            reply["input_scope"],
+            "git-and-declarations; final-effective-input-admission-required"
+        );
+        let visited: Vec<_> = calls
             .iter()
             .map(String::as_str)
-            .filter(|op| {
-                matches!(
-                    *op,
-                    "endpoint-tests" | "full-operations-v1" | "required-units" | "source-plan-v1"
-                )
-            })
+            .filter(|s| stages.contains(s))
             .collect();
-        assert_eq!(
-            ordered,
-            [
-                "endpoint-tests",
-                "full-operations-v1",
-                "required-units",
-                "source-plan-v1"
-            ]
-        );
+        assert_eq!(visited, stages);
         f.data["facts"]["environment"]["inherited"] = json!({});
+        for (fault, through, error) in [
+            (
+                "ci-transition-v1",
+                1,
+                "chrono-judge-registration ci-transition-v1 exited 17: schedule refused",
+            ),
+            (
+                "schedule-blocked",
+                2,
+                r#"blocked full scheduling obligations: [{"code":"X","level":"error","message":"blocked","delta_refs":[],"causes":[]}]"#,
+            ),
+            (
+                "global-selection",
+                3,
+                "chrono-judge-routes global-selection exited 17: schedule refused",
+            ),
+            ("no-registration", 4, "full scheduling units missing"),
+            (
+                "source-plan-v1",
+                7,
+                "chrono-judge-routes source-plan-v1 exited 17: schedule refused",
+            ),
+            ("schedule-no-paths", 7, "missing FILEMAP scheduling paths"),
+        ] {
+            let (out, calls) = f.launch(&["requirements-v1"], &bytes, false, fault);
+            assert_eq!(out.status.code(), Some(2), "{fault} {out:?} {calls:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                format!("E_REQUIREMENTS: {error}\n"),
+                "{fault} {calls:?}"
+            );
+            let visited: Vec<_> = calls
+                .iter()
+                .map(String::as_str)
+                .filter(|s| stages.contains(s))
+                .collect();
+            assert_eq!(visited, &stages[..through], "{fault} {calls:?}");
+        }
         let reject = |f: &Fixture, input: &[u8], fault: &str, expected: &str, lookups: usize| {
             let (out, calls) = f.launch(&["requirements-v1"], input, false, fault);
             assert_eq!(out.status.code(), Some(2), "{out:?} {calls:?}");

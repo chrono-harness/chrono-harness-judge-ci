@@ -443,6 +443,11 @@ fn mock() {
             };
             assert!(data.len() as u64 <= command["output_limit_bytes"].as_u64().unwrap());
             let (exit, stderr) = match (op, fault) {
+                ("ci-transition-v1" | "global-selection" | "source-plan-v1", target)
+                    if op == target =>
+                {
+                    (17, b"schedule refused\n".to_vec())
+                }
                 ("configuration-edges-v1", "configuration-error") => {
                     (7, b"edge expansion refused\n".to_vec())
                 }
@@ -957,6 +962,12 @@ fn session(
 #[cfg(not(verus_keep_ghost))]
 fn observe(f: &Value, op: &str, q: &Value) -> Value {
     let docs = &f["documents"];
+    if op == "endpoint-tests" && f["fault"] == "remove-path" {
+        assert_eq!(
+            q,
+            &json!({"config":"profile","base":f["base"],"candidate":f["head"],"scheduling":true})
+        );
+    }
     if matches!(op, "ci-transition-v1" | "source-plan-v1") {
         if let Some(expected) = f.get("expected_git") {
             assert_eq!(&q["git"], expected, "{op}");
@@ -1128,6 +1139,15 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 &f["ready_facts"]
             };
             json!({"request_id":"full","commits":[f["base"],f["head"]],"outcome":outcome,"git_facts":facts})
+        }
+        "endpoint-tests" if f["fault"] == "schedule-blocked" => {
+            json!({"tests":selected,"retired_tests":[],"reached":[],
+                "findings":[{"code":"X","level":"error","message":"blocked","delta_refs":[],"causes":[]}],
+                "git_facts":{"filemap":true}})
+        }
+        "endpoint-tests" if f["fault"] == "schedule-no-paths" => {
+            json!({"tests":selected,"retired_tests":[],"reached":["file:src.rs"],
+                "findings":[],"git_facts":{"filemap":true}})
         }
         "endpoint-tests" | "collection-tests-v1" => {
             json!({"tests":selected,"retired_tests":[],"reached":["file:src.rs"],

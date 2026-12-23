@@ -1624,7 +1624,7 @@ fn full_collection_at(
 /// captures SDK inputs, or launches a historical decoder. Unsupported historical registries fail.
 /// External effective-input changes remain the final full collection owner's obligation.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 6ca21d703686e70a469aa76bad14fda42b87129e258cd5025d296182c722ea81 Fetch the two Git registries and assemble registration, FILEMAP and routes replies using TransitionReply::checked and source_plan.
+// verus-boundary d95a837967c0e8ac0457f29ef7a2291411c2ca9a05e21c0c0be02c35773bdb55 Bind both Git snapshots and concrete registration, FILEMAP and route requests to scheduling_inputs and scheduling_result, then serialize paths and observations.
 pub fn full_scheduling_requirements(
     root: &Path,
     profile: &str,
@@ -1647,69 +1647,94 @@ pub fn full_scheduling_requirements(
             "git":git,"mode":"full-schedule","retired":[]}),
     )?;
     let mut evidence = source_observations::GitEvidence::default();
-    let plans = reply
+    let transition = reply
         .checked(&mut evidence, base, candidate, &binding, offset)
         .map_err(|error| {
             format!("full scheduling requires directly readable historical registries: {error}")
-        })?;
-    let old = &plans.previous;
-    let current = &plans.candidate;
-    let impact: impact_query::Obligations = Query::full(root, &current.config)?
-        .with_git_environment(&facts)?
-        .read(
-            "chrono-judge-filemap",
-            "endpoint-tests",
-            &object!({"config":profile,"base":base,"candidate":candidate,"scheduling":true}),
+        });
+    let ready = full_registration::scheduling_inputs(
+        transition,
+        |plans| {
+            let impact: impact_query::Obligations = Query::full(root, &plans.candidate.config)?
+                .with_git_environment(&facts)?
+                .read(
+                    "chrono-judge-filemap",
+                    "endpoint-tests",
+                    &object!({"config":profile,"base":base,"candidate":candidate,"scheduling":true}),
+                )?;
+            impact.require_valid("blocked full scheduling obligations")?;
+            Ok(impact)
+        },
+        |impact| {
+            // Authenticate unmodified documents first. Only Routes consumes the projections.
+            let (previous, candidate_documents) = scheduling_git::both_endpoints(
+                (inputs.previous, inputs.previous_tree.as_ref()),
+                (inputs.candidate, inputs.candidate_tree.as_ref()),
+                |_, (snapshot, tree)| {
+                    scheduling_git::route_documents(snapshot, tree, |operation, input| {
+                        query.read("chrono-judge-registration", operation, input)
+                    })
+                },
+            )?;
+            query.read(
+                "chrono-judge-routes",
+                "global-selection",
+                &object!({
+                    "config":profile,"base":previous,"candidate":candidate_documents,
+                    "tests":impact.tests,"retired_tests":impact.retired_tests
+                }),
+            )
+        },
+        |plans| {
+            crate::runtime_session::Session::query(
+                root,
+                "judge-evidence-v1",
+                object!({"operation":"full-execution-units","profile":plans.candidate.config}),
+            )
+        },
+    )?;
+    let (selected, routes, changed_paths, filemap_git_facts) =
+        full_registration::scheduling_result(
+            ready,
+            |plans, selected, block| {
+                route_query::full_operations(
+                    root,
+                    &query,
+                    &plans.candidate.filemap,
+                    &plans.candidate.projects,
+                    &plans.test_operations,
+                    selected,
+                    Some(block),
+                )
+            },
+            |plans, impact, routes| {
+                let (before, after) = SourceEndpoint::registered(
+                    root,
+                    (base, &plans.previous),
+                    (candidate, &plans.candidate),
+                    runtime_session::Session::query,
+                )?;
+                route_query::source_plan(
+                    &query,
+                    "chrono-judge-routes",
+                    profile,
+                    None,
+                    Some(before),
+                    after,
+                    &impact.reached,
+                    &routes.methods,
+                    &routes.operations,
+                    &facts,
+                    &mut evidence,
+                )
+            },
+            |impact| (impact.changed_paths, impact.git_facts),
         )?;
-    impact.require_valid("blocked full scheduling obligations")?;
-    // Routes asks the registration judge for retirement decisions using documents alone.
-    // Keep the original snapshots for transition authentication, then materialize each route view.
-    let project =
-        |operation: &str, input: &Value| query.read("chrono-judge-registration", operation, input);
-    let previous =
-        scheduling_git::route_documents(inputs.previous, inputs.previous_tree.as_ref(), project)?;
-    let candidate_documents =
-        scheduling_git::route_documents(inputs.candidate, inputs.candidate_tree.as_ref(), project)?;
-    let selected = query.read("chrono-judge-routes", "global-selection", &object!({
-        "config":profile,"base":previous,"candidate":candidate_documents,"tests":impact.tests,"retired_tests":impact.retired_tests
-    }))?;
-    let block: Option<Value> = crate::runtime_session::Session::query(
-        root,
-        "judge-evidence-v1",
-        object!({"operation":"full-execution-units","profile":current.config}),
-    )?;
-    let block = block.ok_or("full scheduling units missing")?;
-    let routes = route_query::full_operations(
-        root,
-        &query,
-        &current.filemap,
-        &current.projects,
-        &plans.test_operations,
-        &selected,
-        Some(&block),
-    )?;
-    let (before, after) = SourceEndpoint::registered(
-        root,
-        (base, old),
-        (candidate, current),
-        runtime_session::Session::query,
-    )?;
-    route_query::source_plan(
-        &query,
-        "chrono-judge-routes",
-        profile,
-        None,
-        Some(before),
-        after,
-        &impact.reached,
-        &routes.methods,
-        &routes.operations,
-        &facts,
-        &mut evidence,
-    )?;
     let git_facts = evidence.finish(facts);
     Ok(
-        object!({"required_units":routes.required_units,"global_selected":selected,"changed_paths":impact.changed_paths.ok_or("missing FILEMAP scheduling paths")?,"git_facts":git_facts,"filemap_git_facts":impact.git_facts,"input_scope":"git-and-declarations; final-effective-input-admission-required"}),
+        object!({"required_units":routes.required_units,"global_selected":selected,
+        "changed_paths":changed_paths,"git_facts":git_facts,"filemap_git_facts":filemap_git_facts,
+        "input_scope":"git-and-declarations; final-effective-input-admission-required"}),
     )
 }
 
