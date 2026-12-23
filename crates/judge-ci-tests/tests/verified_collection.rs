@@ -13,6 +13,170 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+type TestNames=std::collections::BTreeSet<String>;
+type TestPlans=std::collections::BTreeMap<String,u8>;
+
+/// A failed consumption check must keep its own diagnostic even when
+/// Projects would also reject the affected owners.
+fn consumption_refusal_precedes_projects(error:String,affected:&TestNames)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::register_selection;
+    let initial=register_selection(Some(2),affected,TestNames::new(),Err(error.clone()),
+        |_:&TestNames| -> Result<(),String> requires false, {Ok(())},
+        |s:TestNames| -> Result<(TestNames,u8),String> requires false, {Ok((s,0))});
+    assert(initial matches Err(e) && e==error);
+}
+
+/// A v2 pair refusal suppresses registration, method assembly and both routes.
+fn owner_refusal_precedes_registration(error:String,affected:&TestNames)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::{register_selection,route_registered};
+    let initial=register_selection(Some(2),affected,TestNames::new(),Ok(TestNames::new()),
+        |a:&TestNames| -> (r:Result<(),String>) requires a==affected,
+            ensures r==Err::<(),String>(error), {Err(error.clone())},
+        |s:TestNames| -> Result<(TestNames,u8),String> requires false, {Ok((s,0))});
+    assert(initial==Err::<(TestNames,u8),String>(error));
+    let out=route_registered(initial,&TestPlans::new(),affected,
+        || -> u8 requires false, {0},
+        |_:&TestNames,_:&TestPlans,_:&u8| -> Result<u8,String> requires false, {Ok(0)},
+        |_:&TestNames,_:&u8,_:u8| -> Result<(),String> requires false, {Ok(())});
+    assert(out matches Err(e) && e==error);
+}
+
+/// Overlapping causes are a set union. A v1 registry sees the new evidence
+/// even though it never calls Projects, and its error survives unchanged.
+fn evidence_joins_the_graph_before_registration(a:String,b:String,c:String,error:String)
+    requires a@!=b@,a@!=c@,b@!=c@,vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::register_selection;
+    let mut graph=TestNames::new();
+    graph.insert(a.clone());
+    graph.insert(c.clone());
+    let mut additions=TestNames::new();
+    additions.insert(a.clone());
+    additions.insert(b.clone());
+    assert(graph.deep_view().union(additions.deep_view()) =~= set![a@,b@,c@]);
+    let out=register_selection(Some(1),&TestNames::new(),graph,Ok(additions),
+        |_:&TestNames| -> Result<(),String> requires false, {Ok(())},
+        |s:TestNames| -> (r:Result<(TestNames,u8),String>)
+            requires s.deep_view()==set![a@,b@,c@],
+            ensures r==Err::<(TestNames,u8),String>(error), {Err(error.clone())});
+    assert(out matches Err(e) && e==error);
+}
+
+proof fn empty_has_no_gaps(tests:&TestNames,plans:&TestPlans,blocked:Seq<Seq<char>>)
+    requires tests.len()==0,policy::judge_request::selection_gaps(tests,plans,blocked),
+    ensures blocked.len()==0,
+{
+    use policy::judge_request::plan_exists;
+    let keys=choose|keys:Seq<&String>| keys.len()==tests.len() && keys.unref().to_set()==tests@ &&
+        #[trigger] vstd::std_specs::btree::increasing_seq(keys) &&
+        blocked==keys.filter(|t:&String| !plan_exists(plans,t))
+            .map_values(|t:&String| "affected binding removed: "@ + t@);
+    assert(keys =~= Seq::empty());
+    reveal_with_fuel(Seq::filter,2);
+}
+
+/// Even an empty graph must be ordered. On refusal no source call is allowed.
+fn empty_selection_still_orders(affected:&TestNames,error:String)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::route_registered;
+    let plans=TestPlans::new();
+    let empty=TestNames::new();
+    assert(empty.len()==0);
+    let out=route_registered(Ok((empty,1u8)),&plans,affected,
+        || -> (m:u8) ensures m==7, {7},
+        |s:&TestNames,p:&TestPlans,m:&u8| -> (r:Result<u8,String>)
+            requires s.len()==0,p==&plans,*m==7,
+            ensures r==Err::<u8,String>(error), {Err(error.clone())},
+        |_:&TestNames,_:&u8,_:u8| -> Result<(),String> requires false, {Ok(())});
+    proof { if out.is_ok() { empty_has_no_gaps(&empty,&plans,out.unwrap().2.deep_view()); } }
+    assert(out matches Err(e) && e==error);
+}
+
+fn source_uses_the_ordered_reply_and_the_affected_owners(affected:&TestNames,error:String,accept:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::route_registered;
+    let plans=TestPlans::new();
+    let empty=TestNames::new();
+    assert(empty.len()==0);
+    let out=route_registered(Ok((empty,1u8)),&plans,affected,
+        || -> (m:u8) ensures m==7, {7},
+        |s:&TestNames,p:&TestPlans,m:&u8| -> (r:Result<u8,String>)
+            requires s.len()==0,p==&plans,*m==7,
+            ensures r==Ok::<u8,String>(9), {Ok(9)},
+        |a:&TestNames,m:&u8,v:u8| -> (r:Result<(),String>)
+            requires a==affected,*m==7,v==9,
+            ensures if accept {r==Ok::<(),String>(())} else {r==Err::<(),String>(error)},
+        {if accept {Ok(())} else {Err(error.clone())}});
+    proof { if out.is_ok() { empty_has_no_gaps(&empty,&plans,out.unwrap().2.deep_view()); } }
+    assert(if accept {out matches Ok((s,1,b,7)) && s.len()==0 && b.len()==0}
+        else {out matches Err(e) && e==error});
+}
+
+proof fn one_missing_test(tests:&TestNames,plans:&TestPlans,name:String,blocked:Seq<Seq<char>>)
+    requires tests.len()==1,tests@.contains(name),plans@.dom()==Set::<String>::empty(),
+        policy::judge_request::selection_gaps(tests,plans,blocked),
+    ensures blocked.len()==1,blocked==seq!["affected binding removed: "@ + name@],
+{
+    use policy::judge_request::plan_exists;
+    let keys=choose|keys:Seq<&String>| keys.len()==tests.len() && keys.unref().to_set()==tests@ &&
+        #[trigger] vstd::std_specs::btree::increasing_seq(keys) &&
+        blocked==keys.filter(|t:&String| !plan_exists(plans,t))
+            .map_values(|t:&String| "affected binding removed: "@ + t@);
+    let j=choose|j:int| 0<=j<keys.len() && keys.unref()[j]==name;
+    assert(*keys[0]==name);
+    assert(keys =~= Seq::empty().push(&name));
+    assert(!plan_exists(plans,&name));
+    Seq::empty().lemma_filter_push(&name,|t:&String| !plan_exists(plans,t));
+    reveal_with_fuel(Seq::filter,2);
+    assert(blocked =~= seq!["affected binding removed: "@ + name@]);
+}
+
+/// The registration result replaces the selected test. Missing the new
+/// plan reports the replacement name and makes both route calls unreachable.
+fn missing_replacement_blocks_both_routes(old:String,new:String)
+    requires old@!=new@,vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::{register_selection,route_registered};
+    let affected=TestNames::new();
+    let mut additions=TestNames::new();
+    additions.insert(old.clone());
+    let plans=TestPlans::new();
+    let graph=TestNames::new();
+    assert(graph.deep_view().union(additions.deep_view()) =~= set![old@]);
+    let registration=register_selection(Some(2),&affected,graph,Ok(additions),
+        |a:&TestNames| -> (r:Result<(),String>) requires a==&affected,
+            ensures r==Ok::<(),String>(()), {Ok(())},
+        |s:TestNames| -> (r:Result<(TestNames,u8),String>)
+            requires s.deep_view()==set![old@],
+            ensures r matches Ok((next,3)) && next.len()==1 && next@.contains(new) &&
+                vstd::std_specs::btree::btree_set_inv(&next),
+        {let mut next=TestNames::new(); next.insert(new.clone()); Ok((next,3))});
+    assert(registration.is_ok());
+    let ghost tests=registration.unwrap().0;
+    assert(tests.len()==1 && tests@.contains(new));
+    assert(plans@.dom() =~= Set::<String>::empty());
+    proof {
+        if policy::judge_request::selection_gaps(&tests,&plans,Seq::empty()) {
+            one_missing_test(&tests,&plans,new,Seq::empty());
+        }
+    }
+    assert(!policy::judge_request::selection_gaps(&tests,&plans,Seq::empty()));
+    let out=route_registered(registration,&plans,&affected,
+        || -> (m:u8) ensures m==7, {7},
+        |_:&TestNames,_:&TestPlans,_:&u8| -> Result<u8,String> requires false, {Ok(0)},
+        |_:&TestNames,_:&u8,_:u8| -> Result<(),String> requires false, {Ok(())});
+    assert(out.is_ok());
+    proof { one_missing_test(&tests,&plans,new,out.unwrap().2.deep_view()); }
+    assert(out matches Ok((s,3,b,7)) && s==tests &&
+        b.deep_view()==seq!["affected binding removed: "@ + new@]);
+}
+
 /// Distinct entry keys and two owners expose a carried first key,
 /// a truncated tail or any substitution of method fields.
 fn each_action_has_one_independent_route(
