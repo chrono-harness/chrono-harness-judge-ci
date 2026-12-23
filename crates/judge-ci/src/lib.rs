@@ -2131,7 +2131,7 @@ fn repaired_inventory(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7cd21d273757ceb16c500405b40ec57f9d34a36085d7908f155700ddf0fde2e1 Bind each output and publish_rows in provider order with retained and compact storage callbacks selected by publish_receipt.
+// verus-boundary a7d425f9e78fd8a64da96325146cb2628b385414cecd3f6d58d9133a73823ef4 Supply project lists and storage callbacks to publish_batches. Bind actual outputs in publish_rows and serialize the receipt selected by publish_receipt.
 fn replay_outputs(
     req: &Request,
     reader: &Reader,
@@ -2145,17 +2145,6 @@ fn replay_outputs(
 ) -> Result<(), String> {
     let binding =
         source_binding::Binding::prepare(reader, &req.host_root, &plan.operations, &new.filemap)?;
-    let compact = if compact_receipts(retained_results, || {
-        outcome
-            .executed
-            .iter()
-            .chain(&outcome.blocked)
-            .any(|row| row.receipt.is_some())
-    }) {
-        Some(crate::storage::Storage::open(&req.host_root)?)
-    } else {
-        None
-    };
     let report_limit = p.collection_limits.clone().unwrap_or_default().report_bytes;
     let replay = |result: &project_execution::Operation| {
         let row = verified_collection::operation_result_with_sources(
@@ -2174,36 +2163,43 @@ fn replay_outputs(
             binding.requires_compiler_output(&result.operation),
         )
     };
-    let publish = |result: &project_execution::Operation| {
-        publish_receipt(
-            result.receipt.as_ref(),
-            retained_results,
-            |receipt| {
-                let original = project_execution::retained_result(
-                    &req.host_root,
-                    result,
-                    receipt,
-                    report_limit,
-                )?;
-                Ok(object!({"operation":result.operation,"result_original":original}))
-            },
-            |receipt| {
-                let mut original = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
-                original["process"] = compact
-                    .as_ref()
-                    .ok_or("missing original process session")?
-                    .call(object!({"operation":"compact-process","process":original["process"]}))?;
-                Ok(object!({"operation":result.operation,"receipt":original}))
-            },
-        )
-    };
-    publish_rows(&outcome.executed, results, executed, replay, publish)?;
-    publish_rows(&outcome.blocked, results, executed, replay, publish)?;
-    if let Some(storage) = compact {
-        storage.close()?;
-    }
-
-    Ok(())
+    publish_batches(
+        &outcome.executed,
+        &outcome.blocked,
+        retained_results,
+        (results, executed),
+        |row| row.receipt.is_some(),
+        || crate::storage::Storage::open(&req.host_root),
+        |(results, executed), rows, retained, compact| {
+            let publish = |result: &project_execution::Operation| {
+                publish_receipt(
+                    result.receipt.as_ref(),
+                    retained,
+                    |receipt| {
+                        let original = project_execution::retained_result(
+                            &req.host_root,
+                            result,
+                            receipt,
+                            report_limit,
+                        )?;
+                        Ok(object!({"operation":result.operation,"result_original":original}))
+                    },
+                    |receipt| {
+                        let mut original =
+                            serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+                        original["process"] = compact
+                            .as_ref()
+                            .ok_or("missing original process session")?
+                            .call(object!({"operation":"compact-process","process":original["process"]}))?;
+                        Ok(object!({"operation":result.operation,"receipt":original}))
+                    },
+                )
+            };
+            publish_rows(rows, results, executed, &replay, publish)?;
+            Ok((results, executed))
+        },
+        crate::storage::Storage::close,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -3084,6 +3080,87 @@ pub open spec fn published_prefix<'a,T:'a,V,F:Fn(&'a T)->Option<Result<V,String>
         || (current.len() > 0 && publish.ensures((&rows[count-1],),Some(Ok(current.last())))
             && published_prefix(rows,(count-1) as nat,initial,current.drop_last(),publish))
     }
+}
+
+/// The projects reply separates executed and blocked rows. A receipt in
+/// either list needs the compact session, unless originals are retained.
+#[verifier::prophetic]
+spec fn receipt_scan<'a,T:'a,H:Fn(&'a T)->bool>(rows:Seq<T>, has:H, found:bool) -> bool {
+    if found { exists|i:int| 0 <= i < rows.len() && #[trigger] has.ensures((&rows[i],),true) }
+    else { forall|i:int| 0 <= i < rows.len() ==> #[trigger] has.ensures((&rows[i],),false) }
+}
+
+fn any_receipt<'a,T,H:Fn(&'a T)->bool>(rows:&'a [T], has:&H) -> (found:bool)
+    requires forall|i:int| 0 <= i < rows.len() ==> has.requires((&rows@[i],)),
+    ensures receipt_scan(rows@,*has,found),
+{
+    for i in 0..rows.len()
+        invariant forall|j:int| 0 <= j < rows.len() ==> has.requires((&rows@[j],)),
+            forall|j:int| 0 <= j < i ==> has.ensures((&rows@[j],),false),
+    {
+        if has(&rows[i]) { return true; }
+    }
+    false
+}
+
+#[verifier::prophetic]
+spec fn storage_choice<'a,T:'a,H:Fn(&'a T)->bool>(
+    retained:bool, first:Seq<T>, second:Seq<T>, has:H, compact:bool,
+) -> bool {
+    if retained { !compact }
+    else { receipt_scan(first,has,true) && compact ||
+        (receipt_scan(first,has,false) && receipt_scan(second,has,compact)) }
+}
+
+#[verifier::prophetic]
+spec fn batch_result<'a,T:'a,A,S,F:Fn(A,&'a [T],bool,&Option<S>)->Result<A,String>,
+    C:FnOnce(S)->Result<(),String>>(
+    first:&'a [T], second:&'a [T], retained:bool, initial:A, storage:Option<S>,
+    batch:F, close:C, out:Result<(),String>,
+) -> bool {
+    (out matches Err(e) && batch.ensures((initial,first,retained,&storage),Err(e))) ||
+    (exists|a:A| #[trigger] batch.ensures((initial,first,retained,&storage),Ok(a)) &&
+        ((out matches Err(e) && batch.ensures((a,second,retained,&storage),Err(e))) ||
+        ((exists|b:A| #[trigger] batch.ensures((a,second,retained,&storage),Ok(b))) &&
+            match storage { None => out == Ok(()), Some(session) => close.ensures((session,),out) })))
+}
+
+/// Keep the same session through both batches. Each batch receives the
+/// output buffers left by its predecessor. A write failure wins over close.
+fn publish_batches<'a,T,A,S,H:Fn(&'a T)->bool,O:FnOnce()->Result<S,String>,
+    F:Fn(A,&'a [T],bool,&Option<S>)->Result<A,String>,C:FnOnce(S)->Result<(),String>>(
+    first:&'a [T], second:&'a [T], retained:bool, initial:A, has:H, open:O, batch:F, close:C,
+) -> (out:Result<(),String>)
+    requires
+        forall|i:int| 0 <= i < first.len() ==> has.requires((&first@[i],)),
+        forall|i:int| 0 <= i < second.len() ==> has.requires((&second@[i],)),
+        open.requires(()), forall|s:S| close.requires((s,)),
+        forall|s:Option<S>| batch.requires((initial,first,retained,&s)),
+        forall|s:Option<S>,a:A| batch.ensures((initial,first,retained,&s),Ok(a))
+            ==> batch.requires((a,second,retained,&s)),
+    ensures
+        (storage_choice(retained,first@,second@,has,true) &&
+            (out matches Err(e) && open.ensures((),Err(e)))) ||
+        (exists|s:Option<S>| storage_choice(retained,first@,second@,has,s.is_some())
+            && (s matches Some(session) ==> open.ensures((),Ok(session)))
+            && #[trigger] batch_result(first,second,retained,initial,s,batch,close,out)),
+{
+    let present = || -> (found:bool)
+        ensures storage_choice(false,first@,second@,has,found),
+    {
+        any_receipt(first,&has) || any_receipt(second,&has)
+    };
+    let compact = compact_receipts(retained,present);
+    let storage = if compact { Some(open()?) } else { None };
+    let result = match batch(initial,first,retained,&storage) {
+        Err(error) => Err(error),
+        Ok(next) => match batch(next,second,retained,&storage) {
+            Err(error) => Err(error),
+            Ok(_) => match storage { Some(session) => close(session), None => Ok(()) },
+        },
+    };
+    assert(batch_result(first,second,retained,initial,storage,batch,close,result));
+    result
 }
 
 /// Append in provider order. The failing row has a result but no published receipt.

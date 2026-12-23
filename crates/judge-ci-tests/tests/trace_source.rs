@@ -282,3 +282,51 @@ fn project_diagnostics_forward_only_original_coherent_wake_notices() {
     assert_eq!(remaining, bad.as_bytes());
     assert_eq!(errors.len(), 1);
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn project_notice_distinguishes_absent_null_and_invalid_optional_fields() {
+    let mut requested = json!({
+        "schema":"chrono-maintenance-request/v1", "status":"requested","accepted":true,
+        "reason":"é".repeat(32), "responsibility":"existing-owner-state",
+        "round_completion":"not-established","disposal":"not-attempted",
+        "activation_root":null,"socket":null,"policy_sha256":"f".repeat(64)
+    });
+    let line = |value: &serde_json::Value| format!("W_MAINTENANCE_ACTIVATION: {value}\n");
+    let mut failed = requested.clone();
+    for key in ["activation_root", "socket", "policy_sha256"] {
+        failed.as_object_mut().unwrap().remove(key);
+    }
+    failed["status"] = json!("wake-failed");
+    failed["accepted"] = json!(false);
+    failed["error"] = json!("busy");
+    let good = format!("{}{}", line(&requested), line(&failed));
+    let mut bad = format!("x{}W_MAINTENANCE_ACTIVATION: []\n", line(&requested));
+    for (key, value) in [
+        ("activation_root", json!("relative")),
+        ("socket", json!("relative")),
+        ("socket", json!(false)),
+        ("policy_sha256", json!(null)),
+        ("policy_sha256", json!("F".repeat(64))),
+        ("reason", json!(format!("{}x", "é".repeat(32)))),
+        ("reason", json!("line\nbreak")),
+        ("error", json!(null)),
+    ] {
+        let mut invalid = requested.clone();
+        invalid[key] = value;
+        bad.push_str(&line(&invalid));
+    }
+    requested.as_object_mut().unwrap().remove("socket");
+    bad.push_str(&line(&requested));
+    failed["error"] = json!("");
+    bad.push_str(&line(&failed));
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    let input = format!("{bad}{good}");
+    let remaining =
+        chrono_judge_ci::receive_project_diagnostics(input.as_bytes(), &mut out, &mut errors)
+            .unwrap();
+    assert_eq!(out, good.as_bytes());
+    assert_eq!(remaining, bad.as_bytes());
+    assert!(errors.is_empty());
+}
