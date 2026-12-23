@@ -3151,13 +3151,18 @@ mod scoped_chain {
     #[test]
     fn first_registration_forwards_only_the_exact_adoption_and_actual_git_delta() {
         let i = run(Case::First).unwrap();
-        assert_eq!(i.paths.len(), 6);
-        assert!(!i.paths.contains(FILE));
         assert_eq!(
-            i.selection_explanation["registration_adoption"]["base_files"],
-            1
+            json!(i.paths),
+            json!([MAP, CONFIG, SHARD, "judges", PROFILE, PROJECTS])
         );
-        assert_eq!(i.global_selected.len(), 3);
+        assert_eq!(
+            i.selection_explanation["registration_adoption"],
+            json!({"base":"a".repeat(40),"base_files":1,"candidate_files":7})
+        );
+        assert_eq!(
+            json!(i.global_selected),
+            json!([TEST, "test:stable", "test:tool"])
+        );
     }
 
     #[test]

@@ -13,6 +13,70 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Distinguish the stored tree from a fallback and rule out every
+/// subsequent query after the first failed check.
+fn reservation_refusal_stops_before_assignment(error:String) {
+    use policy::judge_request::inventory_impact;
+    let out=inventory_impact(Some((&1u8,&2u8)),Some(&3u8),&4u8,&5u8,
+        |s:Option<&u8>,t:&u8,n:&u8| -> (r:Result<(),String>)
+            requires s==Some(&1u8),*t==2,*n==4,
+            ensures r==Err::<(),String>(error), {Err(error.clone())},
+        |_:&u8| -> Result<(),String> requires false, {Ok(())},
+        |_:Option<&u8>,_:&u8,_:&u8| -> Result<u8,String> requires false, {Ok(0)});
+    assert(out==Err::<u8,String>(error));
+}
+
+fn historical_assignment_refusal_skips_candidate_and_impact(error:String) {
+    use policy::judge_request::inventory_impact;
+    let out=inventory_impact(Some((&1u8,&2u8)),None,&4u8,&5u8,
+        |_:Option<&u8>,_:&u8,_:&u8| -> (r:Result<(),String>)
+            ensures r==Ok::<(),String>(()), {Ok(())},
+        |s:&u8| -> (r:Result<(),String>) requires *s==1,
+            ensures r==Err::<(),String>(error), {Err(error.clone())},
+        |_:Option<&u8>,_:&u8,_:&u8| -> Result<u8,String> requires false, {Ok(0)});
+    assert(out==Err::<u8,String>(error));
+}
+
+fn unregistered_tree_checks_reservations_without_assigning_a_previous_snapshot(error:String) {
+    use policy::judge_request::inventory_impact;
+    let out=inventory_impact(None,Some(&3u8),&4u8,&5u8,
+        |s:Option<&u8>,t:&u8,n:&u8| -> (r:Result<(),String>)
+            requires s.is_none(),*t==3,*n==4,
+            ensures r==Ok::<(),String>(()), {Ok(())},
+        |s:&u8| -> (r:Result<(),String>) requires *s==4,
+            ensures r==Err::<(),String>(error), {Err(error.clone())},
+        |_:Option<&u8>,_:&u8,_:&u8| -> Result<u8,String> requires false, {Ok(0)});
+    assert(out==Err::<u8,String>(error));
+}
+
+fn no_base_skips_reservations_and_keeps_impact_inputs() {
+    use policy::judge_request::inventory_impact;
+    let out=inventory_impact(None,None,&4u8,&5u8,
+        |_:Option<&u8>,_:&u8,_:&u8| -> Result<(),String> requires false, {Ok(())},
+        |s:&u8| -> (r:Result<(),String>) requires *s==4,
+            ensures r==Ok::<(),String>(()), {Ok(())},
+        |s:Option<&u8>,n:&u8,p:&u8| -> (r:Result<u8,String>)
+            requires s.is_none(),*n==4,*p==5,
+            ensures r==Ok::<u8,String>(*p), {Ok(*p)});
+    assert(out==Ok::<u8,String>(5u8));
+}
+
+fn only_adoption_replaces_paths_with_the_git_delta()
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::adoption_paths;
+    use std::collections::BTreeMap;
+    let empty=BTreeMap::<String,u8>::new();
+    assert(empty.len()==0);
+    assert forall|s:&String| !(#[trigger] policy::judge_request::gap(&empty,&empty,Some(s))) by {};
+    let normal=adoption_paths(None,&empty,&empty,7u8,
+        |_:&BTreeMap<String,u8>,_:&BTreeMap<String,u8>| -> u8 requires false, {0});
+    assert(normal matches Ok((7,None)));
+    let first=adoption_paths(Some(&empty),&empty,&empty,7u8,
+        |_:&BTreeMap<String,u8>,_:&BTreeMap<String,u8>| -> (d:u8) ensures d==9, {9});
+    assert(first matches Ok((9,Some((0,0)))));
+}
+
 /// A malformed tail must not return partial ownership or operation tables.
 /// When several rows are malformed, the first one determines the diagnostic.
 fn last_registration_is_checked(a:String,b:String,c:String,
