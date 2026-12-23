@@ -1109,6 +1109,16 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                     _ => {}
                 }
                 json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":rows})
+            } else if f["fault"] == "reused-tool" {
+                let path = env::current_dir().unwrap().join("compiler");
+                let mut observed = process(&path, "--version", &json!({"A":"local"}));
+                let text = "compiler 2.2.0\n";
+                observed["stdout"] = json!(text);
+                observed["stdout_bytes"] = json!(text.as_bytes());
+                observed["stdout_sha256"] = json!(hash(text.as_bytes()));
+                json!({"tools":docs["config"]["tools"],"reused":{"compiler":{"program":"./compiler",
+                    "path":path,"basename":"compiler","sha256":hash(&[]),"version":observed}},
+                    "conversion":{"source":"fixed","status":"retained"},"retirements":{}})
             } else {
                 json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":{}})
             };
@@ -1213,11 +1223,10 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn process(tool: &Path, arg: &str) -> Value {
+fn process(tool: &Path, arg: &str, environment: &Value) -> Value {
     let empty = hash(&[]);
-    let environment = json!({"A":"local"});
     json!({"executable":tool,"argv":[tool,arg],"cwd":env::current_dir().unwrap(),
-        "environment":environment,"environment_digest":codec::digest(&environment).unwrap(),
+        "environment":environment,"environment_digest":codec::digest(environment).unwrap(),
         "stdin_sha256":empty,"stdout_sha256":empty,"stderr_sha256":empty,
         "stdout_bytes":[],"stderr_bytes":[],"stderr":"","stdout":"","sha256":empty,"exit_code":0,
         "stdout_complete":true,"stderr_complete":true,"owned_work_joined":true})
@@ -1230,6 +1239,11 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
     let root = env::current_dir().unwrap();
     let tool = root.join("compiler");
     let fault = &f["fault"];
+    let expected_environment = if fault == "mixed-inheritance" {
+        json!({"A":"local","EMPTY":"","FIXED":"literal","Z":"last"})
+    } else {
+        json!({"A":"local"})
+    };
     match op {
         "compiler-output-v1" => {
             assert_eq!(
@@ -1276,7 +1290,19 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             if let Some(declarations) = f.get("expected_declarations") {
                 assert_eq!(&q["declarations"], declarations);
             }
-            assert_eq!(q["environment"], json!({"A":"local"}));
+            assert_eq!(q["environment"], expected_environment);
+            if fault == "reused-tool" {
+                let tools = &q["reused"];
+                assert_eq!(tools.as_object().unwrap().len(), 1);
+                assert_eq!(tools["compiler"]["program"], "./compiler");
+                assert_eq!(tools["compiler"]["path"], json!(tool));
+                assert_eq!(tools["compiler"]["sha256"], hash(&[]));
+                assert_eq!(tools["compiler"]["version"]["stdout"], "compiler 2.2.0\n");
+                assert_eq!(
+                    tools["compiler"]["version"]["environment"],
+                    expected_environment
+                );
+            }
             assert_eq!(q["binding"]["candidate"], f["head"]);
             assert_eq!(
                 q["report_path"],
@@ -1288,7 +1314,7 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                     ".chrono-harness/state/ci"
                 }
             );
-            let mut version = process(&tool, "--version");
+            let mut version = process(&tool, "--version", &expected_environment);
             let text = "compiler 2.2.0\n";
             version["stdout"] = json!(text);
             version["stdout_bytes"] = json!(text.as_bytes());
@@ -1305,7 +1331,7 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                 q["version_requirements"],
                 f["documents"]["config"]["tools"][0]["version_requirements"]
             );
-            assert_eq!(q["environment"], json!({"A":"local"}));
+            assert_eq!(q["environment"], expected_environment);
             assert_eq!(q["root"], json!(root));
             assert_eq!(q["consumers"], json!(["build", "check"]));
             let version = &q["tool"]["version"];
@@ -1329,6 +1355,14 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
         }
         "execute-plan-v1" => {
             assert_eq!(env::var("A").unwrap(), "local");
+            if fault == "mixed-inheritance" {
+                assert_eq!(env::var("EMPTY").as_deref(), Ok(""));
+                assert_eq!(env::var("Z").as_deref(), Ok("last"));
+                assert_eq!(env::var("FIXED").as_deref(), Ok("literal"));
+                for name in ["MISSING", "UNLISTED"] {
+                    assert!(env::var_os(name).is_none());
+                }
+            }
             assert_eq!(q["routes"]["timeout_seconds"], 7);
             assert_eq!(q["routes"]["output_limit_bytes"], 65536);
             assert_eq!(q["routes"]["sha256"], hash(&[]));
@@ -1350,7 +1384,7 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
                     );
                     continue;
                 }
-                let mut original = process(&tool, name);
+                let mut original = process(&tool, name, &expected_environment);
                 let status = if fault == "blocked" {
                     "failed"
                 } else {

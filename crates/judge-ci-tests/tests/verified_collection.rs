@@ -13,6 +13,25 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Empty and absent observations have different effects. A missing key
+/// between two present keys must not discard either value or the base.
+proof fn inherited_observations_keep_the_present_entries(
+    fixed:String,first:String,missing:String,last:String,empty:String,tail:String,
+)
+    requires fixed@!=first@, fixed@!=last@, fixed@!=missing@, first@!=last@,
+        first@!=missing@,last@!=missing@,empty@==""@,tail@=="tail"@,
+{
+    use policy::judge_request::inherited_map;
+    let base=Map::empty().insert(fixed@,"literal"@);
+    let keys=seq![&first,&missing,&last];
+    let values=seq![Some(empty),None,Some(tail)];
+    let out=inherited_map(base,keys,values);
+    reveal_with_fuel(inherited_map,4);
+    assert(out == base.insert(first@,""@).insert(last@,"tail"@));
+    assert(out[fixed@]=="literal"@ && out[first@]==""@ && out[last@]=="tail"@);
+    assert(!out.contains_key(missing@));
+}
+
 fn blocked_rows_bind_both_ordinals_and_causes(a:String,b:String) {
     let causes=vec![a,b];
     let rows=policy::inventory_rows(&causes,|n:usize| -> (s:String)
