@@ -16,12 +16,24 @@ verus! {
 type TestNames=std::collections::BTreeSet<String>;
 type TestPlans=std::collections::BTreeMap<String,u8>;
 
+/// A failed consumption check must keep its own diagnostic even when
+/// Projects would also reject the affected owners.
+fn consumption_refusal_precedes_projects(error:String,affected:&TestNames)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+{
+    use policy::judge_request::register_selection;
+    let initial=register_selection(Some(2),affected,TestNames::new(),Err(error.clone()),
+        |_:&TestNames| -> Result<(),String> requires false, {Ok(())},
+        |s:TestNames| -> Result<(TestNames,u8),String> requires false, {Ok((s,0))});
+    assert(initial matches Err(e) && e==error);
+}
+
 /// A v2 pair refusal suppresses registration, method assembly and both routes.
 fn owner_refusal_precedes_registration(error:String,affected:&TestNames)
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
 {
     use policy::judge_request::{register_selection,route_registered};
-    let initial=register_selection(Some(2),affected,TestNames::new(),&TestNames::new(),
+    let initial=register_selection(Some(2),affected,TestNames::new(),Ok(TestNames::new()),
         |a:&TestNames| -> (r:Result<(),String>) requires a==affected,
             ensures r==Err::<(),String>(error), {Err(error.clone())},
         |s:TestNames| -> Result<(TestNames,u8),String> requires false, {Ok((s,0))});
@@ -46,7 +58,7 @@ fn evidence_joins_the_graph_before_registration(a:String,b:String,c:String,error
     additions.insert(a.clone());
     additions.insert(b.clone());
     assert(graph.deep_view().union(additions.deep_view()) =~= set![a@,b@,c@]);
-    let out=register_selection(Some(1),&TestNames::new(),graph,&additions,
+    let out=register_selection(Some(1),&TestNames::new(),graph,Ok(additions),
         |_:&TestNames| -> Result<(),String> requires false, {Ok(())},
         |s:TestNames| -> (r:Result<(TestNames,u8),String>)
             requires s.deep_view()==set![a@,b@,c@],
@@ -137,7 +149,7 @@ fn missing_replacement_blocks_both_routes(old:String,new:String)
     let plans=TestPlans::new();
     let graph=TestNames::new();
     assert(graph.deep_view().union(additions.deep_view()) =~= set![old@]);
-    let registration=register_selection(Some(2),&affected,graph,&additions,
+    let registration=register_selection(Some(2),&affected,graph,Ok(additions),
         |a:&TestNames| -> (r:Result<(),String>) requires a==&affected,
             ensures r==Ok::<(),String>(()), {Ok(())},
         |s:TestNames| -> (r:Result<(TestNames,u8),String>)

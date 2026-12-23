@@ -2324,7 +2324,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0acfef43aea925a7f79afcf585a82f3654160d6dab640b88d1700fca13c27169 Supply snapshot and repair inputs to inventory_impact and adoption_paths. Pass consumption.required_tests to register_selection and its full result to route_registered with candidate plans, actions, affected nodes and native queries. Publish the returned global selection and diagnostics.
+// verus-boundary 7f1d1f16858d45dda155a443a6557f571d42ad7e262f89650220ee8ab9ce5d69 Supply snapshot and repair inputs to inventory_impact and adoption_paths. Project consumption success to required_tests and pass the result to register_selection and its full result to route_registered with candidate plans, actions, affected nodes and native queries. Publish the returned global selection and diagnostics.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2439,7 +2439,7 @@ fn inventory_profile<I: Write, O: Read, C>(
     }
     drop(unregistered_base);
     let registered = registered_endpoint(base, old.as_ref());
-    let consumption = consumption::check_scoped(
+    let required = consumption::check_scoped(
         &(&*reader, root.as_path()),
         registered.map(|(oid, _)| oid),
         &req.candidate,
@@ -2451,13 +2451,16 @@ fn inventory_profile<I: Write, O: Read, C>(
         &req.config_path,
         &paths,
         &affected,
-    )?;
-    selection_explanation["causal_consumption"] = object!(consumption);
+    )
+    .map(|consumption| {
+        selection_explanation["causal_consumption"] = object!(consumption);
+        consumption.required_tests
+    });
     let registration = register_selection(
         new.registry["schema_version"].as_u64(),
         &affected,
         selected,
-        &consumption.required_tests,
+        required,
         |owners| {
             project_pairs::check(
                 &new.registry,
@@ -2809,7 +2812,9 @@ use super::unit_admission::verify_in_order;
 #[cfg(verus_keep_ghost)]
 pub use super::verified_text::{artifact_match, artifact_matches};
 #[cfg(verus_keep_ghost)]
-use super::{ActionIssue, action_issue, authoritative_tool_present, contains_nul, validate_source_plan};
+use super::{
+    ActionIssue, action_issue, authoritative_tool_present, contains_nul, validate_source_plan,
+};
 #[cfg(not(verus_keep_ghost))]
 use crate::collect::verify_in_order;
 #[cfg(not(verus_keep_ghost))]
@@ -3976,24 +3981,29 @@ fn selection_keys(tests:&Selection)->(out:Vec<&String>)
     out
 }
 
-/// The closure may omit a startup obligation. Only registration can retire
-/// or replace members of the union. Projects checks the affected owners.
+/// Stop on a consumption error before checking v2 project pairs. Only
+/// registration may retire or replace tests in the graph and evidence union.
 pub(crate) fn register_selection<T,C:FnOnce(&Selection)->Result<(),String>,
     R:FnOnce(Selection)->Result<(Selection,T),String>>(
-    version:Option<u64>,affected:&Selection,mut selected:Selection,required:&Selection,
+    version:Option<u64>,affected:&Selection,mut selected:Selection,consumption:Result<Selection,String>,
     check:C,register:R)->(out:Result<(Selection,T),String>)
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
-        vstd::std_specs::btree::btree_set_inv(&selected),vstd::std_specs::btree::btree_set_inv(required),
-        version == Some(2u64) ==> check.requires((affected,)),
-        forall|s:Selection| (version != Some(2u64) || check.ensures((affected,),Ok(()))) &&
-            s.deep_view()==selected.deep_view().union(required.deep_view()) &&
+        vstd::std_specs::btree::btree_set_inv(&selected),
+        consumption matches Ok(required) ==> vstd::std_specs::btree::btree_set_inv(&required),
+        consumption.is_ok() && version == Some(2u64) ==> check.requires((affected,)),
+        forall|s:Selection| consumption.is_ok() && (version != Some(2u64) || check.ensures((affected,),Ok(()))) &&
+            s.deep_view()==selected.deep_view().union(consumption.unwrap().deep_view()) &&
             vstd::std_specs::btree::btree_set_inv(&s) ==> #[trigger] register.requires((s,)),
-    ensures (version==Some(2u64) && (out matches Err(e) && check.ensures((affected,),Err(e)))) ||
-        ((version!=Some(2u64) || check.ensures((affected,),Ok(()))) &&
-            exists|s:Selection| s.deep_view()==selected.deep_view().union(required.deep_view()) &&
-                vstd::std_specs::btree::btree_set_inv(&s) && #[trigger] register.ensures((s,),out)),
+    ensures match consumption {
+        Err(e)=>out==Err(e),
+        Ok(required)=>(version==Some(2u64) && (out matches Err(e) && check.ensures((affected,),Err(e)))) ||
+            ((version!=Some(2u64) || check.ensures((affected,),Ok(()))) &&
+                exists|s:Selection| s.deep_view()==selected.deep_view().union(required.deep_view()) &&
+                    vstd::std_specs::btree::btree_set_inv(&s) && #[trigger] register.ensures((s,),out)),
+    },
 {
-    let keys=selection_keys(required);
+    let required=consumption?;
+    let keys=selection_keys(&required);
     let ghost prior=selected.deep_view();
     include_nodes(&mut selected,&keys);
     assert forall|n:Seq<char>| #[trigger] selected.deep_view().contains(n) <==>

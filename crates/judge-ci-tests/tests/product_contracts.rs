@@ -1973,6 +1973,23 @@ mod publication {
         let units = ".chrono-harness/ci/units.json";
         let original = f.data["startup"].clone();
         f.data["startup"][shared]["schema"] = json!("unsupported");
+        // The same Projects refusal must be unreachable until consumption succeeds.
+        let (first, calls) = f.judge(&f.request, "pair-error");
+        assert_eq!(first["status"], "failed", "{calls:?} {first}");
+        assert_eq!(
+            first["results"][0]["cause"],
+            "E_CONSUMPTION: runner-startup: unsupported startup/units schema"
+        );
+        for op in [
+            "check-pairs-v1",
+            "check-invocation-v1",
+            "ci-transition-v1",
+            "scoped-operations-v1",
+            "source-plan-v1",
+            "execute-plan-v1",
+        ] {
+            assert_eq!(count(&calls, op), 0, "{calls:?}");
+        }
         f.data["startup"][shared]["directory"] = json!("wrong/");
         f.data["startup"][units]["job_gating"]["startup"]["consumers"]["unit_runner"]["output_use"] =
             json!("");
@@ -2006,6 +2023,16 @@ mod publication {
                 _ => f.data["startup"][units]["units"] = original[units]["units"].clone(),
             }
         }
+        let (second, calls) = f.judge(&f.request, "pair-error");
+        assert_eq!(second["status"], "failed", "{calls:?} {second}");
+        assert!(
+            second["results"]
+                .to_string()
+                .contains("project ownership refused")
+        );
+        assert_eq!(count(&calls, "check-pairs-v1"), 1);
+        assert_eq!(count(&calls, "ci-transition-v1"), 0);
+        assert_eq!(count(&calls, "source-plan-v1"), 0);
         let (passed, calls) = f.judge(&f.request, "");
         assert_eq!(passed["status"], "passed", "{passed}");
         assert_eq!(
