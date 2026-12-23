@@ -2066,6 +2066,58 @@ mod publication {
     }
 
     #[test]
+    fn late_errors_preserve_business_results_and_all_three_sources_in_order() {
+        let mut f = Fixture::new("late-errors");
+        let (plain, calls) = f.judge(&f.request, "");
+        assert_eq!(count(&calls, "trace-events-v1"), 0);
+        assert_eq!(plain["status"], "passed");
+        f.policy("execution_diagnostics", json!("chrono-log-stderr/v1"));
+        std::os::unix::fs::symlink(HOST, f.root.join(".chrono-harness/bin/chrono-diagnostics"))
+            .unwrap();
+        let (failed, calls) = f.judge(&f.request, "late-errors");
+        assert_eq!(count(&calls, "trace-events-v1"), 1);
+        assert_eq!(count(&calls, "trace-finished"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        assert_eq!(failed["status"], "failed", "{failed}");
+        let (last, prior) = failed["results"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(prior, plain["results"].as_array().unwrap());
+        assert_eq!(last["id"], "ci.execution-diagnostics");
+        assert_eq!(last["status"], "failed");
+        assert_eq!(
+            failed["evidence"]["executed"],
+            plain["evidence"]["executed"]
+        );
+        assert_eq!(plain["evidence"]["git_facts"], f.data["facts"]);
+        assert!(failed["evidence"].get("git_facts").is_none());
+        let errors = failed["evidence"]["diagnostic_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 4, "{errors:?}");
+        for (row, code) in errors.iter().zip([
+            "E_LOG_PROTOCOL",
+            "E_GIT_FACTS",
+            "E_PROJECT_TRACE",
+            "E_PROJECT_TRACE",
+        ]) {
+            assert_eq!(row["error"]["code"], code);
+        }
+        assert!(
+            errors[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("late diagnostic error")
+        );
+        assert_eq!(
+            errors[1]["error"]["message"],
+            "chrono-harness git-facts-v1 exit status: 9"
+        );
+        assert_eq!(errors[2]["error"]["message"], "first project error");
+        assert_eq!(
+            errors[3]["error"]["message"],
+            "unexpected project execution diagnostic: second project error"
+        );
+        f.finish();
+    }
+
+    #[test]
     fn trace_setup_blocks_execution_and_late_errors_preserve_executed_rows() {
         let mut f = Fixture::new("trace-events");
         f.policy("execution_diagnostics", json!("chrono-log-stderr/v1"));

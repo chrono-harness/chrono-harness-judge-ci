@@ -1366,7 +1366,7 @@ pub fn judge(req: &Request) -> Response {
 /// Explicit sink adoption; the sealed host profile still selects diagnostics.
 /// Child streams and verdicts do not pass through this diagnostic sink.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 943faa4d440817f11062eb2e72f648346376b9c68a7c6e60041ae097955b439e Bind the native diagnostic subscriber and Git session to evaluate, then publish inventory_failure and diagnostic_status results with the original JSON observations.
+// verus-boundary f23f89fb716c558286f825211f9142708522e82352f591b621228ee3767d0585 Connect diagnostic_program to the subscriber and encode inventory_failure, finish_reader and finish_diagnostics in the original JSON response.
 pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
     req: &Request,
     sink: W,
@@ -1378,7 +1378,10 @@ pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
     let mut project_errors = Vec::new();
     let result = Profile::load(req).and_then(|profile| {
         scope = profile.config.schema.clone();
-        if profile.policy.execution_diagnostics.is_none() {
+        let Some(program) = verified_collection::diagnostic_program(
+            profile.policy.execution_diagnostics.as_ref(),
+            profile.policy.tools.get("chrono-diagnostics"),
+        ) else {
             return evaluate(
                 req,
                 &mut reader,
@@ -1387,13 +1390,7 @@ pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
                 profile,
                 &mut project_errors,
             );
-        }
-        let program = profile
-            .policy
-            .tools
-            .get("chrono-diagnostics")
-            .cloned()
-            .unwrap_or_else(|| "chrono-diagnostics".into());
+        };
         diagnostic_session::run(
             &req.host_root,
             &program,
@@ -1443,26 +1440,25 @@ pub fn judge_with_diagnostic_sink<W: std::io::Write + Send + 'static>(
             }
         }
     };
-    let facts = match reader.finish() {
-        Ok(facts) => evidence.finish(facts),
-        Err(error) => {
-            diagnostic_errors.push(diagnostic_session::failure("E_GIT_FACTS", error));
-            evidence.opening
-        }
-    };
+    let facts = verified_collection::finish_reader(
+        evidence,
+        reader.finish(),
+        &mut diagnostic_errors,
+        source_observations::GitEvidence::finish,
+        |evidence| evidence.opening,
+        diagnostic_session::failure,
+    );
     if !facts.is_null() {
         response.evidence["git_facts"] = facts;
     }
-    diagnostic_errors.extend(
-        project_errors
-            .into_iter()
-            .map(|message| diagnostic_session::failure("E_PROJECT_TRACE", message)),
-    );
-    if let Some(status) =
-        verified_collection::diagnostic_status(&mut response.results, diagnostic_errors.len())
-    {
-        response.status = status;
-        response.evidence["diagnostic_errors"] = object!(diagnostic_errors);
+    if let Some(errors) = verified_collection::finish_diagnostics(
+        &mut response.results,
+        &mut response.status,
+        diagnostic_errors,
+        &project_errors,
+        diagnostic_session::failure,
+    ) {
+        response.evidence["diagnostic_errors"] = object!(errors);
     }
     response
 }
