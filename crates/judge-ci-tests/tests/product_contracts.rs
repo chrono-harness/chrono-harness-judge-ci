@@ -249,6 +249,13 @@ mod publication {
             if fault == "local-inherited" {
                 command.env("A", "local").env("UNLISTED", "unused");
             }
+            if fault == "mixed-inheritance" {
+                command
+                    .env("A", "local")
+                    .env("EMPTY", "")
+                    .env("Z", "last")
+                    .env("UNLISTED", "unused");
+            }
             if matches!(fault, "inherited" | "lease-both") {
                 use std::os::{fd::AsRawFd, unix::process::CommandExt};
                 let file = fs::File::open(self.root.join("profile")).unwrap();
@@ -1324,6 +1331,46 @@ mod publication {
                 assert_eq!(count(&calls, "expand-record"), 0);
             }
         }
+        f.finish();
+    }
+
+    #[test]
+    fn local_plan_keeps_all_present_inherited_values_even_across_a_gap() {
+        let mut f = Fixture::new("mixed-inheritance");
+        f.policy(
+            "tools",
+            json!({"compiler":"./compiler","audit":"./inspect"}),
+        );
+        f.policy("registration_config", Value::Null);
+        f.policy("environment", json!({"FIXED":"literal"}));
+        f.policy("inherit_environment", json!(["A", "EMPTY", "MISSING", "Z"]));
+        let (unit, calls) = f.judge(&f.request, "mixed-inheritance");
+        assert_eq!(unit["status"], "passed", "{unit} {calls:?}");
+        assert_eq!(
+            unit["evidence"]["plan"]["environment"],
+            json!({"A":"local","EMPTY":"","FIXED":"literal","Z":"last"})
+        );
+        assert_eq!(count(&calls, "ci-transition-v1"), 0);
+        assert_eq!(count(&calls, "prepare-scoped-plan-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        let (aggregate, calls) = f.collect(&unit, "mixed-inheritance");
+        assert_eq!(aggregate["status"], "passed", "{aggregate} {calls:?}");
+        assert_eq!(count(&calls, "expand-record"), 2);
+        f.finish();
+    }
+
+    #[test]
+    fn transition_forwards_the_reused_tool_and_the_conversion_evidence() {
+        let f = Fixture::new("reuse");
+        let (unit, calls) = f.judge(&f.request, "reused-tool");
+        assert_eq!(unit["status"], "passed", "{unit} {calls:?}");
+        assert_eq!(
+            unit["evidence"]["conversion"],
+            json!({"source":"fixed","status":"retained"})
+        );
+        assert_eq!(count(&calls, "ci-transition-v1"), 1);
+        assert_eq!(count(&calls, "prepare-scoped-plan-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
         f.finish();
     }
 

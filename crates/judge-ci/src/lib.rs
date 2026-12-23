@@ -2219,7 +2219,7 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ab27b72b8a0402c3dfca6e776c0fbae37a548c44ab435e17af44a9724f64d29f Supply identities to registration_route. Serialize scoped_invocation and transition_mode with the same inventory mode. Project the ordered reply through retire_tests and serialize the admitted rows.
+// verus-boundary 11e7e4aa22820d6ba06b115c9c6c2c2379cec5e58abf2fb227ca2ff1700084e0 Read declared values via local_environment and bind the registration_route reply to retire_tests before forwarding tools, conversion and contexts.
 fn registration_inputs(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2239,11 +2239,9 @@ fn registration_inputs(
     let mut conversion = Value::Null;
     let mut reused = BTreeMap::new();
     let mut environment = p.environment.clone();
-    for key in &p.inherit_environment {
-        if let Ok(value) = std::env::var(key) {
-            environment.insert(key.clone(), value);
-        }
-    }
+    local_environment(&p.inherit_environment, &mut environment, |key| {
+        std::env::var(key).ok()
+    });
     let mut environment_policy = object!({"values":p.environment,"inherit":p.inherit_environment});
     let mut declarations = object!(new.tools.values().cloned().collect::<Vec<_>>());
     match registration_route(
@@ -2324,17 +2322,18 @@ fn registration_inputs(
                 "documents":[a,b],"mode":mode,"git":git,"retired":retired}),
             )?;
             let data = transition.checked(evidence, base, &req.candidate, &binding, offset)?;
-            let rows = retire_tests(
+            let rows;
+            (declarations, reused, conversion, rows) = retire_tests(
                 selected,
                 &retired.iter().collect::<Vec<_>>(),
                 data.retirements
                     .into_iter()
                     .map(|(test, row)| (test, row.replacement, row.context))
                     .collect(),
+                data.tools,
+                data.reused,
+                data.conversion,
             )?;
-            declarations = data.tools;
-            reused = data.reused;
-            conversion = data.conversion;
             for (test, replacement, context) in rows {
                 retirement_context[&test] = context;
                 removed.insert(test, replacement);
@@ -3561,13 +3560,14 @@ spec fn after_retirements<T>(before:Set<Seq<char>>, rows:Seq<Retirement<T>>) -> 
 
 /// Check every key before changing the selection. Keep each original context
 /// even when several tests share one replacement.
-fn retire_tests<T>(selected:&mut std::collections::BTreeSet<String>, expected:&[&String],
-    rows:Vec<Retirement<T>>) -> (out:Result<Vec<Retirement<T>>,&'static str>)
+/// Admit tools, reusable versions and the conversion together with the matching rows.
+fn retire_tests<T,D,U>(selected:&mut std::collections::BTreeSet<String>, expected:&[&String],
+    rows:Vec<Retirement<T>>,tools:D,reused:U,conversion:D) -> (out:Result<(D,U,D,Vec<Retirement<T>>),&'static str>)
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(old(selected)),
     ensures vstd::std_specs::btree::btree_set_inv(final(selected)),
         if aligned(retirement_keys(rows@),expected@) {
-            out == Ok(rows) && final(selected).deep_view() == after_retirements(old(selected).deep_view(),rows@)
+            out == Ok((tools,reused,conversion,rows)) && final(selected).deep_view() == after_retirements(old(selected).deep_view(),rows@)
         } else {
             out == Err("E_PLAN_BINDING: registration returned different retired tests")
                 && *final(selected) == *old(selected)
@@ -3594,7 +3594,7 @@ fn retire_tests<T>(selected:&mut std::collections::BTreeSet<String>, expected:&[
         assert(rows@.take(i+1).last() == rows@[i as int]);
     }
     assert(rows@.take(rows.len() as int) =~= rows@);
-    Ok(rows)
+    Ok((tools,reused,conversion,rows))
 }
 
 /// One diagnostic per missing plan, in the order of the final selection.
@@ -4164,6 +4164,65 @@ fn operation_reason(op:&str) -> (reason:String)
 
 type Variable<'a> = (&'a String,&'a str);
 type Environment = std::collections::BTreeMap<String,String>;
+
+/// Apply only successful OS observations. Absence never erases a literal.
+pub(crate) open spec fn inherited_map(base:Map<Seq<char>,Seq<char>>,keys:Seq<&String>,seen:Seq<Option<String>>)
+    -> Map<Seq<char>,Seq<char>>
+    decreases seen.len(),
+{
+    if seen.len()==0 {base} else {
+        let prior=inherited_map(base,keys,seen.drop_last());
+        match seen.last() {
+            None=>prior,
+            Some(value)=>prior.insert(keys[seen.len()-1]@,value@),
+        }
+    }
+}
+
+fn local_environment<'a,F:Fn(&'a String)->Option<String>>(keys:&'a Tools,env:&mut Environment,read:F)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(env)),vstd::std_specs::btree::btree_set_inv(keys),
+        forall|key:&'a String| keys@.contains(*key) ==> read.requires((key,)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(env)),
+        exists|names:Seq<&'a String>,seen:Seq<Option<String>>|
+            names.unref().to_set()==keys@ && names.len()==keys.len() && seen.len()==names.len() &&
+            vstd::std_specs::btree::increasing_seq(names) &&
+            (forall|j:int| 0<=j<names.len() ==> #[trigger] read.ensures((names[j],),seen[j])) &&
+            final(env).deep_view()== (#[trigger] inherited_map(old(env).deep_view(),names,seen)),
+{
+    let mut iter=keys.iter();
+    let ghost names=iter.remaining();
+    let ghost mut seen:Seq<Option<String>>=Seq::empty();
+    let mut i=0;
+    while i<keys.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(env),
+            names.unref().to_set()==keys@,i<=names.len()==keys.len(),iter.remaining()==names.skip(i as int),
+            vstd::std_specs::btree::increasing_seq(names),
+            forall|key:&'a String| keys@.contains(*key) ==> read.requires((key,)),
+            seen.len()==i,forall|j:int| 0<=j<i ==> #[trigger] read.ensures((names[j],),seen[j]),
+            env.deep_view()==inherited_map(old(env).deep_view(),names,seen),
+        decreases keys.len()-i,
+    {
+        let key=iter.next().unwrap();
+        assert(key==names[i as int]);
+        assert(names.unref()[i as int]==*key);
+        assert(keys@.contains(*key));
+        let value=read(key);
+        proof {
+            let old_seen=seen;
+            seen=seen.push(value);
+            assert(seen.drop_last() =~= old_seen);
+            assert(seen.last()==value);
+            assert(read.ensures((names[i as int],),seen[i as int]));
+        }
+        if let Some(text)=value {
+            env.insert(key.clone(),text);
+        }
+        i+=1;
+        assert(iter.remaining() =~= names.skip(i as int));
+    }
+}
 
 spec fn overlay(base:Map<Seq<char>,Seq<char>>,rows:Seq<Variable>) -> Map<Seq<char>,Seq<char>>
     decreases rows.len(),
