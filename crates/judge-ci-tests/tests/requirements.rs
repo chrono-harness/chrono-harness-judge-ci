@@ -1923,6 +1923,17 @@ mod scoped_chain {
         let mut projects = json!({"schema_version":2,"owners":["app"],"projects":[{"id":"app",
             "actions":{"check":operation("build","rust"),"lint":operation("lint","fmt"),
                 "unchanged":operation("docs","text"),"old":operation("old","fmt")}}],"scripts":[]});
+        let expected_tail = json!([{
+            "owner":"project:app", "operation":"old", "tool":"fmt",
+            "argv":["old","--input","a b","--input",""],
+            "output_contract":{"version":"1","commit":"candidate"}
+        }]);
+        // An unselected tail operation still belongs to both complete method tables.
+        if case == First {
+            let tail = &mut projects["projects"][0]["actions"]["old"];
+            tail["argv"] = json!(["old", "--input", "a b", "--input", ""]);
+            tail["output_contract"] = json!({"version":"1","commit":"candidate"});
+        }
         if case == BadAction {
             // A missing tool must win over a malformed argument on the same action.
             projects["projects"][0]["actions"]["check"]["tool"] = json!("missing");
@@ -2311,6 +2322,16 @@ mod scoped_chain {
                 Ok(None)
             },
             runner: &|dir, op, input| {
+                if op == "compiler-output-v1" {
+                    assert_eq!(dir, root);
+                    assert_eq!(case, First);
+                    assert_eq!(
+                        input,
+                        &json!({"operation":"validate-contract","contract":{"version":"1","commit":"candidate"}})
+                    );
+                    calls.lock().unwrap().push(op.into());
+                    return Ok(());
+                }
                 assert_eq!(dir, root);
                 assert_eq!(op, "check-invocation-v1");
                 assert_eq!(
@@ -2652,6 +2673,9 @@ mod scoped_chain {
                             "result":{"Ok":{"tools":config["tools"],"reused":{},"conversion":null,"retirements":retired}}})
                     }
                     "source-plan-v1" => {
+                        if case == First {
+                            assert_eq!(input["methods"]["old"], expected_tail);
+                        }
                         assert!(cmd.program.ends_with("/routes"));
                         assert_eq!(input["git"], bound);
                         assert_eq!(input["candidate"]["commit"], head);
@@ -2704,6 +2728,9 @@ mod scoped_chain {
                 assert_eq!(path, root.join("routes"));
                 assert_eq!(op, "scoped-operations-v1");
                 assert_eq!(input["graph"]["selected"], json!(selected));
+                if case == First {
+                    assert_eq!(input["graph"]["methods"]["old"], expected_tail);
+                }
                 assert_eq!(
                     input["graph"]["methods"]["build"][0]["owner"],
                     "project:app"
@@ -2763,6 +2790,9 @@ mod scoped_chain {
         };
         for _ in 0..snapshots {
             anticipated.extend(["filemap-view-v1", "scoped-execution-v1"]);
+            if case == First {
+                anticipated.push("compiler-output-v1");
+            }
         }
         if reached_assignments {
             anticipated.extend(vec![

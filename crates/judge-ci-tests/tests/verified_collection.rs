@@ -13,6 +13,35 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Distinct entry keys and two owners expose a carried first key,
+/// a truncated tail or any substitution of method fields.
+fn each_action_has_one_independent_route(
+    a:String,b:String,x:policy::judge_request::RoutingAction,y:policy::judge_request::RoutingAction,
+    left:String,right:String)
+    requires a@!=b@,x.0@!=y.0@,
+{
+    use policy::judge_request::method_rows;
+    let ghost owners=map![x.0@ => left@,y.0@ => right@];
+    let ghost methods=method_rows(seq![(&a,&x),(&b,&y)],owners);
+    reveal_with_fuel(method_rows,3);
+    assert(methods.dom() =~= set![a@,b@]);
+    assert(methods[a@] =~= seq![(left@,a@,x.1@,x.2.deep_view(),x.3.deep_view())]);
+    assert(methods[b@] =~= seq![(right@,b@,y.1@,y.2.deep_view(),y.3.deep_view())]);
+}
+
+fn routing_keeps_all_arguments_and_an_absent_contract(id:String,owner:String,node:String,
+    tool:String,flag:String,value:String)
+{
+    use policy::judge_request::method_rows;
+    let args=vec![flag.clone(),value,flag];
+    let action:policy::judge_request::RoutingAction=(owner,tool,args,None);
+    let ghost methods=method_rows(seq![(&id,&action)],map![action.0@ => node@]);
+    reveal_with_fuel(method_rows,2);
+    assert(methods[id@].len()==1);
+    assert(methods[id@][0].3 =~= seq![action.2@[0]@,action.2@[1]@,action.2@[0]@]);
+    assert(methods[id@][0].4.is_none());
+}
+
 /// Distinguish the stored tree from a fallback and rule out every
 /// subsequent query after the first failed check.
 fn reservation_refusal_stops_before_assignment(error:String) {
