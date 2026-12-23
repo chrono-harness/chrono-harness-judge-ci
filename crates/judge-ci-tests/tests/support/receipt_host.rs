@@ -443,6 +443,9 @@ fn mock() {
             };
             assert!(data.len() as u64 <= command["output_limit_bytes"].as_u64().unwrap());
             let (exit, stderr) = match (op, fault) {
+                ("collected-selection-v1" | "full-operations-v1", target) if op == target => {
+                    (17, b"collection refused\n".to_vec())
+                }
                 ("ci-transition-v1" | "global-selection" | "source-plan-v1", target)
                     if op == target =>
                 {
@@ -793,7 +796,9 @@ fn session(
                 json!(["test:app"])
             };
             assert_eq!(q["selected"], expected);
-            if op == "required-units" && fault == "required-refused" {
+            if op == "required-units"
+                && (fault == "required-refused" || fault == "collection-lookup")
+            {
                 return Err("unit lookup refused".into());
             }
             if two_units {
@@ -1110,6 +1115,9 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             json!({"previous":f["base"],"candidate":f["head"],"git_facts":f["transition_facts"],"result":{"Ok":result}})
         }
         "source-plan-v1" => {
+            if let Some(expected) = f.get("expected_affected") {
+                assert_eq!(&q["affected"], expected);
+            }
             assert_eq!(q["previous"]["commit"], f["base"]);
             assert_eq!(q["candidate"]["commit"], f["head"]);
             assert_eq!(q["operations"][1]["method"]["operation"], "check");
@@ -1137,6 +1145,8 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                     migration["originals"]["reports"][0]["sha256"],
                     hash(&fs::read(".chrono-harness/state/ci").unwrap())
                 );
+                let mut planning = planning;
+                planning["previous"]["config"]["execution_units"]["units"] = json!({});
                 json!({"ready":planning})
             };
             let facts = if migration.is_null() {
@@ -1146,7 +1156,13 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             };
             json!({"request_id":"full","commits":[f["base"],f["head"]],"outcome":outcome,"git_facts":facts})
         }
-        "endpoint-tests" if f["fault"] == "schedule-blocked" => {
+        "endpoint-tests" | "collection-tests-v1"
+            if matches!(
+                (op, f["fault"].as_str()),
+                ("endpoint-tests", Some("schedule-blocked"))
+                    | ("collection-tests-v1", Some("collection-blocked"))
+            ) =>
+        {
             json!({"tests":selected,"retired_tests":[],"reached":[],
                 "findings":[{"code":"X","level":"error","message":"blocked","delta_refs":[],"causes":[]}],
                 "git_facts":{"filemap":true}})
@@ -1156,10 +1172,28 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 "findings":[],"git_facts":{"filemap":true}})
         }
         "endpoint-tests" | "collection-tests-v1" => {
-            json!({"tests":selected,"retired_tests":[],"reached":["file:src.rs"],
+            if op == "collection-tests-v1" {
+                assert_eq!(q["request"]["request_id"], "full");
+                assert_eq!(q["migration"]["units"], json!(["ci"]));
+                assert_eq!(
+                    q["migration"]["originals"]["reports"][0]["sha256"],
+                    hash(&fs::read(".chrono-harness/state/ci").unwrap())
+                );
+            }
+            let retired = if op == "collection-tests-v1" {
+                json!(["test:gone"])
+            } else {
+                json!([])
+            };
+            json!({"tests":selected,"retired_tests":retired,"reached":["file:src.rs"],
             "changed_paths":["src.rs"],"findings":[],"git_facts":{"filemap":true}})
         }
         "collected-selection-v1" | "global-selection" => {
+            if op == "collected-selection-v1" {
+                assert_eq!(q["retired_tests"], json!(["test:gone"]));
+                assert_eq!(q["request"]["request_id"], "full");
+                assert_eq!(q["migration"]["units"], json!(["ci"]));
+            }
             assert_eq!(q["tests"], selected);
             selected
         }
