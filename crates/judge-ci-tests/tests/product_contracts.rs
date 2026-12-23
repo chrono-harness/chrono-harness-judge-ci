@@ -246,6 +246,9 @@ mod publication {
             if fault == "cli-carrier" {
                 command.env("CHRONO_PROCESS_FDS", "7,11");
             }
+            if fault == "local-inherited" {
+                command.env("A", "local").env("UNLISTED", "unused");
+            }
             if matches!(fault, "inherited" | "lease-both") {
                 use std::os::{fd::AsRawFd, unix::process::CommandExt};
                 let file = fs::File::open(self.root.join("profile")).unwrap();
@@ -520,6 +523,46 @@ mod publication {
         let (success, calls) = f.collect(&unit, "");
         assert_eq!(success["status"], "passed", "{success} {calls:?}");
         assert_eq!(count(&calls, "expand-record"), 2);
+        assert_eq!(
+            success["evidence"]["retirement_context"],
+            unit["evidence"]["retirement_context"]
+        );
+        for fault in ["retired-short", "retired-swapped", "retired-unplanned"] {
+            let (local, unit_calls) = f.judge(&f.request, fault);
+            let (aggregate, collect_calls) = f.collect(&unit, fault);
+            for (reply, calls) in [(&local, &unit_calls), (&aggregate, &collect_calls)] {
+                assert_eq!(reply["status"], "failed", "{fault} {calls:?} {reply}");
+                assert_eq!(count(calls, "ci-transition-v1"), 1);
+                for op in [
+                    "source-plan-v1",
+                    "prepare-scoped-plan-v1",
+                    "execute-plan-v1",
+                    "check-plan-receipts-v1",
+                    "expand-record",
+                ] {
+                    assert_eq!(count(calls, op), 0, "{fault} {calls:?}");
+                }
+                if fault != "retired-unplanned" {
+                    assert_eq!(
+                        reply["results"][0]["cause"],
+                        "E_PLAN_BINDING: registration returned different retired tests"
+                    );
+                }
+            }
+            if fault == "retired-unplanned" {
+                assert_eq!(
+                    local["evidence"]["blocked"],
+                    json!([
+                        "affected binding removed: test:x",
+                        "affected binding removed: test:z"
+                    ])
+                );
+                assert_eq!(
+                    aggregate["results"][0]["cause"],
+                    r#"blocked global obligations: ["affected binding removed: test:x", "affected binding removed: test:z"]"#
+                );
+            }
+        }
 
         let (failed, calls) = f.judge(&f.request, "replacement-failed");
         assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
@@ -1165,6 +1208,17 @@ mod publication {
             assert_eq!(count(&calls, op), 0, "{calls:?}");
         }
         assert_eq!(count(&calls, "filemap-at"), 2);
+        assert_eq!(count(&calls, "prepare-scoped-plan-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.policy("environment", json!({}));
+        f.policy("inherit_environment", json!(["ABSENT", "A"]));
+        let (inherited, calls) = f.judge(&f.request, "local-inherited");
+        assert_eq!(inherited["status"], "passed", "{calls:?} {inherited}");
+        assert_eq!(
+            inherited["evidence"]["plan"]["environment"],
+            json!({"A":"local"})
+        );
+        assert_eq!(count(&calls, "ci-transition-v1"), 0);
         assert_eq!(count(&calls, "prepare-scoped-plan-v1"), 1);
         assert_eq!(count(&calls, "execute-plan-v1"), 1);
         f.finish();

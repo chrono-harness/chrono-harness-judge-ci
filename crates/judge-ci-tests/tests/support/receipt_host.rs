@@ -706,7 +706,9 @@ fn session(
         "required-units" | "unit-tests" => {
             assert_eq!(&q["units"], &config["execution_units"]["units"]);
             let two_units = !f["runner_order"].is_null();
-            let expected = if two_units {
+            let expected = if fault == "retired-unplanned" {
+                json!(["test:app", "test:x", "test:z"])
+            } else if two_units {
                 json!(["test:app", "test:host-bootstrap-native-tests"])
             } else {
                 json!(["test:app"])
@@ -967,10 +969,25 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
                 );
                 assert_eq!(q["documents"][0]["map"], f["history"]["map"]);
                 assert_eq!(q["documents"][1]["map"], docs["map"]);
-                json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":{
+                let mut rows = json!({
                     "test:alpha":{"replacement":"test:app","context":"A"},
                     "test:beta":{"replacement":null,"context":"B"},
-                    "test:gamma":{"replacement":"test:app","context":"C"}}})
+                    "test:gamma":{"replacement":"test:app","context":"C"}});
+                match f["fault"].as_str() {
+                    Some("retired-short") => {
+                        rows.as_object_mut().unwrap().remove("test:gamma");
+                    }
+                    Some("retired-swapped") => {
+                        let last = rows.as_object_mut().unwrap().remove("test:gamma").unwrap();
+                        rows["test:other"] = last;
+                    }
+                    Some("retired-unplanned") => {
+                        rows["test:alpha"]["replacement"] = json!("test:z");
+                        rows["test:gamma"]["replacement"] = json!("test:x");
+                    }
+                    _ => {}
+                }
+                json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":rows})
             } else {
                 json!({"tools":docs["config"]["tools"],"reused":{},"conversion":null,"retirements":{}})
             };
