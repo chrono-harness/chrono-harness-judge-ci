@@ -1743,6 +1743,7 @@ mod scoped_chain {
         DuplicateTool,
         BadAction,
         ChangedTools,
+        MovedReport,
         ToolsAndEnvironment,
         ActionArgs,
         Collection,
@@ -1798,6 +1799,7 @@ mod scoped_chain {
         let transition = matches!(
             case,
             ChangedTools
+                | MovedReport
                 | ToolsAndEnvironment
                 | Blocked
                 | ScheduleError
@@ -1887,6 +1889,10 @@ mod scoped_chain {
         }
         let bytes = serde_json::to_vec(&profile).unwrap();
         let mut old_profile = profile.clone();
+        if case == MovedReport {
+            old_profile["policy"]["units"]["ci"]["report_path"] =
+                json!(".chrono-harness/state/previous-ci");
+        }
         if transition {
             old_profile["policy"]["units"]["ci"]["tests"]
                 .as_array_mut()
@@ -2004,6 +2010,10 @@ mod scoped_chain {
             map.as_object_mut().unwrap().remove("execution_plans");
         }
         let mut old_map = map.clone();
+        if case == MovedReport {
+            old_map["execution_plans"]["test:tool"]["timeout_seconds"] = json!(3);
+            old_map["execution_plans"]["test:stable"]["output_limit_bytes"] = json!(511);
+        }
         if case == MovedRow {
             // Projection sees the same existing row. Its original document lost it.
             let moved = map["files"].as_array_mut().unwrap().remove(0);
@@ -2253,7 +2263,11 @@ mod scoped_chain {
         } else {
             json!(["file:src/app.rs", "project:app"])
         };
-        let selected = if first || matches!(case, Environment | ToolsAndEnvironment | Inherited) {
+        let selected = if first
+            || matches!(
+                case,
+                Environment | ToolsAndEnvironment | Inherited | MovedReport
+            ) {
             vec![TEST, "test:stable", "test:tool"]
         } else if transition || matches!(case, MovedAction | MultipleActions) {
             vec![TEST, "test:tool"]
@@ -2436,7 +2450,9 @@ mod scoped_chain {
                         assert_eq!(input[0]["scheduling"]["max_running"], 1);
                         assert!(input[1]["scheduling"].is_null());
                         if case == ScheduleError {
-                            json!(["test:ghost"])
+                            json!([TEST, "test:ghost"])
+                        } else if case == MovedReport {
+                            json!(["test:stable", "test:tool", "test:old"])
                         } else {
                             json!(["test:old"])
                         }
@@ -2810,6 +2826,43 @@ mod scoped_chain {
         }
         let blocked = run(Case::Blocked).unwrap();
         assert_eq!(blocked.blocked, ["affected binding removed: test:absent"]);
+    }
+
+    #[test]
+    fn all_scheduled_tests_and_report_producers_keep_each_reason() {
+        let result = run(Case::MovedReport).unwrap();
+        assert_eq!(
+            json!(result.global_selected),
+            json!([TEST, "test:stable", "test:tool"])
+        );
+        let reasons = &result.selection_explanation["extra_selections"];
+        let member = "changed unit assignment: ci";
+        let scheduled = "changed execution scheduling declaration";
+        assert_eq!(reasons[TEST], json!([member]));
+        assert_eq!(
+            reasons["test:stable"],
+            json!([scheduled, "changed operation output limit", member])
+        );
+        assert_eq!(
+            reasons["test:tool"],
+            json!([
+                "changed bound tool: fmt",
+                scheduled,
+                "changed operation timeout",
+                member
+            ])
+        );
+        assert_eq!(
+            reasons["test:old"],
+            json!([
+                "changed binding",
+                "changed bound tool: fmt",
+                scheduled,
+                "changed test action binding",
+                member
+            ])
+        );
+        assert_eq!(reasons.as_object().unwrap().len(), 4);
     }
 
     #[test]
