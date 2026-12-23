@@ -25,11 +25,11 @@ pub fn landed_dependency_sources() -> (&'static str, &'static str, &'static str)
 
 pub fn matches_landed_dependency_release(selector: &String, workflow: &String, report: &String) -> (matched: bool)
     ensures matched == (selector@ == "80a3024b06e79873627dedfc3cdce6f9484eb7437b56198d57258b5fd874c82a"@
-        && workflow@ == "045e9c14a10f81825dc1cc273ffd79743d7bf708e377dd2e67f6308acb0d7abc"@
+        && workflow@ == "512bdd8a60959ea8c39384491023265ffb346a62050ca3aa08fcdda87309d51a"@
         && report@ == "a85ce8b34c4add68c63e01eac3b4bbfcc74554ac05fea25644cc699af5b4bdf2"@),
 {
     *selector == "80a3024b06e79873627dedfc3cdce6f9484eb7437b56198d57258b5fd874c82a".to_string()
-        && *workflow == "045e9c14a10f81825dc1cc273ffd79743d7bf708e377dd2e67f6308acb0d7abc".to_string()
+        && *workflow == "512bdd8a60959ea8c39384491023265ffb346a62050ca3aa08fcdda87309d51a".to_string()
         && *report == "a85ce8b34c4add68c63e01eac3b4bbfcc74554ac05fea25644cc699af5b4bdf2".to_string()
 }
 

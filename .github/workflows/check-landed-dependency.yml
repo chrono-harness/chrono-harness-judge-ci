@@ -85,14 +85,14 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: refs/heads/dev
-          path: host
+          path: source
           fetch-depth: 0
           persist-credentials: false
       - name: Install the verified landing checkout
         id: checkout-tool
         uses: chrono-harness/chrono-harness-host-release@dd39685f3f952db28c4d06d9a51bb68e2bae0403
       - name: Verify the landed commit belongs to protected dev
-        working-directory: host
+        working-directory: source
         shell: bash
         env:
           LANDING_CHECKOUT: ${{ steps.checkout-tool.outputs.executable }}
@@ -101,11 +101,10 @@ jobs:
         run: |
           "$LANDING_CHECKOUT" checkout-dependency-landing --prepare
       - name: Install the registered host tools
-        working-directory: host
+        working-directory: source
         run: /bin/sh .chrono-harness/ci/install.sh
-      - name: Check the landed commit against its first parent
-        id: check
-        working-directory: host
+      - name: Create the check worktree from the bound first parent
+        working-directory: source
         shell: bash
         env:
           LANDING_CHECKOUT: ${{ steps.checkout-tool.outputs.executable }}
@@ -113,6 +112,20 @@ jobs:
           CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
         run: |
           "$LANDING_CHECKOUT" checkout-dependency-landing --bind
+          .chrono-harness/bin/chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kind integration --name dependency-landing --path "$GITHUB_WORKSPACE/host"
+      - name: Check the landed commit against its first parent
+        id: check
+        working-directory: host
+        shell: bash
+        env:
+          BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
+          CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
+        run: |
+          observed=$(git rev-parse HEAD)
+          test "$observed" = "$BASE"
+          git merge --ff-only "$CANDIDATE"
+          observed=$(git rev-parse HEAD)
+          test "$observed" = "$CANDIDATE"
           ./check.sh
       - name: Read the published check and its original evidence
         if: always() && steps.check.outcome != 'skipped'
