@@ -228,7 +228,7 @@ pub fn check_receipts<'a, P, T, S>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b47c53a7f7c1febaae5f01858a94b3924209e03b369cefb7bc491e370fdd9eef Spawn the registered routes process, join the concurrent JSON writer and supply process, identity and decoder observations to accept_reply.
+// verus-boundary eb3b07d33631beff362eb07ec057a0504d98b0b9eebed4eb8f9b7d1c2787d09d Spawn the registered routes process, join the concurrent JSON writer and supply process, identity and decoder observations to accept_reply.
 pub(super) fn read<T: serde::de::DeserializeOwned>(
     root: &Path,
     program: &Path,
@@ -238,11 +238,14 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
     let digest = crate::files::file_identity(program)?.0;
     // Each tool observation has its own registered bounds. Join the complete
     // preparation even when a plan must observe several tools in sequence.
-    let mut command = crate::storage::command(&crate::observed::installed(root)?, program)?;
+    let mut command = crate::storage::command_with_environment(
+        &crate::observed::installed(root)?,
+        program,
+        Some(&BTreeMap::new()),
+    )?;
     command
         .arg(operation)
         .current_dir(root)
-        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
