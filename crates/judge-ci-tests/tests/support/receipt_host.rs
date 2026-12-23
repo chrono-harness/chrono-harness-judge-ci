@@ -290,13 +290,49 @@ fn mock() {
             let mut late_exit = false;
             let mut held = false;
             let mut seen = std::collections::BTreeSet::new();
-            for line in input.by_ref().lines() {
+            while let Some(line) = input.by_ref().lines().next() {
                 let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 let op = ["op", "operation", "mode"]
                     .iter()
                     .find_map(|key| frame[*key].as_str())
                     .unwrap();
                 log(op);
+                if op == "restore-scoped-process" && fixture["streams"] == true {
+                    assert_eq!(operation, "retained-artifacts-v1");
+                    let mut process = frame["process"].clone();
+                    let mut left = frame["limit"].as_u64().unwrap();
+                    for stream in ["stdout", "stderr"] {
+                        let fields = process.as_object_mut().unwrap();
+                        assert!(!fields.contains_key(stream));
+                        assert!(!fields.contains_key(&format!("{stream}_bytes")));
+                        let original = fields.remove(&format!("{stream}_original")).unwrap();
+                        assert_eq!(original["path"], format!(".chrono-harness/state/{stream}"));
+                        println!("{}", json!({"read_original":original}));
+                        io::stdout().flush().unwrap();
+                        let mut line = String::new();
+                        input.read_line(&mut line).unwrap();
+                        let length = serde_json::from_str::<Result<usize, String>>(&line)
+                            .unwrap()
+                            .unwrap();
+                        left = left.checked_sub(length as u64).unwrap();
+                        println!("{}", json!({"send_original":true}));
+                        io::stdout().flush().unwrap();
+                        let mut bytes = vec![0; length];
+                        input.read_exact(&mut bytes).unwrap();
+                        assert_eq!(hash(&bytes), original["sha256"]);
+                        assert_eq!(
+                            original["sha256"],
+                            fields.get(&format!("{stream}_sha256")).unwrap().clone()
+                        );
+                        log(stream);
+                        fields.insert(stream.into(), json!(String::from_utf8_lossy(&bytes)));
+                        fields.insert(format!("{stream}_bytes"), json!(bytes));
+                    }
+                    log(&format!("remaining:{left}"));
+                    println!("{}", json!({"Ok": process}));
+                    io::stdout().flush().unwrap();
+                    continue;
+                }
                 if op == "retain-read" && frame["path"] == ".chrono-harness/state/manifest" {
                     held = true;
                 }
@@ -776,7 +812,15 @@ fn session(
         }
         "resolve-original" => {
             assert!(q["transport"].is_null());
-            if q["original"]["path"] != ".chrono-harness/state/retained-report" {
+            let path = q["original"]["path"].as_str().unwrap();
+            if f["streams"] == true
+                && matches!(
+                    path,
+                    ".chrono-harness/state/stdout" | ".chrono-harness/state/stderr"
+                )
+            {
+                assert_eq!(hash(&fs::read(path).unwrap()), q["original"]["sha256"]);
+            } else if path != ".chrono-harness/state/retained-report" {
                 let digest = hash(&serde_json::to_vec(&f["facts"]).unwrap());
                 assert_eq!(q["original"]["sha256"], digest);
                 assert_eq!(

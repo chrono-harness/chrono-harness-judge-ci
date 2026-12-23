@@ -342,6 +342,20 @@ mod publication {
             if self.data["reference"] == true {
                 report["schema"] = json!("chrono-check-report/v2");
                 report["retained_report"] = json!(ORIGINAL);
+                if self.data["streams"] == true {
+                    for (stream, bytes) in [("stdout", stdout), ("stderr", b"trace\n".as_slice())] {
+                        let path = format!(".chrono-harness/state/{stream}");
+                        fs::write(self.root.join(&path), bytes).unwrap();
+                        let process = report["judge"].as_object_mut().unwrap();
+                        process.remove(stream).unwrap();
+                        process.remove(&format!("{stream}_bytes")).unwrap();
+                        process.insert(format!("{stream}_sha256"), json!(hash(bytes)));
+                        process.insert(
+                            format!("{stream}_original"),
+                            json!({"path":path,"sha256":hash(bytes)}),
+                        );
+                    }
+                }
                 if fault != "ambiguous" {
                     report.as_object_mut().unwrap().remove("response");
                 }
@@ -1169,6 +1183,82 @@ mod publication {
             "{retained}"
         );
         assert_eq!(count(&calls, "expand-record"), 0);
+        f.finish();
+    }
+
+    #[test]
+    fn retained_report_streams_and_git_bytes_use_one_read_budget() {
+        let mut f = Fixture::new("stream-budget");
+        f.policy("report_publication", json!("fixture-reference"));
+        f.data["reference"] = json!(true);
+        f.data["streams"] = json!(true);
+        f.data["facts"]["processes"] = json!(["git".repeat(1024)]);
+        f.request["observations"] = json!({"git_facts_directory":".chrono-harness/state/preparation/",
+            "preparation":{"request":{},"result":{"schema":"prepared","request_sha256":"digest",
+            "source":"check","profile":"profile","base":f.data["base"],"candidate":f.data["head"],
+            "scope":f.request["scope"],"initial":false,"evidence":{},"originals":[]}}});
+        let (inline, _) = f.cli("", 0);
+        f.request["observations"]["git_facts_output_limit_bytes"] = json!(inline.stdout.len() - 1);
+        let publish = |f: &Fixture| {
+            let (written, calls) = f.cli("", 0);
+            assert_eq!(count(&calls, "retain-original-text"), 1);
+            let unit: Value = serde_json::from_slice(&written.stdout).unwrap();
+            let path = unit["evidence"]["git_facts_original"]["path"]
+                .as_str()
+                .unwrap();
+            let git = fs::read(f.root.join(path)).unwrap();
+            let report = f.save_report(&unit, &written.stdout, "");
+            let stored = fs::read(f.root.join(ORIGINAL)).unwrap();
+            (
+                report,
+                path.to_string(),
+                git.len(),
+                stored.len() + written.stdout.len() + b"trace\n".len() + git.len(),
+            )
+        };
+        let (_, _, _, budget) = publish(&f);
+        for shortage in [0, 1] {
+            f.policy(
+                "collection_limits",
+                json!({"report_bytes":budget-shortage,"manifest_bytes":1048576}),
+            );
+            let (report, path, git_bytes, actual) = publish(&f);
+            assert_eq!(actual, budget);
+            let (reply, calls) = f.aggregate(vec![report], "");
+            let at = calls
+                .iter()
+                .position(|s| s == "restore-scoped-process")
+                .unwrap();
+            let streams: Vec<_> = calls[at..]
+                .iter()
+                .map(String::as_str)
+                .filter(|s| matches!(*s, "stdout" | "stderr") || s.starts_with("remaining:"))
+                .collect();
+            assert_eq!(
+                streams,
+                [
+                    "stdout",
+                    "stderr",
+                    &format!("remaining:{}", git_bytes - shortage)
+                ]
+            );
+            if shortage == 0 {
+                assert_eq!(reply["status"], "passed", "{reply} {calls:?}");
+                assert_eq!(
+                    reply["evidence"]["retained_originals"],
+                    json!([ORIGINAL, path])
+                );
+                assert_eq!(count(&calls, "expand-record"), 2);
+            } else {
+                assert_eq!(reply["status"], "failed", "{reply} {calls:?}");
+                let expected = format!(
+                    "collection input exceeds report_bytes (original/stream budget): {path} ({git_bytes} > {} bytes)",
+                    git_bytes - 1
+                );
+                assert!(reply["results"].to_string().contains(&expected), "{reply}");
+                assert_eq!(count(&calls, "expand-record"), 0);
+            }
+        }
         f.finish();
     }
 

@@ -599,8 +599,12 @@ pub fn stored_report_error(schema: Option<&str>, expected: &str, path: Option<&s
     else { None }
 }
 
+pub open spec fn budget_left(limit: u64, consumed: int) -> int {
+    if consumed >= limit { 0int } else { limit - consumed }
+}
+
 pub fn remaining_limit(limit: u64, consumed: u64) -> (left: u64)
-    ensures left == if consumed >= limit { 0int } else { limit - consumed },
+    ensures left == budget_left(limit, consumed as int),
 {
     if consumed >= limit { 0 } else { limit - consumed }
 }
@@ -609,13 +613,64 @@ pub fn restore_stream<E>(remaining: &mut u64, reply: Result<Vec<u8>,E>) -> (out:
     ensures out == reply,
         *final(remaining) == match reply {
             Err(_) => *old(remaining),
-            Ok(raw) => if raw.len() >= *old(remaining) { 0u64 }
-                else { (*old(remaining) - raw.len()) as u64 },
+            Ok(raw) => budget_left(*old(remaining), raw.len() as int) as u64,
         },
 {
     let raw = reply?;
     *remaining = remaining_limit(*remaining, raw.len() as u64);
     Ok(raw)
+}
+
+/// A reference is a locator. Charge the referenced report, never the locator.
+fn load_report<T,P,F:FnOnce(T,u64)->Result<(T,P,Vec<u8>),String>>(
+    retained: bool, published: T, inline: &[u8], limit: u64, load: F,
+) -> (out: Result<(T,Option<P>,u64),String>)
+    requires retained ==> load.requires((published,limit)),
+    ensures if retained {
+        exists|reply:Result<(T,P,Vec<u8>),String>| #[trigger] load.ensures((published,limit),reply) &&
+            match reply {
+                Err(e) => out == Err(e),
+                Ok((report,path,raw)) =>
+                    out == Ok((report,Some(path),budget_left(limit,raw.len() as int) as u64)),
+        }
+    } else {
+        out == Ok((published,None,budget_left(limit,inline.len() as int) as u64))
+    },
+{
+    if !retained {
+        return Ok((published,None,remaining_limit(limit,inline.len() as u64)));
+    }
+    let reply = load(published,limit);
+    let (report,path,raw) = reply?;
+    Ok((report,Some(path),remaining_limit(limit,raw.len() as u64)))
+}
+
+/// Both stream requests observe the current balance. A failed read consumes nothing.
+fn read_stream<E,F:FnOnce(u64)->Result<Vec<u8>,E>>(remaining: &mut u64, read: F)
+    -> (out: Result<Vec<u8>,E>)
+    requires read.requires((*old(remaining),)),
+    ensures read.ensures((*old(remaining),),out),
+        match out {
+            Err(_) => *final(remaining) == *old(remaining),
+            Ok(raw) => *final(remaining) == budget_left(*old(remaining),raw.len() as int),
+        },
+{
+    let reply = read(*remaining);
+    restore_stream(remaining,reply)
+}
+
+fn restore_process<T,F:FnOnce(u64)->Result<(T,u64),String>,I:FnOnce()->Result<T,String>>(
+    retained: bool, remaining: u64, restore: F, inline: I,
+) -> (out: Result<(T,u64),String>)
+    requires if retained { restore.requires((remaining,)) } else { inline.requires(()) },
+    ensures if retained { restore.ensures((remaining,),out) } else {
+        match out {
+            Err(e) => inline.ensures((),Err(e)),
+            Ok((process,left)) => inline.ensures((),Ok(process)) && left == remaining,
+        }
+    },
+{
+    if retained { restore(remaining) } else { Ok((inline()?,remaining)) }
 }
 
 pub fn restore_reference<T,F: FnOnce()->Result<T,String>>(schema: &str, load: F)
@@ -1459,21 +1514,22 @@ pub fn git_facts_needed(directory: bool, reference: bool, retained: bool) -> (ne
 }
 
 /// Do not publish a path until the bytes actually read match the requested original.
-fn checked_git_path<H:FnOnce(&Vec<u8>)->String, P:FnOnce()->Result<String,String>>(
-    read:Result<Vec<u8>,String>, expected:&str, hash:H, resolve:P,
+fn checked_git_path<R:FnOnce(u64)->Result<Vec<u8>,String>,
+    H:FnOnce(&Vec<u8>)->String, P:FnOnce()->Result<String,String>>(
+    remaining:u64, read:R, expected:&str, hash:H, resolve:P,
 ) -> (out:Result<String,String>)
     requires
-        forall|bytes:&Vec<u8>| read == Ok(*bytes) ==> hash.requires((bytes,)),
-        forall|bytes:&Vec<u8>,observed:String| read == Ok(*bytes) &&
+        read.requires((remaining,)),
+        forall|bytes:&Vec<u8>| read.ensures((remaining,),Ok(*bytes)) ==> hash.requires((bytes,)),
+        forall|bytes:&Vec<u8>,observed:String| read.ensures((remaining,),Ok(*bytes)) &&
             hash.ensures((bytes,),observed) && observed@ == expected@ ==> resolve.requires(()),
-    ensures match read {
-        Err(e) => out == Err(e),
-        Ok(bytes) => exists|observed:String| hash.ensures((&bytes,),observed) &&
+    ensures (out matches Err(e) && read.ensures((remaining,),Err(e))) ||
+        (exists|bytes:Vec<u8>,observed:String| read.ensures((remaining,),Ok(bytes)) &&
+            hash.ensures((&bytes,),observed) &&
             if observed@ == expected@ { resolve.ensures((),out) }
-            else { out matches Err(e) && e@ == "unit Git facts original digest mismatch"@ },
-    },
+            else { out matches Err(e) && e@ == "unit Git facts original digest mismatch"@ }),
 {
-    let bytes = read?;
+    let bytes = read(remaining)?;
     let observed = hash(&bytes);
     if !equal_text(&observed, expected) {
         return Err("unit Git facts original digest mismatch".to_string());
@@ -1651,7 +1707,7 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c99883a69fc5beeb9ce2d392b5c456eeed9e89b9cbc270859623d110d66dcddf Restore bounded reports, portable preparation and process streams, then use checked_git_path to verify retained Git bytes before publishing the resolved path.
+// verus-boundary becc7119083d2d59166395b453e180212ebe5dade70353ab9cc88536b061e34e Decode JSON and portable bindings, passing the same budget through load_report, restore_process, read_stream and checked_git_path for native reads.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
@@ -1677,37 +1733,33 @@ pub fn unit_originals(
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
-    let mut retained_report_path = None;
-    let (report, mut remaining) = if retained_streams {
-        let reference: ReportReference =
-            serde_json::from_value(published).map_err(|e| e.to_string())?;
-        let (path, raw) = restore_reference(&reference.schema, || {
-            let path = originals::original_path(root, &reference.original, transport)?;
-            Ok((path, read(&reference.original, limits.report_bytes)?))
-        })?;
-        let admitted =
-            requirements::admitted_report(&raw, &sha256(&raw), &reference.original.sha256)
-                .ok_or_else(|| format!("original report digest mismatch: {unit} ({path})"))?;
-        let original = json(admitted)?;
-        if let Some(cause) = stored_report_error(
-            original["schema"].as_str(),
-            report_schema,
-            original["retained_report"].as_str(),
-            &reference.original.path,
-        ) {
-            return Err(format!("{cause}: {unit}"));
-        }
-        retained_report_path = Some(path);
-        (
-            original,
-            remaining_limit(limits.report_bytes, raw.len() as u64),
-        )
-    } else {
-        (
-            published,
-            remaining_limit(limits.report_bytes, bytes.len() as u64),
-        )
-    };
+    let (report, retained_report_path, remaining) = load_report(
+        retained_streams,
+        published,
+        bytes,
+        limits.report_bytes,
+        |published, limit| {
+            let reference: ReportReference =
+                serde_json::from_value(published).map_err(|e| e.to_string())?;
+            let (path, raw) = restore_reference(&reference.schema, || {
+                let path = originals::original_path(root, &reference.original, transport)?;
+                Ok((path, read(&reference.original, limit)?))
+            })?;
+            let admitted =
+                requirements::admitted_report(&raw, &sha256(&raw), &reference.original.sha256)
+                    .ok_or_else(|| format!("original report digest mismatch: {unit} ({path})"))?;
+            let original = json(admitted)?;
+            if let Some(cause) = stored_report_error(
+                original["schema"].as_str(),
+                report_schema,
+                original["retained_report"].as_str(),
+                &reference.original.path,
+            ) {
+                return Err(format!("{cause}: {unit}"));
+            }
+            Ok((original, path, raw))
+        },
+    )?;
     if !report_transport(
         report["schema"].as_str(),
         retained_streams,
@@ -1741,18 +1793,19 @@ pub fn unit_originals(
     ) {
         return Err(error.into());
     }
-    let producer: ProcessResult = if retained_streams {
-        originals::with_originals(
-            root,
-            object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
-            |original| {
-                let reply = read(original, remaining);
-                restore_stream(&mut remaining, reply)
-            },
-        )?
-    } else {
-        serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string())?
-    };
+    let (producer, remaining): (ProcessResult, _) = restore_process(
+        retained_streams,
+        remaining,
+        |mut remaining| {
+            let process = originals::with_originals(
+                root,
+                object!({"operation":"restore-scoped-process","process":report["judge"],"limit":remaining}),
+                |original| read_stream(&mut remaining, |limit| read(original, limit)),
+            )?;
+            Ok((process, remaining))
+        },
+        || serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string()),
+    )?;
     let mut git_facts_path = None;
     if git_facts_needed(
         original.observations.get("git_facts_directory").is_some(),
@@ -1766,7 +1819,8 @@ pub fn unit_originals(
             originals::git_facts_reference(&original.observations, &decoded["evidence"])?
         {
             git_facts_path = Some(checked_git_path(
-                read(&reference, remaining),
+                remaining,
+                |limit| read(&reference, limit),
                 &reference.sha256,
                 |bytes| sha256(bytes),
                 || originals::original_path(root, &reference, transport),
