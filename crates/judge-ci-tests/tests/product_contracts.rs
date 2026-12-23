@@ -1128,6 +1128,134 @@ mod publication {
     }
 
     #[test]
+    fn file_buckets_precede_project_rows_and_share_one_endpoint_graph() {
+        let mut f = Fixture::new("ordered-edge-groups");
+        let reject = |f: &Fixture, cause: &str| {
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(cause),
+                "{cause} {failed}"
+            );
+            assert_eq!(count(&calls, "tree-entries"), 1);
+            for op in ["closure-v1", "source-plan-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, op), 0, "{calls:?}");
+            }
+        };
+        // config precedes profile in the path index, but follows it in the document.
+        let row = json!({"from":"ignored","kind":"compile","to":"project:app"});
+        f.data["documents"]["map"]["files"][0]["edges"] = Value::Null;
+        f.data["documents"]["map"]["files"][1]["edges"] = json!([row, row, {}]);
+        f.data["documents"]["map"]["project_edges"] = json!([{}]);
+        reject(&f, "duplicate edge file:config -> project:app");
+        f.data["documents"]["map"]["files"][1]["edges"] =
+            json!([row,{"kind":"judge-trigger","to":"judge:ci"}]);
+        reject(&f, "missing/array field edges");
+        f.data["documents"]["map"]["files"][0]["edges"] = json!([row]);
+        reject(&f, "missing/string field from");
+        let project = json!({"from":"project:app","kind":"runtime-input","to":"file:src.rs"});
+        let config = json!({"from":"file:config","kind":"compile","to":"project:app"});
+        f.data["documents"]["map"]["project_edges"] = json!([project, config, {}]);
+        reject(&f, "duplicate edge file:config -> project:app");
+        f.data["documents"]["map"]["project_edges"] = json!([project]);
+        f.data["expected_graph"] = json!([config,
+            {"from":"file:profile","kind":"compile","to":"project:app"},
+            {"from":"file:src.rs","kind":"test-execution","to":"test:app"},project]);
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        assert_eq!(count(&calls, "closure-v1"), 1);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        f.finish();
+    }
+
+    #[test]
+    fn tree_conflicts_then_links_then_required_inputs_gate_both_endpoints() {
+        let mut f = Fixture::new("directory-gate");
+        let reject = |f: &Fixture, cause: &str, links: usize| {
+            let (failed, calls) = f.judge(&f.request, "");
+            assert_eq!(failed["status"], "failed", "{calls:?} {failed}");
+            assert!(
+                failed["results"].to_string().contains(cause),
+                "{cause} {failed}"
+            );
+            assert_eq!(count(&calls, "link-base"), links);
+            assert_eq!(count(&calls, "link-candidate"), 0);
+            for op in ["closure-v1", "source-plan-v1", "execute-plan-v1"] {
+                assert_eq!(count(&calls, op), 0, "{calls:?}");
+            }
+        };
+        f.policy("required_inputs", json!(["absent"]));
+        let rows = f.data["documents"]["map"]["files"].as_array_mut().unwrap();
+        rows[5]["symlink"] = json!("vendor");
+        for path in ["vendor/a", "vendor/deep/b", "vendor0/sibling"] {
+            rows.push(
+                json!({"path":path,"owner":"app","surface":"product","cost":"unknown","edges":[]}),
+            );
+        }
+        for side in ["base", "candidate"] {
+            f.data["tree_modes"][side]["src.rs"] = json!("120000");
+            f.data["tree_modes"][side]["vendor0/sibling"] = json!("160000");
+            f.data["link_bytes"][side] = json!(b"vendor");
+        }
+        f.data["tree_modes"]["base"]["vendor/deep/b"] = json!("160000");
+        f.data["extra_tracked"]["base"] = json!([".chrono-harness/state/report"]);
+        f.data["documents"]["map"]["files"][1]["symlink"] = json!("bad");
+        f.data["documents"]["map"]["files"][0]["owner"] = json!("other");
+        reject(&f, "unknown file owner: profile", 0);
+        f.data["documents"]["map"]["files"][0]["owner"] = json!("app");
+        reject(&f, "tracked path overlaps artifact exemption", 0);
+        f.data["extra_tracked"] = Value::Null;
+        reject(
+            &f,
+            "declared symlink has incompatible mode 100644: config",
+            0,
+        );
+        f.data["documents"]["map"]["files"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("symlink");
+        reject(
+            &f,
+            "symlink target is not a regular file or directory of regular files: src.rs",
+            1,
+        );
+        f.data["tree_modes"]["base"]["vendor/deep/b"] = json!("100755");
+        f.data["tree_modes"]["candidate"]["vendor/deep/b"] = json!("100755");
+        f.data["tree_modes"]["candidate"]["projects"] = json!("100755");
+        reject(&f, "required regular input absent: absent", 1);
+        f.policy("required_inputs", json!(["vendor/a"]));
+        let (passed, calls) = f.judge(&f.request, "");
+        assert_eq!(passed["status"], "passed", "{calls:?} {passed}");
+        for op in [
+            "link-base",
+            "link-candidate",
+            "closure-v1",
+            "execute-plan-v1",
+        ] {
+            assert_eq!(count(&calls, op), 1, "{calls:?}");
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn alias_walk_consumes_only_complete_parent_components() {
+        let tree = std::collections::BTreeMap::from([
+            ("资料/入口".into(), ("100755".into(), "a".repeat(40))),
+            ("资料0/other".into(), ("160000".into(), "b".repeat(40))),
+        ]);
+        let resolve = |target| chrono_judge_ci::check_tree_alias(&tree, "one/two/link", target);
+        assert_eq!(resolve("../../资料"), Ok(()));
+        assert_eq!(resolve("../../资料/入口"), Ok(()));
+        assert_eq!(
+            resolve("../../../资料"),
+            Err("symlink leaves repository: one/two/link".into())
+        );
+        for invalid in ["../资料", "../..", "../../", "../../资料/../资料"] {
+            assert!(resolve(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn pinned_link_bytes_must_match_before_target_lookup_and_execution() {
         let mut f = Fixture::new("link-target");
         for side in ["base", "candidate"] {
