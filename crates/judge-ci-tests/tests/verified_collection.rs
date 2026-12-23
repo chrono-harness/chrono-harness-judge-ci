@@ -13,6 +13,47 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// Repeated hits on separate endpoints must retain a prior cause and
+/// every distinct tool, even with no environment change.
+fn both_tool_sets_survive(test:String,other:String)
+    requires test@!=other@,
+{
+    use policy::judge_request::binding_notes;
+    let ghost old=Map::empty().insert(test@,set!["prior"@]);
+    let ghost hits=seq![(&test,set!["fmt"@,"text"@]),(&other,set!["fmt"@]),(&test,set!["rust"@,"fmt"@])];
+    let ghost notes=binding_notes(old,false,hits);
+    reveal_with_fuel(binding_notes,4);
+    let ghost f=|tool:Seq<char>| "changed bound tool: "@ + tool;
+    proof {
+        reveal_strlit("changed bound tool: ");
+        reveal_strlit("fmt"); reveal_strlit("text"); reveal_strlit("rust");
+        reveal_strlit("changed bound tool: fmt"); reveal_strlit("changed bound tool: text");
+        reveal_strlit("changed bound tool: rust");
+    }
+    assert(f("fmt"@) =~= "changed bound tool: fmt"@);
+    assert(f("text"@) =~= "changed bound tool: text"@);
+    assert(f("rust"@) =~= "changed bound tool: rust"@);
+    assert(set!["fmt"@,"text"@].contains("fmt"@));
+    assert(set!["fmt"@,"text"@].contains("text"@));
+    assert(set!["fmt"@].contains("fmt"@));
+    assert(set!["rust"@,"fmt"@].contains("rust"@));
+    assert(set!["rust"@,"fmt"@].contains("fmt"@));
+    assert(set!["fmt"@,"text"@].map(f).contains(f("fmt"@)));
+    assert(set!["fmt"@,"text"@].map(f).contains(f("text"@)));
+    assert(set!["fmt"@].map(f).contains(f("fmt"@)));
+    assert(set!["rust"@,"fmt"@].map(f).contains(f("rust"@)));
+    assert(set!["rust"@,"fmt"@].map(f).contains(f("fmt"@)));
+    assert(set!["fmt"@,"text"@].map(f) =~= set![f("fmt"@),f("text"@)]);
+    assert(set!["fmt"@].map(f) =~= set![f("fmt"@)]);
+    assert(set!["rust"@,"fmt"@].map(f) =~= set![f("rust"@),f("fmt"@)]);
+    assert(notes[test@] =~= set!["prior"@,"changed bound tool: fmt"@,
+        "changed bound tool: text"@,"changed bound tool: rust"@]);
+    assert(notes[other@] =~= set!["changed bound tool: fmt"@]);
+    let ghost added=binding_notes(notes,true,seq![(&other,Set::empty())]);
+    assert(added[other@] =~= notes[other@].insert("changed environment"@));
+    assert(added[test@]==notes[test@]);
+}
+
 /// The second unit may refer to an earlier test. Both causes and all
 /// independent plan limits must survive in the same explanation.
 fn report_move_preserves_all_prior_causes(test:String,other:String,a:String,b:String)

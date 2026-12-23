@@ -1254,7 +1254,7 @@ pub fn file_row_seeds(
 }
 // Scoped CI owns legacy seeds and selections; it consumes only shared union/closure mechanics.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary db8cc02b418cbe9883845f6ca62d19f2f438ccd9895bb9f5fe1b93f761d9cf0a Supply endpoint inputs to binding_changes and query_closure. Serialize selection_record and supply selected_owners with the previous snapshot and selected tests.
+// verus-boundary df6f9683ee6bcbdbeef013524f2ccdef56adb196d71d8949591cd71e91163b61 Project both endpoints and prior causes into binding_changes before querying the graph. Serialize selection_record and supply selected_owners with the previous snapshot and selected tests.
 fn ci_impact(
     query: &Query<'_>,
     registration: &str,
@@ -1280,7 +1280,8 @@ fn ci_impact(
         seed_changes(old, new, &mut seeds, &mut extras);
         plan_changes(query, registration, old, new, &mut extras)?;
         let changed_tools = changed(&old.tools, &new.tools);
-        let (environment, changes) = binding_changes(
+        binding_changes(
+            &mut extras,
             &changed_tools,
             &old.policy.environment.iter().collect::<Vec<_>>(),
             &new.policy.environment.iter().collect::<Vec<_>>(),
@@ -1295,10 +1296,6 @@ fn ci_impact(
                 )
             },
         );
-        for (test, tools) in changes {
-            let reasons = extras.entry(test.clone()).or_default();
-            binding_reasons(reasons, environment, &tools.iter().collect::<Vec<_>>());
-        }
     }
     let empty = BTreeSet::new();
     let before = old.map(|s| &s.edges).unwrap_or(&empty);
@@ -5348,15 +5345,19 @@ spec fn hit_rows<'a>(hits:Seq<BindingHit<'a>>) -> Seq<(&'a String,Set<Seq<char>>
     hits.map_values(|hit:BindingHit| (hit.0,hit.1.deep_view()))
 }
 
+spec fn valid_hits(hits:Seq<BindingHit>) -> bool {
+    forall|j:int| 0<=j<hits.len() ==> vstd::std_specs::btree::btree_set_inv(&(#[trigger] hits[j]).1)
+}
+
 fn collect_bindings<'a,T>(out:&mut Vec<BindingHit<'a>>,rows:&[TestOps<'a>],
     ops:&OperationTable<T>,changed:&Tools,environment:bool)
-    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+    requires valid_hits(old(out)@),vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(ops),
-    ensures hit_rows(final(out)@) == hit_rows(old(out)@) + binding_hits(rows@,ops,changed,environment),
+    ensures valid_hits(final(out)@),hit_rows(final(out)@) == hit_rows(old(out)@) + binding_hits(rows@,ops,changed,environment),
 {
     let ghost keep = |row:TestOps| environment || hits_for(row,ops,changed) != Set::empty();
     for i in 0..rows.len()
-        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        invariant valid_hits(out@),vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
             vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(ops),
             keep == (|row:TestOps| environment || hits_for(row,ops,changed) != Set::empty()),
             hit_rows(out@) == hit_rows(old(out)@) + binding_hits(rows@.take(i as int),ops,changed,environment),
@@ -5411,17 +5412,18 @@ fn environment_changed(a:&[Literal],b:&[Literal],x:&[&String],y:&[&String]) -> (
 /// Skip both scans when neither tools nor environment changed. Otherwise
 /// retain each endpoint's matches, even for tests removed on the other side.
 fn binding_changes<'a,T,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
-    changed:&Tools,a:&[Literal],b:&[Literal],x:&[&String],y:&[&String],
+    notes:&mut ReasonTable,changed:&Tools,a:&[Literal],b:&[Literal],x:&[&String],y:&[&String],
     before:&OperationTable<T>,after:&OperationTable<T>,read:F)
-    -> (out:(bool,Vec<BindingHit<'a>>))
-    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+    requires ready_reasons(old(notes)),vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_set_inv(changed),vstd::std_specs::btree::btree_map_inv(before),
         vstd::std_specs::btree::btree_map_inv(after),
         changed@.len() > 0 || !same_literals(a@,b@) || !aligned(x@,y@) ==> read.requires(()),
-    ensures out.0 == (!same_literals(a@,b@) || !aligned(x@,y@)),
-        if changed@.len() == 0 && same_literals(a@,b@) && aligned(x@,y@) {out.1.len() == 0}
-        else {exists|a:Vec<TestOps>,b:Vec<TestOps>| #[trigger] read.ensures((),(a,b)) &&
-            hit_rows(out.1@) == binding_hits(a@,before,changed,out.0) + binding_hits(b@,after,changed,out.0)},
+    ensures ready_reasons(final(notes)),
+        if changed@.len() == 0 && same_literals(a@,b@) && aligned(x@,y@) {final(notes).deep_view()==old(notes).deep_view()}
+        else {exists|left:Vec<TestOps>,right:Vec<TestOps>| #[trigger] read.ensures((),(left,right)) &&
+            ({let env = !same_literals(a@,b@) || !aligned(x@,y@);
+            final(notes).deep_view()==binding_notes(old(notes).deep_view(),env,
+                binding_hits(left@,before,changed,env) + binding_hits(right@,after,changed,env))})},
 {
     let environment=environment_changed(a,b,x,y);
     let mut out=Vec::new();
@@ -5431,33 +5433,111 @@ fn binding_changes<'a,T,F:FnOnce()->(Vec<TestOps<'a>>,Vec<TestOps<'a>>)>(
         collect_bindings(&mut out,&a,before,changed,environment);
         assert(hit_rows(out@) =~= binding_hits(a@,before,changed,environment));
         collect_bindings(&mut out,&b,after,changed,environment);
+        note_bindings(notes,environment,&out);
         assert(read.ensures((),(a,b)));
     }
-    (environment,out)
 }
 
-/// Merge into earlier plan and action reasons without dropping either
-/// endpoint. A tool-only change must not be reported as an environment edit.
-fn binding_reasons(reasons:&mut std::collections::BTreeSet<String>,environment:bool,tools:&[&String])
+/// Iterate the original tool set. The same test can occur at both
+/// endpoints, and its earlier plan and scheduling causes remain in force.
+pub(crate) open spec fn tool_notes(prior:Set<Seq<char>>,environment:bool,tools:Set<Seq<char>>)
+    -> Set<Seq<char>>
+{
+    let base=if environment {prior.insert("changed environment"@)} else {prior};
+    base.union(tools.map(|tool:Seq<char>| "changed bound tool: "@ + tool))
+}
+
+fn binding_reasons(reasons:&mut Tools,environment:bool,tools:&Tools)
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
-        vstd::std_specs::btree::btree_set_inv(old(reasons)),
+        vstd::std_specs::btree::btree_set_inv(old(reasons)),vstd::std_specs::btree::btree_set_inv(tools),
     ensures vstd::std_specs::btree::btree_set_inv(final(reasons)),
-        forall|r:Seq<char>| #[trigger] final(reasons).deep_view().contains(r) <==>
-            old(reasons).deep_view().contains(r) || (environment && r == "changed environment"@) ||
-            exists|j:int| 0 <= j < tools.len() && r == "changed bound tool: "@ + tools@[j]@,
+        final(reasons).deep_view()==tool_notes(old(reasons).deep_view(),environment,tools.deep_view()),
 {
     if environment {reasons.insert("changed environment".to_string());}
-    for i in 0..tools.len()
+    let mut iter=tools.iter();
+    let ghost names=iter.remaining();
+    let mut i=0;
+    while i<tools.len()
         invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
             vstd::std_specs::btree::btree_set_inv(reasons),
+            names.unref().to_set()==tools@,i<=names.len()==tools.len(),iter.remaining()==names.skip(i as int),
             forall|r:Seq<char>| #[trigger] reasons.deep_view().contains(r) <==>
-                old(reasons).deep_view().contains(r) || (environment && r == "changed environment"@) ||
-                exists|j:int| 0 <= j < i && r == "changed bound tool: "@ + tools@[j]@,
+                old(reasons).deep_view().contains(r) || (environment && r=="changed environment"@) ||
+                exists|j:int| 0<=j<i && r=="changed bound tool: "@ + names[j]@,
+        decreases tools.len()-i,
     {
+        let tool=iter.next().unwrap();
+        assert(tool==names[i as int]);
         let mut reason="changed bound tool: ".to_string();
-        reason.push_str(tools[i].as_str());
+        reason.push_str(tool.as_str());
         reasons.insert(reason);
+        i+=1;
+        assert(iter.remaining() =~= names.skip(i as int));
     }
+    assert forall|tool:Seq<char>| #[trigger] tools.deep_view().contains(tool) <==>
+        (exists|j:int| 0<=j<names.len() && names[j]@==tool) by {
+        if tools.deep_view().contains(tool) {
+            let k=choose|k:String| tools@.contains(k) && k@==tool;
+            let j=choose|j:int| 0<=j<names.len() && names.unref()[j]==k;
+            assert(*names[j]==k);
+        } else if exists|j:int| 0<=j<names.len() && names[j]@==tool {
+            let j=choose|j:int| 0<=j<names.len() && names[j]@==tool;
+            assert(names.unref()[j]==*names[j]);
+            assert(tools@.contains(*names[j]));
+        }
+    }
+    let ghost keys=tools.deep_view();
+    let ghost named=|tool:Seq<char>| "changed bound tool: "@ + tool;
+    assert forall|r:Seq<char>| #[trigger] keys.map(named).contains(r) <==>
+        (exists|j:int| 0<=j<names.len() && r==named(names[j]@)) by {
+        if keys.map(named).contains(r) {
+            let k=choose|k:Seq<char>| keys.contains(k) && r==named(k);
+            let j=choose|j:int| 0<=j<names.len() && names[j]@==k;
+            assert(r==named(names[j]@));
+        } else if exists|j:int| 0<=j<names.len() && r==named(names[j]@) {
+            let j=choose|j:int| 0<=j<names.len() && r==named(names[j]@);
+            assert(keys.contains(names[j]@));
+            assert(keys.map(named).contains(named(names[j]@)));
+        }
+    }
+    assert(reasons.deep_view() =~= tool_notes(old(reasons).deep_view(),environment,tools.deep_view()));
+}
+
+pub(crate) open spec fn binding_notes(prior:Reasons,env:bool,hits:Seq<(&String,Set<Seq<char>>)>) -> Reasons
+    decreases hits.len(),
+{
+    if hits.len()==0 {prior} else {
+        let earlier=binding_notes(prior,env,hits.drop_last());
+        let (test,tools)=hits.last();
+        let before=if earlier.contains_key(test@) {earlier[test@]} else {Set::empty()};
+        earlier.insert(test@,tool_notes(before,env,tools))
+    }
+}
+
+fn note_bindings(rows:&mut ReasonTable,environment:bool,hits:&[BindingHit])
+    requires ready_reasons(old(rows)),
+        valid_hits(hits@),
+    ensures ready_reasons(final(rows)),
+        final(rows).deep_view()==binding_notes(old(rows).deep_view(),environment,hit_rows(hits@)),
+{
+    for i in 0..hits.len()
+        invariant ready_reasons(rows),
+            valid_hits(hits@),
+            rows.deep_view()==binding_notes(old(rows).deep_view(),environment,hit_rows(hits@).take(i as int)),
+    {
+        let (test,tools)=&hits[i];
+        assert(hit_rows(hits@).take(i+1).drop_last() =~= hit_rows(hits@).take(i as int));
+        assert(hit_rows(hits@).take(i+1).last()==(*test,tools.deep_view()));
+        if let Some(current)=rows.get_mut(*test) {
+            binding_reasons(current,environment,tools);
+        } else {
+            let mut current=Tools::new();
+            assert(current.deep_view() =~= Set::empty());
+            binding_reasons(&mut current,environment,tools);
+            rows.insert((*test).clone(),current);
+        }
+    }
+    assert(hit_rows(hits@).take(hits.len() as int) =~= hit_rows(hits@));
 }
 
 pub fn extra_selection<F: FnOnce() -> bool>(environment: bool, changed_tool: F) -> (selected: bool)
