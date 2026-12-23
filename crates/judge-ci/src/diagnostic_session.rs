@@ -110,11 +110,11 @@ pub fn setup<T,E>(reply: Result<Reply<T>,E>) -> (state: Setup<T,E>)
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 4b05c7548952a0bcc0d3f879217ae0a5697710fcb00bfbbb8827f6b24ee84981 Encode the error code and native diagnostic message as JSON.
-pub(super) fn failure(code: &str, message: impl Into<String>) -> Value {
+// verus-boundary 55a6451d69b3ed63d2cc125beda8b3b44753b14ffb64434efd99bae52584fa66 Encode the error code and native diagnostic message as JSON.
+pub(super) fn failure(code: &str, message: impl AsRef<str>) -> Value {
     json!({"schema":"chrono-error/v1", "error":{
         "type":"chrono_judge_ci::diagnostic_session", "code":code,
-        "message":message.into(), "context":{}, "source":null
+        "message":message.as_ref(), "context":{}, "source":null
     }})
 }
 

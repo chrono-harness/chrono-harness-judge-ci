@@ -607,10 +607,112 @@ pub fn post_snapshot(rows: &mut Vec<CheckResult>, checked: Result<(),String>)
     }
 }
 
+/// The sealed policy alone enables diagnostics. A tool path only overrides the default.
+pub fn diagnostic_program<T>(policy: Option<&T>, configured: Option<&String>)
+    -> (program: Option<String>)
+    ensures match policy {
+        None => program is None,
+        Some(_) => program is Some && match configured {
+            Some(path) => program.unwrap()@ == path@,
+            None => program.unwrap()@ == "chrono-diagnostics"@,
+        },
+    },
+{
+    if policy.is_none() { return None; }
+    Some(match configured {
+        Some(path) => path.clone(),
+        None => "chrono-diagnostics".to_string(),
+    })
+}
+
+/// A failing reader must not hide earlier diagnostics or replace the opening evidence.
+pub fn finish_reader<E, T, D, F, O, M>(
+    evidence: E, closed: Result<T, String>, errors: &mut Vec<D>, finish: F, opening: O, encode: M,
+) -> (facts: T)
+    where F: FnOnce(E, T) -> T, O: FnOnce(E) -> T, M: FnOnce(&'static str, String) -> D,
+    requires match closed {
+        Ok(value) => finish.requires((evidence, value)),
+        Err(error) => opening.requires((evidence,)) && encode.requires(("E_GIT_FACTS", error)),
+    },
+    ensures match closed {
+        Ok(value) => finish.ensures((evidence, value), facts) && final(errors)@ == old(errors)@,
+        Err(error) => opening.ensures((evidence,), facts)
+            && exists|row:D| #[trigger] encode.ensures(("E_GIT_FACTS", error), row)
+                && final(errors)@ == old(errors)@.push(row),
+    },
+{
+    match closed {
+        Ok(value) => finish(evidence, value),
+        Err(error) => {
+            let row = encode("E_GIT_FACTS", error);
+            assert(encode.ensures(("E_GIT_FACTS", error), row));
+            errors.push(row);
+            opening(evidence)
+        },
+    }
+}
+
+/// Append project messages after the diagnostic session and Git reader in their original order.
+pub fn finish_diagnostics<'a, D, F: Fn(&'static str, &'a String) -> D>(
+    rows: &mut Vec<CheckResult>, status: &mut Status, mut errors: Vec<D>, projects: &'a [String],
+    encode: F,
+) -> (reported: Option<Vec<D>>)
+    requires forall|i:int| 0 <= i < projects.len() ==>
+        #[trigger] encode.requires(("E_PROJECT_TRACE", &projects@[i])),
+    ensures
+        reported.is_none() == (errors.len() == 0 && projects.len() == 0),
+        match reported {
+            None => final(rows)@ == old(rows)@ && *final(status) == *old(status),
+            Some(all) => {
+                &&& all.len() == errors.len() + projects.len()
+                &&& all@.take(errors.len() as int) == errors@
+                &&& forall|i:int| errors.len() <= i < all.len() ==>
+                    encode.ensures(("E_PROJECT_TRACE", &projects@[i - errors.len()]), #[trigger] all@[i])
+                &&& *final(status) == Status::Failed
+                &&& final(rows).len() == old(rows).len() + 1
+                &&& final(rows)@.drop_last() == old(rows)@
+                &&& final(rows)@.last().id@ == "ci.execution-diagnostics"@
+                &&& final(rows)@.last().status == Status::Failed
+            },
+        },
+{
+    let ghost prefix = errors@;
+    let mut i = 0;
+    while i < projects.len()
+        invariant
+            i <= projects.len(), errors.len() == prefix.len() + i,
+            errors@.take(prefix.len() as int) == prefix,
+            forall|j:int| 0 <= j < projects.len() ==>
+                #[trigger] encode.requires(("E_PROJECT_TRACE", &projects@[j])),
+            forall|j:int| 0 <= j < i ==>
+                encode.ensures(("E_PROJECT_TRACE", &projects@[j]), #[trigger] errors@[prefix.len() + j]),
+        decreases projects.len() - i,
+    {
+        let row = encode("E_PROJECT_TRACE", &projects[i]);
+        assert(encode.ensures(("E_PROJECT_TRACE", &projects@[i as int]), row));
+        errors.push(row);
+        assert(errors@.take(prefix.len() as int) =~= prefix);
+        i += 1;
+    }
+    if let Some(failed) = diagnostic_status(rows, errors.len()) {
+        assert forall|k:int| prefix.len() <= k < errors.len() implies
+            encode.ensures(("E_PROJECT_TRACE", &projects@[k - prefix.len()]), #[trigger] errors@[k]) by {
+            let j = k - prefix.len();
+            assert(encode.ensures(("E_PROJECT_TRACE", &projects@[j]), errors@[prefix.len() + j]));
+        }
+        *status = failed;
+        Some(errors)
+    } else {
+        None
+    }
+}
+
 pub fn diagnostic_status(rows: &mut Vec<CheckResult>, errors: usize) -> (status: Option<Status>)
     ensures if errors == 0 { status.is_none() && final(rows)@ == old(rows)@ }
         else { status == Some(Status::Failed) && final(rows).len() == old(rows).len() + 1 &&
-            final(rows)@.drop_last() == old(rows)@ && report_status(final(rows)@) == Status::Failed },
+            final(rows)@.drop_last() == old(rows)@ && report_status(final(rows)@) == Status::Failed &&
+            final(rows)@.last().id@ == "ci.execution-diagnostics"@ &&
+            final(rows)@.last().status == Status::Failed },
 {
     if errors == 0 { return None; }
     Some(diagnostic_failure(rows))

@@ -11,6 +11,46 @@ mod expectation;
 use expectation::expect;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+fn late_diagnostics_follow_the_original_business_row() {
+    let marker = "custom".to_string();
+    let disabled = policy::diagnostic_program::<u8>(None, Some(&marker));
+    let fallback = policy::diagnostic_program(Some(&1u8), None);
+    let chosen = policy::diagnostic_program(Some(&1u8), Some(&marker));
+    assert(disabled is None && fallback.unwrap()@ == "chrono-diagnostics"@);
+    assert(chosen.unwrap()@ == "custom"@);
+    let mut errors = vec![1u8];
+    let merge = |_: u8, value: u8| -> (v: u8) ensures v == value { value };
+    let opening = |before: u8| -> (v: u8) ensures v == before { before };
+    let git = |code: &'static str, message: String| -> (v: u8)
+        ensures v == if code@ == "E_GIT_FACTS"@ && message@ == "exit 9"@ { 2u8 } else { 0u8 },
+    { if code == "E_GIT_FACTS" && message.as_str() == "exit 9" { 2u8 } else { 0u8 } };
+    let facts = policy::finish_reader(5u8, Err("exit 9".to_string()), &mut errors, merge, opening, git);
+    assert(facts == 5 && errors@ =~= seq![1u8, 2u8]);
+    let mut rows = vec![CheckResult {
+        id: "build".to_string(), status: Status::Passed, cause: String::new(), exit_code: Some(0),
+    }];
+    let mut status = Status::Passed;
+    let projects = vec!["third".to_string(), "fourth".to_string()];
+    let encode = |code: &'static str, message: &String| -> (v: u8)
+        ensures v == if code@ != "E_PROJECT_TRACE"@ { 0u8 }
+            else if message@ == "third"@ { 3u8 } else { 4u8 },
+    { if code != "E_PROJECT_TRACE" { 0u8 } else if message.as_str() == "third" { 3u8 } else { 4u8 } };
+    let all = policy::finish_diagnostics(&mut rows, &mut status, errors, projects.as_slice(), encode);
+    assert(all is Some);
+    let records = all.unwrap();
+    assert(records.len() == 4);
+    assert(records@.take(2) =~= seq![1u8, 2u8]);
+    assert(records[2] == 3 && records[3] == 4);
+    assert(records@ =~= seq![1u8, 2u8, 3u8, 4u8]);
+    assert(status == Status::Failed && rows.len() == 2);
+    assert(rows@.drop_last()[0] == rows[0]);
+    assert(rows[0].id@ == "build"@ && rows[0].exit_code == Some(0));
+    assert(rows[1].id@ == "ci.execution-diagnostics"@ && rows[1].status == Status::Failed);
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn file_identity_checks_the_opened_descriptor_before_hashing() {

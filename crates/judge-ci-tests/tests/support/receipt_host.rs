@@ -393,7 +393,9 @@ fn mock() {
                     println!("unexpected");
                 }
             }
-            if operation == "git-facts-v1" && matches!(fault, "reader-exit" | "coordinates-exit") {
+            if operation == "git-facts-v1"
+                && matches!(fault, "reader-exit" | "coordinates-exit" | "late-errors")
+            {
                 std::process::exit(9);
             }
         }
@@ -550,7 +552,7 @@ fn trace_events(fault: &str) {
             if fault == "trace-exit" {
                 std::process::exit(9);
             }
-            if fault == "trace-stderr" {
+            if matches!(fault, "trace-stderr" | "late-errors") {
                 eprintln!("late diagnostic error");
             }
             return;
@@ -1357,8 +1359,13 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             } else {
                 json!([test])
             };
-            json!({"results":{"plan":"fixed","selected":selected,"tests":tests,
-                "executed":rows,"blocked":blocked,"operation_state":{"sample":"terminal"}}})
+            let mut reply = json!({"results":{"plan":"fixed","selected":selected,"tests":tests,
+                "executed":rows,"blocked":blocked,"operation_state":{"sample":"terminal"}}});
+            if fault == "late-errors" {
+                reply["diagnostic_error"] = json!("first project error");
+                eprint!("second project error");
+            }
+            reply
         }
         "check-plan-receipts-v1" => {
             assert_eq!(q["plan"]["identity"], "fixed");
