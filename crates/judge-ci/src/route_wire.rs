@@ -145,25 +145,36 @@ pub(crate) struct Method {
     pub output_contract: Option<OutputContract>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Plan {
+verus! {
+#[cfg_attr(not(verus_keep_ghost),derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost),serde(deny_unknown_fields))]
+pub struct Plan {
     pub operations: Vec<String>,
-    #[serde(with = "crate::route_wire::timeout_wire")]
+    #[cfg_attr(not(verus_keep_ghost),serde(with = "crate::route_wire::timeout_wire"))]
     pub timeout_seconds: u64,
     pub output_limit_bytes: usize,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub operation_bounds: BTreeMap<String, Bounds>,
+    #[cfg_attr(not(verus_keep_ghost),serde(default, skip_serializing_if = "BTreeMap::is_empty"))]
+    pub operation_bounds: std::collections::BTreeMap<String, Bounds>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Bounds {
-    #[serde(with = "crate::route_wire::timeout_wire")]
+#[cfg_attr(not(verus_keep_ghost),derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost),serde(deny_unknown_fields))]
+pub struct Bounds {
+    #[cfg_attr(not(verus_keep_ghost),serde(with = "crate::route_wire::timeout_wire"))]
     timeout_seconds: u64,
     output_limit_bytes: usize,
+}
+
+#[cfg(verus_keep_ghost)]
+pub type PlanView=(Seq<Seq<char>>,u64,usize,Map<String,Bounds>);
+
+#[cfg(verus_keep_ghost)]
+impl DeepView for Plan {
+    type V=PlanView;
+    open spec fn deep_view(&self)->PlanView {
+        (self.operations.deep_view(),self.timeout_seconds,self.output_limit_bytes,self.operation_bounds@)
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]

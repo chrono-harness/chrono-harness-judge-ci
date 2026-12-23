@@ -1750,6 +1750,8 @@ mod scoped_chain {
         Collection,
         AdoptAssignments,
         CandidateAssignment,
+        EmptyTail,
+        DuplicateTail,
         MultipleActions,
         MovedAction,
         Rebound,
@@ -2241,6 +2243,8 @@ mod scoped_chain {
                     | FirstRemovedAndMissing
                     | FirstBadProjects
                     | MissingTarget
+                    | DuplicateTail
+                    | EmptyTail
             );
         let reached_closure = reached_assignments
             && !matches!(case, ScheduleError | AdoptAssignments | CandidateAssignment);
@@ -2399,9 +2403,30 @@ mod scoped_chain {
                                     json!([{"operation":plan["operations"][0],"owner":owner}]);
                             }
                         }
+                        if matches!(case, DuplicateTail | EmptyTail)
+                            && calls
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .filter(|s| *s == "scoped-execution-v1")
+                                .count()
+                                == 2
+                        {
+                            let row = bindings["test:tool"][0].clone();
+                            assert_eq!(row, json!({"owner":"project:app","operation":"lint"}));
+                            bindings["test:tool"] = if case == EmptyTail {
+                                json!([])
+                            } else {
+                                json!([row,{"owner":"project:app","operation":"build"}])
+                            };
+                        }
                         bindings
                     }
                     "check-unit-assignments-v1" => {
+                        assert!(
+                            !matches!(case, EmptyTail | DuplicateTail),
+                            "{case:?} reached assignment"
+                        );
                         assert!(cmd.program.ends_with("/routes"));
                         let endpoint = if input["plans"].get("test:old").is_some() {
                             &old_profile
@@ -2927,6 +2952,17 @@ mod scoped_chain {
         assert!(old.contains(&json!("changed bound tool: fmt")));
         assert!(old.contains(&json!("changed environment")));
         assert_eq!(result.removed["test:old"].as_deref(), Some(TEST));
+    }
+
+    #[test]
+    fn empty_and_ambiguous_last_test_stop_before_assignment() {
+        for case in [Case::EmptyTail, Case::DuplicateTail] {
+            let error = run(case).err().unwrap();
+            assert!(
+                error.ends_with("E_TEST_BINDING: duplicate test identity test:tool"),
+                "{case:?} {error}"
+            );
+        }
     }
 
     #[test]

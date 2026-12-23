@@ -13,6 +13,59 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// A malformed tail must not return partial ownership or operation tables.
+/// When several rows are malformed, the first one determines the diagnostic.
+fn last_registration_is_checked(a:String,b:String,c:String,
+    one:Vec<policy::judge_request::TestBinding>,none:Vec<policy::judge_request::TestBinding>,
+    two:Vec<policy::judge_request::TestBinding>)
+    requires a@!=b@,a@!=c@,b@!=c@,one.len()==1,none.len()==0,two.len()==2,
+{
+    use policy::judge_request::indexed_bindings;
+    let ghost valid=seq![(&a,&one),(&b,&one)];
+    reveal_with_fuel(indexed_bindings,5);
+    assert(indexed_bindings(valid.push((&c,&two)))==Err(c@));
+    assert(indexed_bindings(valid.push((&c,&none)))==Err(c@));
+    assert(indexed_bindings(seq![(&a,&one),(&b,&two),(&c,&none)])==Err(b@));
+}
+
+/// Distinct keys and unequal field values make key, owner and operation
+/// substitutions observable in the two independent downstream lookups.
+fn ownership_keeps_each_operation(a:String,b:String,x:Vec<policy::judge_request::TestBinding>,
+    y:Vec<policy::judge_request::TestBinding>)
+    requires a@!=b@,x.len()==1,y.len()==1,
+{
+    use policy::judge_request::indexed_bindings;
+    let ghost paired=indexed_bindings(seq![(&a,&x),(&b,&y)]);
+    reveal_with_fuel(indexed_bindings,3);
+    assert(paired matches Ok((owners,ops)) &&
+        owners[a@]==x@[0].owner@ && ops[a@]==x@[0].operation@ &&
+        owners[b@]==y@[0].owner@ && ops[b@]==y@[0].operation@ &&
+        (owners.dom() =~= set![a@,b@]) && (ops.dom() =~= set![a@,b@]));
+}
+
+fn limits_follow_both_tests(a:String,b:String,x:Vec<String>,y:Vec<String>)
+    requires a@!=b@,
+{
+    use policy::judge_request::scoped_plans;
+    let ghost plans=scoped_plans(seq![(&a,&x),(&b,&y)],7,4096);
+    reveal_with_fuel(scoped_plans,3);
+    assert(plans.dom() =~= set![a@,b@]);
+    assert(plans[a@]==(x.deep_view(),7u64,4096usize,Map::empty()));
+    assert(plans[b@]==(y.deep_view(),7u64,4096usize,Map::empty()));
+}
+
+fn current_bindings_keep_the_tail(a:String,b:String,x:policy::timeout_bounds::Plan,
+    y:policy::timeout_bounds::Plan)
+    requires a@!=b@,
+{
+    use policy::judge_request::bound_ops;
+    let ghost ops=bound_ops(seq![(&a,&x),(&b,&y)]);
+    reveal_with_fuel(bound_ops,3);
+    assert(ops.dom() =~= set![a@,b@]);
+    assert(ops[a@]==x.operations.deep_view());
+    assert(ops[b@]==y.operations.deep_view());
+}
+
 /// Repeated hits on separate endpoints must retain a prior cause and
 /// every distinct tool, even with no environment change.
 fn both_tool_sets_survive(test:String,other:String)
@@ -775,9 +828,9 @@ fn snapshot_declarations_bind_one_action_and_check_tool_before_arguments() {
     assert_eq!(owner_namespace(true, "scripts"), "script");
     assert_eq!(owner_namespace(true, "projects"), "project");
     assert_eq!(owner_namespace(false, "scripts"), "project");
-    assert_eq!(sole_binding(Vec::<u8>::new()), None);
-    assert_eq!(sole_binding(vec![7]), Some(7));
-    assert_eq!(sole_binding(vec![7, 7]), None);
+    assert_eq!(sole_binding(&[] as &[u8]), None);
+    assert_eq!(sole_binding(&[7]), Some(&7));
+    assert_eq!(sole_binding(&[7, 7]), None);
     let args = ["é".to_owned(), "".to_owned(), "bad\0arg".to_owned()];
     assert!(matches!(
         action_issue(true, false, true, &args),
