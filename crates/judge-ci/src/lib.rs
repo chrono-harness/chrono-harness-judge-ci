@@ -2333,7 +2333,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 27d544f46b50fc40159da7f5e94b1a5923e8476bb26ab966957325be61d8b160 Read Git snapshots and supply commands to assign_endpoints. Pass the observed repair set to ci_impact and the registered endpoint to consumption, registration and source planning.
+// verus-boundary afaf1caf267c380ba75d7cf77e00ed7d59520cc81f95123a4a59c5c19886be5c Read Git snapshots and supply the observed repairs and callbacks to inventory_impact. Supply changed to adoption_paths and pass the resulting paths to consumption. Bind the registered endpoint for registration and source planning.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2404,30 +2404,23 @@ fn inventory_profile<I: Write, O: Read, C>(
         false,
     )?;
     let repaired_files = repaired_inventory(req, reader, &p, base, old.as_ref(), &new)?;
-    if let Some(base_tree) = old
-        .as_ref()
-        .map(|snapshot| &snapshot.tree)
-        .or(unregistered_base.as_ref())
-    {
-        FilemapReservations::check_delta(
-            old.as_ref()
-                .and_then(|snapshot| snapshot.reservations.as_ref()),
-            new.reservations.as_ref(),
-            base_tree,
-            &new.tree,
-        )?;
-    }
-    assign_endpoints(old.as_ref(), &new, |endpoint| {
-        units::assignments(root, &query, &new.tools, endpoint)
-    })?;
-    let (mut paths, mut selected, mut selection_explanation, affected) = ci_impact(
-        &query,
-        program,
-        root,
-        old.as_ref(),
+    let (impact_paths, mut selected, mut selection_explanation, affected) = inventory_impact(
+        old.as_ref().map(|s| (s, &s.tree)),
+        unregistered_base.as_ref(),
         &new,
-        base,
         &repaired_files,
+        |prior, tree, candidate| {
+            FilemapReservations::check_delta(
+                prior.and_then(|s| s.reservations.as_ref()),
+                candidate.reservations.as_ref(),
+                tree,
+                &candidate.tree,
+            )
+        },
+        |endpoint| units::assignments(root, &query, &new.tools, endpoint),
+        |prior, candidate, repaired| {
+            ci_impact(&query, program, root, prior, candidate, base, repaired)
+        },
     )?;
     let adoption = wire::source_adoption(
         bound,
@@ -2435,28 +2428,25 @@ fn inventory_profile<I: Write, O: Read, C>(
         req.base.as_deref(),
         &req.config_path,
     );
-    if let Some(base_tree) = unregistered_base {
-        // The candidate's file rows are being adopted for the first time.
-        // Select the whole new inventory while reporting the actual Git delta.
-        match adoption_issue(
-            first_absent(&base_tree.keys().collect::<Vec<_>>(), &new.tree),
-            || first_absent(&new.tree.keys().collect::<Vec<_>>(), &new.files),
-        ) {
-            Some(AdoptionIssue::Removed(path)) => {
-                return Err(format!(
-                    "adoption has no previous registration for removed path: {path}"
-                ));
-            }
-            Some(AdoptionIssue::Missing(path)) => {
-                return Err(format!("adoption candidate omits tracked file: {path}"));
-            }
-            None => {}
+    let (paths, counts) = adoption_paths(
+        unregistered_base.as_ref(),
+        &new.tree,
+        &new.files,
+        impact_paths,
+        changed,
+    )
+    .map_err(|issue| match issue {
+        AdoptionIssue::Removed(path) => {
+            format!("adoption has no previous registration for removed path: {path}")
         }
-        paths = changed(&base_tree, &new.tree);
+        AdoptionIssue::Missing(path) => format!("adoption candidate omits tracked file: {path}"),
+    })?;
+    if let Some((base_files, candidate_files)) = counts {
         selection_explanation["registration_adoption"] = object!({
-            "base": base, "base_files": base_tree.len(), "candidate_files": new.tree.len()
+            "base": base, "base_files": base_files, "candidate_files": candidate_files
         });
     }
+    drop(unregistered_base);
     let registered = registered_endpoint(base, old.as_ref());
     let consumption = consumption::check_scoped(
         &(&*reader, root.as_path()),
@@ -3666,17 +3656,76 @@ fn transition_mode<T>(input:&InventoryMode,environment:T) -> (mode:TransitionMod
     else {TransitionMode::Schedule}
 }
 
+/// A stored snapshot supplies both its declarations and its tree.
+/// An unregistered base supplies only a tree. No baseline means no check.
+#[verifier::prophetic]
+pub(crate) open spec fn reservations<'a,T,K,C:FnOnce(Option<&'a T>,&'a K,&'a T)->Result<(),String>>(
+    old:Option<(&'a T,&'a K)>,first:Option<&'a K>,new:&'a T,check:C,result:Result<(),String>)->bool {
+    match (old,first) {
+        (Some((snapshot,tree)),_)=>check.ensures((Some(snapshot),tree,new),result),
+        (None,Some(tree))=>check.ensures((None,tree,new),result),
+        (None,None)=>result==Ok(()),
+    }
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn assigned<'a,T,A:Fn(&'a T)->Result<(),String>>(
+    previous:Option<&'a T>,candidate:&'a T,assign:A,result:Result<(),String>)->bool {
+    match previous {
+        None => assign.ensures((candidate,),result),
+        Some(old) => (result.is_err() && assign.ensures((old,),result))
+            || (assign.ensures((old,),Ok(())) && assign.ensures((candidate,),result)),
+    }
+}
+
+/// Keep the first refusal. Only successful checks authorize impact for
+/// this pair of snapshots and the original repair set.
+pub(crate) fn inventory_impact<'a,T,K,P,U,
+    C:FnOnce(Option<&'a T>,&'a K,&'a T)->Result<(),String>,
+    A:Fn(&'a T)->Result<(),String>,
+    I:FnOnce(Option<&'a T>,&'a T,&'a P)->Result<U,String>>(
+    old:Option<(&'a T,&'a K)>,first:Option<&'a K>,new:&'a T,repairs:&'a P,
+    check:C,assign:A,impact:I)->(out:Result<U,String>)
+    requires match (old,first) {
+            (Some((s,t)),_)=>check.requires((Some(s),t,new)),
+            (None,Some(t))=>check.requires((None,t,new)),
+            _=>true,
+        },
+        reservations(old,first,new,check,Ok(())) ==> (
+            (old matches Some((s,_)) ==> assign.requires((s,))) &&
+            ((old.is_none() || (old matches Some((s,_)) && assign.ensures((s,),Ok(()))))
+                ==> assign.requires((new,)))),
+        ({
+            let previous=match old {Some((s,_))=>Some(s),None=>None};
+            reservations(old,first,new,check,Ok(())) && assigned(previous,new,assign,Ok(()))
+                ==> impact.requires((previous,new,repairs))
+        }),
+    ensures ({
+        let previous=match old {Some((s,_))=>Some(s),None=>None};
+        (out matches Err(e) && reservations(old,first,new,check,Err(e))) ||
+        (reservations(old,first,new,check,Ok(())) && (
+            (out matches Err(e) && assigned(previous,new,assign,Err(e))) ||
+            (assigned(previous,new,assign,Ok(())) && impact.ensures((previous,new,repairs),out))))
+    }),
+{
+    let previous=if let Some((snapshot,tree))=old {
+        check(Some(snapshot),tree,new)?;
+        Some(snapshot)
+    } else {
+        if let Some(tree)=first {check(None,tree,new)?;}
+        None
+    };
+    assign_endpoints(previous,new,assign)?;
+    impact(previous,new,repairs)
+}
+
 /// The candidate may be checked only after any historical assignment succeeded.
 fn assign_endpoints<'a,T,F:Fn(&'a T)->Result<(),String>>(
     previous:Option<&'a T>,candidate:&'a T,assign:F) -> (out:Result<(),String>)
     requires previous matches Some(old) ==> assign.requires((old,)),
         (previous.is_none() || (previous matches Some(old) && assign.ensures((old,),Ok(()))))
             ==> assign.requires((candidate,)),
-    ensures match previous {
-        None => assign.ensures((candidate,),out),
-        Some(old) => (out.is_err() && assign.ensures((old,),out))
-            || (assign.ensures((old,),Ok(())) && assign.ensures((candidate,),out)),
-    },
+    ensures assigned(previous,candidate,assign,out),
 {
     if let Some(old) = previous {assign(old)?;}
     assign(candidate)
@@ -4772,26 +4821,60 @@ fn registered_endpoint<'a,T>(base:Option<&'a str>,old_snapshot:Option<&'a T>)
     }
 }
 
-/// The registered path order determines the first error, including when
-/// several base files disappeared together.
-fn first_absent<'a,V>(paths:&[&'a String],known:&std::collections::BTreeMap<String,V>)
+/// Bind the prefix witness to the whole ordered table, including its tail.
+pub(crate) open spec fn gap<X,V>(source:&RepairTable<X>,known:&RepairTable<V>,out:Option<&String>)->bool {
+    exists|keys:Seq<&String>| #[trigger] vstd::std_specs::btree::increasing_seq(keys) &&
+        keys.len()==source.len() && keys.unref().to_set()==source@.dom() && match out {
+            None=>forall|j:int| 0 <= j < keys.len() ==> plan_exists(known,keys[j]),
+            Some(p)=>exists|i:int| 0 <= i < keys.len() && keys[i] == p &&
+                !plan_exists(known,p) && forall|j:int| 0 <= j < i ==> plan_exists(known,keys[j]),
+        }
+}
+
+fn first_absent<'a,X,V>(source:&'a RepairTable<X>,known:&RepairTable<V>)
     -> (out:Option<&'a String>)
     requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
-        vstd::std_specs::btree::btree_map_inv(known),
-    ensures match out {
-        None=>forall|j:int| 0 <= j < paths.len() ==> plan_exists(known,paths@[j]),
-        Some(p)=>exists|i:int| 0 <= i < paths.len() && paths@[i] == p &&
-            !plan_exists(known,p) && forall|j:int| 0 <= j < i ==> plan_exists(known,paths@[j]),
-    },
+        vstd::std_specs::btree::btree_map_inv(source),vstd::std_specs::btree::btree_map_inv(known),
+    ensures gap(source,known,out),
 {
+    let paths=repair_keys(source);
     for i in 0..paths.len()
         invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
             vstd::std_specs::btree::btree_map_inv(known),
+            paths.len()==source.len(),paths@.unref().to_set()==source@.dom(),
+            vstd::std_specs::btree::increasing_seq(paths@),
             forall|j:int| 0 <= j < i ==> plan_exists(known,paths@[j]),
     {
         if !known.contains_key(paths[i]) {return Some(paths[i]);}
     }
     None
+}
+
+/// Impact selects tests over the whole first inventory. Report only its
+/// Git delta, and only after both tables passed the adoption checks.
+pub(crate) fn adoption_paths<'a,X,V,P,D:FnOnce(&'a RepairTable<X>,&'a RepairTable<X>)->P>(
+    first:Option<&'a RepairTable<X>>,tree:&'a RepairTable<X>,files:&'a RepairTable<V>,impact:P,delta:D)
+    -> (out:Result<(P,Option<(usize,usize)>),AdoptionIssue<&'a String>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(tree),vstd::std_specs::btree::btree_map_inv(files),
+        first matches Some(base) ==> vstd::std_specs::btree::btree_map_inv(base) &&
+            ((gap(base,tree,None) && gap(tree,files,None)) ==> delta.requires((base,tree))),
+    ensures match first {
+        None=>out==Ok((impact,None)),
+        Some(base)=>match out {
+            Err(AdoptionIssue::Removed(path))=>gap(base,tree,Some(path)),
+            Err(AdoptionIssue::Missing(path))=>gap(base,tree,None) && gap(tree,files,Some(path)),
+            Ok((paths,counts))=>gap(base,tree,None) && gap(tree,files,None) &&
+                counts==Some((base.len(),tree.len())) && delta.ensures((base,tree),paths),
+        },
+    },
+{
+    let Some(base)=first else {return Ok((impact,None));};
+    let removed=first_absent(base,tree);
+    let issue=adoption_issue(removed,|| -> (missing:Option<&String>)
+        ensures gap(tree,files,missing), {first_absent(tree,files)});
+    if let Some(error)=issue {return Err(error);}
+    Ok((delta(base,tree),Some((base.len(),tree.len()))))
 }
 
 pub enum AdoptionIssue<T> { Removed(T), Missing(T) }
