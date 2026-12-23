@@ -13,6 +13,45 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn scheduling_refusals_keep_the_first_error(error:String) {
+    use policy::registration_reply::{scheduling_inputs,scheduling_result};
+    let rejected = scheduling_inputs(Err::<u8,String>(error.clone()),
+        |_:&u8| -> Result<u8,String> requires false, {Ok(1)},
+        |_:&u8| -> Result<u8,String> {Ok(2)},
+        |_:&u8| -> Result<Option<u8>,String> requires false, {Ok(Some(3))});
+    assert(rejected == Err::<(u8,u8,u8,u8),String>(error));
+    let no_units = scheduling_inputs(Ok(7u8),
+        |p:&u8| -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(*p), {Ok(*p)},
+        |i:&u8| -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(*i), {Ok(*i)},
+        |_:&u8| -> (r:Result<Option<u8>,String>) ensures r == Ok::<Option<u8>,String>(None), {Ok(None)});
+    assert(no_units matches Err(e) && e@ == "full scheduling units missing"@);
+    let denied = scheduling_result((1u8,2u8,3u8,4u8),
+        |_:&u8,s:&u8,b:&u8| -> (r:Result<(u8,u8),String>)
+            ensures r == Ok::<(u8,u8),String>((*s,*b)), {Ok((*s,*b))},
+        |_:&u8,_:&u8,_:&(u8,u8)| -> (r:Result<(),String>)
+            ensures r == Err::<(),String>(error), {Err(error.clone())},
+        |i:u8| -> (Option<Vec<String>>,u8) {(None,i)});
+    assert(denied == Err::<(u8,(u8,u8),Vec<String>,u8),String>(error));
+}
+
+fn scheduling_success_preserves_selected_units_and_paths() {
+    use policy::registration_reply::{scheduling_inputs,scheduling_result};
+    let selected = scheduling_inputs(Ok(4u8),
+        |p:&u8| -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(*p), {Ok(*p)},
+        |_:&u8| -> (r:Result<u8,String>) ensures r == Ok::<u8,String>(9u8), {Ok(9)},
+        |p:&u8| -> (r:Result<Option<u8>,String>) ensures r == Ok::<Option<u8>,String>(Some(*p)), {Ok(Some(*p))});
+    assert(selected == Ok::<(u8,u8,u8,u8),String>((4u8,4u8,9u8,4u8)));
+    let completed = scheduling_result(selected.unwrap(),
+        |_:&u8,s:&u8,b:&u8| -> (r:Result<(u8,u8),String>)
+            ensures r == Ok::<(u8,u8),String>((*s,*b)), {Ok((*s,*b))},
+        |_:&u8,_:&u8,_:&(u8,u8)| -> (r:Result<(),String>)
+            ensures r == Ok::<(),String>(()), {Ok(())},
+        |i:u8| -> (r:(Option<Vec<String>>,u8))
+            ensures r.0 is Some, r.0.unwrap().len() == 0, r.1 == i, {(Some(Vec::new()),i)});
+    assert(completed matches Ok((s,r,paths,facts)) &&
+        s == 9 && r == (9u8,4u8) && paths.len() == 0 && facts == 4);
+}
+
 fn missing_registration_stops_before_the_report_limit() {
     use policy::original_identity::{provider,migration_report};
     let missing = provider(None::<u8>,

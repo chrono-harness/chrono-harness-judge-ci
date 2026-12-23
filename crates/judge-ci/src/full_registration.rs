@@ -138,6 +138,89 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+/// The authenticated transition supplies the endpoint for FILEMAP and unit lookup.
+/// Do not ask about units until the global selection has succeeded.
+pub(crate) fn scheduling_inputs<P,I,S,B,F,G,U>(
+    transition: Result<P,String>, obligations:F, select:G, units:U,
+) -> (out:Result<(P,I,S,B),String>)
+    where F:FnOnce(&P)->Result<I,String>, G:FnOnce(&I)->Result<S,String>,
+          U:FnOnce(&P)->Result<Option<B>,String>,
+    requires
+        forall|p:P| transition == Ok(p) ==> obligations.requires((&p,)) && units.requires((&p,)),
+        forall|i:I| select.requires((&i,)),
+    ensures match transition {
+        Err(e) => out == Err(e),
+        Ok(p) => exists|impact:Result<I,String>| #[trigger] obligations.ensures((&p,),impact) &&
+            match impact {
+                Err(e) => out == Err(e),
+                Ok(i) => exists|choice:Result<S,String>| #[trigger] select.ensures((&i,),choice) &&
+                    match choice {
+                        Err(e) => out == Err(e),
+                        Ok(s) => exists|lookup:Result<Option<B>,String>| #[trigger] units.ensures((&p,),lookup) &&
+                            match lookup {
+                                Err(e) => out == Err(e),
+                                Ok(None) => out matches Err(e) && e@ == "full scheduling units missing"@,
+                                Ok(Some(b)) => out == Ok((p,i,s,b)),
+                            },
+                    },
+            },
+    },
+{
+    let plans = transition?;
+    let impact = obligations(&plans);
+    assert(obligations.ensures((&plans,),impact));
+    let accepted = impact?;
+    let choice = select(&accepted);
+    assert(select.ensures((&accepted,),choice));
+    let selected = choice?;
+    let lookup = units(&plans);
+    assert(units.ensures((&plans,),lookup));
+    let Some(block) = lookup? else {
+        return Err("full scheduling units missing".to_string());
+    };
+    Ok((plans,accepted,selected,block))
+}
+
+/// Admit paths only after the matching routes have supplied source evidence.
+pub(crate) fn scheduling_result<P,I,S,B,R,T,F,G,H>(
+    inputs:(P,I,S,B), operations:F, source:G, paths:H,
+) -> (out:Result<(S,R,Vec<String>,T),String>)
+    where F:FnOnce(&P,&S,&B)->Result<R,String>, G:FnOnce(&P,&I,&R)->Result<(),String>,
+          H:FnOnce(I)->(Option<Vec<String>>,T),
+    requires
+        operations.requires((&inputs.0,&inputs.2,&inputs.3)),
+        forall|r:R| source.requires((&inputs.0,&inputs.1,&r)),
+        paths.requires((inputs.1,)),
+    ensures
+        exists|routes:Result<R,String>| #[trigger] operations.ensures((&inputs.0,&inputs.2,&inputs.3),routes) &&
+            match routes {
+                Err(e) => out == Err(e),
+                Ok(r) => exists|binding:Result<(),String>| #[trigger] source.ensures((&inputs.0,&inputs.1,&r),binding) &&
+                    match binding {
+                        Err(e) => out == Err(e),
+                        Ok(()) => exists|changed:(Option<Vec<String>>,T)| #[trigger] paths.ensures((inputs.1,),changed) &&
+                            match changed.0 {
+                                None => out matches Err(e) && e@ == "missing FILEMAP scheduling paths"@,
+                                Some(v) => out == Ok((inputs.2,r,v,changed.1)),
+                            },
+                    },
+            },
+{
+    let (plans,impact,selected,block) = inputs;
+    let reply = operations(&plans,&selected,&block);
+    assert(operations.ensures((&plans,&selected,&block),reply));
+    let routes = reply?;
+    let binding = source(&plans,&impact,&routes);
+    assert(source.ensures((&plans,&impact,&routes),binding));
+    binding?;
+    let changed = paths(impact);
+    assert(paths.ensures((impact,),changed));
+    let Some(paths) = changed.0 else {
+        return Err("missing FILEMAP scheduling paths".to_string());
+    };
+    Ok((selected,routes,paths,changed.1))
+}
+
 pub fn collection_inputs<C,B>(context:Option<C>, base:Option<B>)
     -> (out:Result<(C,B),&'static str>)
     ensures out == match (context,base) {
