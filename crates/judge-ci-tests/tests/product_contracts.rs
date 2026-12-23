@@ -1529,6 +1529,93 @@ mod publication {
     }
 
     #[test]
+    fn project_reply_checks_selection_then_both_lists_before_ranking_gaps() {
+        let mut f = Fixture::new("project-gaps");
+        let reject = |f: &Fixture, fault: &str, expected: &str| {
+            let (response, calls) = f.judge(&f.request, fault);
+            assert_eq!(response["status"], "failed", "{fault} {response}");
+            let cause = response["results"][0]["cause"].as_str().unwrap();
+            assert!(cause.contains(expected), "{fault} {response}");
+            assert_eq!(
+                cause.contains("E_VERUS_COVERAGE"),
+                expected.contains("E_VERUS_COVERAGE")
+            );
+            assert_eq!(count(&calls, "execute-plan-v1"), 1);
+            for op in ["bind-operation-output", "compact-process"] {
+                assert_eq!(count(&calls, op), 0, "{fault} {calls:?}");
+            }
+        };
+        reject(
+            &f,
+            "reply-selection",
+            "projects returned a different plan or test selection",
+        );
+        reject(&f, "reply-order", "unexpected operation or receipt build");
+        reject(&f, "reply-blocked", "unexpected operation or receipt build");
+        reject(
+            &f,
+            "reply-ordinary",
+            "E_RECEIPT_MISMATCH: no receipt for build",
+        );
+        reject(
+            &f,
+            "reply-empty",
+            r#"missing project operations {"build", "check"}"#,
+        );
+
+        // A proof-bearing operation in the returned, bound plan takes
+        // precedence even when the ordinary build receipt is absent first.
+        let contract = json!({"version":"0.2026.12.06.d8ac11a","commit":"d8ac11accc6e2977d3f2b528d81cca437b47f18f"});
+        f.data["documents"]["projects"]["projects"][0]["actions"]["check"]["output_contract"] =
+            contract.clone();
+        f.data["methods"]["check"][0]["output_contract"] = contract.clone();
+        f.data["order"]["operations"][1]["method"]["output_contract"] = contract;
+        reject(
+            &f,
+            "reply-both",
+            "E_VERUS_COVERAGE: E_RECEIPT_MISMATCH: no receipt for check",
+        );
+        reject(
+            &f,
+            "reply-omitted",
+            r#"E_VERUS_COVERAGE: E_PLAN_BINDING: missing project operations {"check"}"#,
+        );
+        f.finish();
+    }
+
+    #[test]
+    fn publication_includes_blocked_receipts_and_preserves_provider_order() {
+        let f = Fixture::new("blocked-receipts");
+        for (fault, names) in [
+            ("reply-none", vec![]),
+            ("reply-tail", vec!["check"]),
+            ("reply-late", vec!["build", "check"]),
+        ] {
+            let (response, calls) = f.judge(&f.request, fault);
+            assert_eq!(response["status"], "failed", "{fault} {response}");
+            let results = response["results"].as_array().unwrap();
+            assert_eq!(results[1]["id"], "build");
+            assert_eq!(results[1]["cause"], "build stopped");
+            assert_eq!(results[2]["id"], "check");
+            assert_eq!(results[2]["status"], "blocked");
+            assert_eq!(results[2]["cause"], "waiting for build");
+            assert_eq!(count(&calls, "compact-process"), names.len());
+            let entries = response["evidence"]["executed"].as_array().unwrap();
+            assert_eq!(entries.len(), names.len());
+            for (entry, operation) in entries.iter().zip(names) {
+                assert_eq!(entry["operation"], operation);
+                assert_eq!(entry["receipt"]["operation"], operation);
+            }
+        }
+        let (failed, calls) = f.judge(&f.request, "reply-late-fault");
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["results"][0]["cause"], "blocked compact refused");
+        assert_eq!(count(&calls, "compact-process"), 2);
+        assert_eq!(failed["evidence"]["executed"], json!([]));
+        f.finish();
+    }
+
+    #[test]
     fn preparation_project_and_publication_failures_stop_before_later_effects() {
         let f = Fixture::new("failed");
         for (fault, expected, projects, binds) in [

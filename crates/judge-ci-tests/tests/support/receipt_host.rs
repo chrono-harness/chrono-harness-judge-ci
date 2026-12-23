@@ -587,6 +587,9 @@ fn session(
             Value::Null
         }
         "compact-process" => {
+            if fault == "reply-late-fault" && q["process"]["argv"][1] == "check" {
+                return Err("blocked compact refused".into());
+            }
             if fault == "compact" {
                 return Err("compact refused".into());
             }
@@ -800,6 +803,14 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
     let tool = root.join("compiler");
     let fault = &f["fault"];
     match op {
+        "compiler-output-v1" => {
+            assert_eq!(
+                q,
+                &json!({"operation":"validate-contract",
+                "contract":f["methods"]["check"][0]["output_contract"]})
+            );
+            Value::Null
+        }
         "selected-host-config-v1" => f["documents"]["config"].clone(),
         "check-invocation-v1" => Value::Null,
         "scoped-operations-v1" | "prepare-scoped-plan-v1" => {
@@ -935,7 +946,48 @@ fn single(f: &Value, op: &str, q: &Value) -> Value {
             } else {
                 json!({(test):status})
             };
-            json!({"results":{"plan":"fixed","selected":[test],"tests":tests,
+            // Exercise the receiver with independent faults in both reply lists.
+            match fault.as_str() {
+                Some("reply-blocked") => {
+                    // An ordinary gap must not mask a later invalid identity.
+                    rows[0]["receipt"] = Value::Null;
+                    blocked.push(json!({"operation":"build","status":"blocked"}));
+                }
+                Some("reply-order" | "reply-selection") => {
+                    rows[0]["receipt"]["operation"] = json!("other");
+                    blocked.push(json!({"operation":"unknown","status":"blocked"}));
+                }
+                Some("reply-ordinary" | "reply-both" | "reply-omitted") => {
+                    rows[0]["receipt"] = Value::Null;
+                    if fault == "reply-both" {
+                        rows[1]["receipt"] = Value::Null;
+                    } else if fault == "reply-omitted" {
+                        rows.pop();
+                    }
+                }
+                Some("reply-none" | "reply-tail" | "reply-late" | "reply-late-fault") => {
+                    rows[0]["status"] = json!("failed");
+                    rows[0]["error"] = json!("build stopped");
+                    if fault == "reply-none" || fault == "reply-tail" {
+                        rows[0]["receipt"] = Value::Null;
+                    }
+                    let mut tail = rows.pop().unwrap();
+                    tail["status"] = json!("blocked");
+                    tail["error"] = json!("waiting for build");
+                    if fault == "reply-none" {
+                        tail["receipt"] = Value::Null;
+                    }
+                    blocked.push(tail);
+                }
+                Some("reply-empty") => rows.clear(),
+                _ => {}
+            }
+            let selected = if fault == "reply-selection" {
+                json!([test, test])
+            } else {
+                json!([test])
+            };
+            json!({"results":{"plan":"fixed","selected":selected,"tests":tests,
                 "executed":rows,"blocked":blocked,"operation_state":{"sample":"terminal"}}})
         }
         "check-plan-receipts-v1" => {

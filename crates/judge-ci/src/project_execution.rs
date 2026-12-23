@@ -115,19 +115,17 @@ pub(super) fn retained_result(
 
 #[cfg(not(verus_keep_ghost))]
 impl Results {
-    // verus-boundary 78948ac39e5a50663ad455ea4640f4ebc6dc83e32c76d07662cfdd56a5fa52eb Project ordered execution and blocked rows into plan_selected, observe_receipt and reply_gap and render the matching coverage error.
-    fn validate(&self, plan: &Execution) -> Result<(), String> {
-        if !plan_selected(
-            &self.plan,
-            &plan.identity,
-            self.selected.iter().eq(plan.selected.keys()),
-            self.tests.keys().eq(plan.selected.keys()),
-        ) {
-            return Err(
-                "E_PLAN_BINDING: projects returned a different plan or test selection".into(),
-            );
-        }
-        let mut missing: BTreeMap<_, _> = plan
+    // verus-boundary a2c0a7159480c12d02c96d5cc9454b5b080c02015638719c4139ab648ef99b24 Borrow plan keys, declarations and provider rows for validate_reply and format its selected error and pending names.
+    fn validate<'a>(&'a self, plan: &'a Execution) -> Result<(), String> {
+        let project = |row: &'a Operation| ReplyRow {
+            name: &row.operation,
+            status: &row.status,
+            receipt: row
+                .receipt
+                .as_ref()
+                .map(|r| (r.operation.as_str(), r.plan.as_str())),
+        };
+        let planned: Vec<_> = plan
             .operations
             .iter()
             .map(|op| {
@@ -137,51 +135,37 @@ impl Results {
                 )
             })
             .collect();
-        let mut gaps = ReceiptGaps {
-            proof: None,
-            ordinary: None,
-        };
-        for row in self.executed.iter().chain(&self.blocked) {
-            let Some(next) = observe_receipt(
-                &mut missing,
-                gaps,
-                &row.operation,
-                &plan.identity,
-                &row.status,
-                row.receipt
-                    .as_ref()
-                    .map(|r| (r.operation.as_str(), r.plan.as_str())),
-            ) else {
-                return Err(format!(
-                    "E_PLAN_BINDING: unexpected operation or receipt {}",
-                    row.operation
-                ));
-            };
-            gaps = next;
-        }
-        let gap = reply_gap(
-            gaps.proof,
-            gaps.ordinary,
-            !missing.is_empty(),
-            missing.values().any(|required| *required),
-        );
-        match gap {
-            Some(ReplyGap::Receipt(name, proof)) => {
-                return Err(crate::verified_collection::coverage_cause(
-                    format!("E_RECEIPT_MISMATCH: no receipt for {name}"),
-                    proof,
-                ));
+        let expected: Vec<_> = plan.selected.keys().collect();
+        let tests: Vec<_> = self.tests.keys().collect();
+        validate_reply(
+            &self.plan,
+            &plan.identity,
+            &self.selected,
+            &expected,
+            &tests,
+            &planned,
+            self.executed.iter().map(project).collect(),
+            self.blocked.iter().map(project).collect(),
+        )
+        .map_err(|error| match error {
+            ReplyError::Selection => {
+                "E_PLAN_BINDING: projects returned a different plan or test selection".into()
             }
-            Some(ReplyGap::Operations(proof)) => {
+            ReplyError::Unexpected(name) => {
+                format!("E_PLAN_BINDING: unexpected operation or receipt {name}")
+            }
+            ReplyError::Receipt(name, proof) => crate::verified_collection::coverage_cause(
+                format!("E_RECEIPT_MISMATCH: no receipt for {name}"),
+                proof,
+            ),
+            ReplyError::Missing(missing, proof) => {
                 let names: BTreeSet<_> = missing.keys().copied().collect();
-                return Err(crate::verified_collection::coverage_cause(
+                crate::verified_collection::coverage_cause(
                     format!("E_PLAN_BINDING: missing project operations {names:?}"),
                     proof,
-                ));
+                )
             }
-            None => {}
-        }
-        Ok(())
+        })
     }
 }
 
@@ -193,51 +177,37 @@ struct Reply {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e84b631d470899fa1d6af8aef3731e3c477bfb96e8db545fbd221f1682b89ea6 Decode strict JSON, measure native path and control-character facts and apply the field, header, digest and outcome checks.
+// verus-boundary 65e7a3a051bf66617b8f8aea6d6df990208cefa8f97b71b1bde63c64620e657a Decode strict JSON for notice_line and project keys, path and character observations for Notice::valid.
 fn maintenance_notice(line: &[u8]) -> bool {
-    let Some(bytes) = line.strip_prefix(b"W_MAINTENANCE_ACTIVATION: ") else {
-        return false;
-    };
-    let Ok(body) = crate::codec::json(bytes) else {
-        return false;
-    };
-    let Some(fields) = body.as_object() else {
-        return false;
-    };
-    if fields.keys().any(|name| !maintenance_field(name))
-        || !notice_header(
-            body["schema"].as_str(),
-            body["responsibility"].as_str(),
-            body["round_completion"].as_str(),
-            body["disposal"].as_str(),
-            body["reason"]
-                .as_str()
-                .map(|s| (s.len(), s.chars().any(char::is_control))),
-        )
-    {
-        return false;
-    }
-    for path in ["activation_root", "socket"] {
-        if let Some(value) = fields.get(path) {
-            if !value.is_null() && !value.as_str().is_some_and(|s| Path::new(s).is_absolute()) {
-                return false;
+    notice_line(line, |bytes| {
+        let body = crate::codec::json(bytes).ok()?;
+        let fields = body.as_object()?;
+        let keys: Vec<_> = fields.keys().map(String::as_str).collect();
+        let path = |name: &str| {
+            fields
+                .get(name)
+                .map(|v| (v.is_null(), v.as_str().map(|s| Path::new(s).is_absolute())))
+        };
+        Some(
+            Notice {
+                keys: &keys,
+                schema: body["schema"].as_str(),
+                owner: body["responsibility"].as_str(),
+                completion: body["round_completion"].as_str(),
+                disposal: body["disposal"].as_str(),
+                reason: body["reason"]
+                    .as_str()
+                    .map(|s| (s.len(), s.chars().any(char::is_control))),
+                root: path("activation_root"),
+                socket: path("socket"),
+                digest: fields.get("policy_sha256").map(Value::as_str),
+                status: body["status"].as_str(),
+                accepted: body["accepted"].as_bool(),
+                error: fields.get("error").map(|v| v.as_str().map(str::len)),
             }
-        }
-    }
-    if let Some(digest) = fields.get("policy_sha256") {
-        if !digest.as_str().is_some_and(crate::collect::digest) {
-            return false;
-        }
-    }
-    maintenance_outcome(
-        body["status"].as_str(),
-        body["accepted"].as_bool(),
-        fields.contains_key("activation_root"),
-        fields.contains_key("policy_sha256"),
-        fields.contains_key("socket"),
-        fields.contains_key("error"),
-        body["error"].as_str().map(str::len),
-    )
+            .valid(),
+        )
+    })
 }
 
 /// Forward producer-owned wake receipts byte for byte. All other stderr
@@ -370,10 +340,17 @@ pub(super) fn execute(
 }
 
 #[cfg(verus_keep_ghost)]
-use super::verified_text::equal_text;
+use super::{
+    unit_admission::{digest, valid_digest},
+    verified_text::equal_text,
+};
+#[cfg(not(verus_keep_ghost))]
+use crate::collect::digest;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 
 verus! {
 pub enum DiagnosticRoute<T> { Trace(T), Notice, Other }
@@ -458,11 +435,15 @@ pub fn receipt_bound(required: Option<bool>, operation: &str, plan: &str,
     }
 }
 
-pub fn maintenance_field(name: &str) -> (ok: bool)
-    ensures ok == (name@ == "schema"@ || name@ == "reason"@ || name@ == "accepted"@
+pub open spec fn known_field(name:&str) -> bool {
+    name@ == "schema"@ || name@ == "reason"@ || name@ == "accepted"@
         || name@ == "round_completion"@ || name@ == "disposal"@ || name@ == "responsibility"@
         || name@ == "activation_root"@ || name@ == "policy_sha256"@ || name@ == "socket"@
-        || name@ == "status"@ || name@ == "error"@),
+        || name@ == "status"@ || name@ == "error"@
+}
+
+pub fn maintenance_field(name: &str) -> (ok: bool)
+    ensures ok == known_field(name),
 {
     name == "schema" || name == "reason" || name == "accepted" || name == "round_completion"
         || name == "disposal" || name == "responsibility" || name == "activation_root"
@@ -576,6 +557,320 @@ pub fn reply_gap<'a>(
     if missing_proof { return Some(ReplyGap::Operations(true)); }
     if let Some(name) = ordinary_receipt { return Some(ReplyGap::Receipt(name, false)); }
     if missing_operations { Some(ReplyGap::Operations(false)) } else { None }
+}
+
+/// One borrowed view per returned operation. Preserve both provider lists
+/// separately until the verified consumer fixes their order.
+struct ReplyRow<'a> {
+    name: &'a str,
+    status: &'a str,
+    receipt: Option<(&'a str,&'a str)>,
+}
+
+type Pending<'a> = std::collections::BTreeMap<&'a str,bool>;
+
+enum ReplyError<'a> {
+    Selection,
+    Unexpected(&'a str),
+    Receipt(&'a str,bool),
+    Missing(Pending<'a>,bool),
+}
+
+spec fn same_keys(actual:Seq<String>, expected:Seq<&String>) -> bool {
+    actual.len() == expected.len() &&
+    forall|i:int| 0 <= i < expected.len() ==>
+        actual[i]@ == expected[i]@
+}
+
+fn selection_matches(actual:&[String], expected:&[&String]) -> (ok:bool)
+    ensures ok == same_keys(actual@,expected@),
+{
+    if actual.len() != expected.len() { return false; }
+    for i in 0..expected.len()
+        invariant actual.len() == expected.len(),
+            forall|j:int| 0 <= j < i ==> actual@[j]@ == expected@[j]@,
+    {
+        if actual[i].as_str() != expected[i].as_str() {
+            return false;
+        }
+    }
+    true
+}
+
+// The same name appearing twice in the plan retains its last declared class,
+// as in the original BTreeMap collection. A reply may consume it only once.
+spec fn inventory(ops:Seq<(&str,bool)>, n:nat) -> Map<Seq<char>,bool>
+    decreases n,
+{
+    if n == 0 { Map::empty() }
+    else { inventory(ops,(n-1) as nat).insert(ops[n-1].0@,ops[n-1].1) }
+}
+
+fn pending_operations<'a>(ops:&[(&'a str,bool)]) -> (out:Pending<'a>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures vstd::std_specs::btree::btree_map_inv(&out), out.deep_view() == inventory(ops@,ops@.len()),
+{
+    let mut pending = Pending::new();
+    proof { vstd::std_specs::btree::lemma_btree_map_deepview_dom(pending); }
+    assert(pending.deep_view() =~= Map::<Seq<char>,bool>::empty());
+    for i in 0..ops.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_map_inv(&pending),
+            pending.deep_view() == inventory(ops@,i as nat),
+    {
+        pending.insert(ops[i].0,ops[i].1);
+        assert(inventory(ops@,(i+1) as nat) ==
+            inventory(ops@,i as nat).insert(ops@[i as int].0@,ops@[i as int].1));
+    }
+    pending
+}
+
+spec fn bound_row(pending:Map<Seq<char>,bool>, row:ReplyRow, plan:&str) -> bool {
+    pending.contains_key(row.name@) && match row.receipt {
+        None => true, Some((name,id)) => name@ == row.name@ && id@ == plan@,
+    }
+}
+
+spec fn consume<'a>(pending:Map<Seq<char>,bool>, rows:Seq<ReplyRow<'a>>, plan:&str, n:nat)
+    -> Result<(Map<Seq<char>,bool>,ReceiptGaps<'a>),&'a str>
+    decreases n,
+{
+    if n == 0 { Ok((pending,ReceiptGaps{proof:None,ordinary:None})) }
+    else { match consume(pending,rows,plan,(n-1) as nat) {
+        Err(name) => Err(name),
+        Ok((left,gaps)) => {
+            let row = rows[n-1];
+            let absent = row.status@ == "passed"@ && row.receipt.is_none();
+            let is_proof = left[row.name@];
+            if !bound_row(left,row,plan) { Err(row.name) }
+            else { Ok((left.remove(row.name@),ReceiptGaps{
+                proof: if absent && is_proof && gaps.proof.is_none() { Some(row.name) } else { gaps.proof },
+                ordinary: if absent && !is_proof && gaps.ordinary.is_none() { Some(row.name) } else { gaps.ordinary },
+            })) }
+        },
+    } }
+}
+
+fn missing_proof(pending:&Pending) -> (found:bool)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::std_specs::btree::btree_map_inv(pending),
+    ensures found == pending@.values().contains(true),
+{
+    let mut values = pending.values();
+    let ghost all = values.remaining();
+    let mut i = 0;
+    while i < pending.len()
+        invariant all.unref().to_set() == pending@.values(), i <= all.len() == pending.len(),
+            values.remaining() == all.skip(i as int), forall|j:int| 0 <= j < i ==> !*all[j],
+        decreases pending.len() - i,
+    {
+        let value = values.next().unwrap();
+        if *value {
+            assert(all.unref()[i as int] == true);
+            assert(pending@.values().contains(true));
+            return true;
+        }
+        i += 1;
+        assert(values.remaining() =~= all.skip(i as int));
+    }
+    proof { if pending@.values().contains(true) {
+        let j = choose|j:int| 0 <= j < all.len() && all.unref()[j];
+        assert(*all[j]);
+        assert(false);
+    } }
+    false
+}
+
+spec fn final_reply<'a>(left:Map<Seq<char>,bool>, gaps:ReceiptGaps<'a>, out:Result<(),ReplyError<'a>>) -> bool {
+    let is_proof = left.values().contains(true);
+    match out {
+        Ok(()) => left.dom().is_empty() && gaps.proof.is_none() && gaps.ordinary.is_none(),
+        Err(ReplyError::Receipt(id,true)) => gaps.proof == Some(id),
+        Err(ReplyError::Receipt(id,false)) => gaps.proof.is_none() && !is_proof && gaps.ordinary == Some(id),
+        Err(ReplyError::Missing(m,required)) => m.deep_view() == left && !left.dom().is_empty()
+            && gaps.proof.is_none() && required == is_proof && (is_proof || gaps.ordinary.is_none()),
+        _ => false,
+    }
+}
+
+// Only the keys present in this map must compare by text. Distinct
+// allocations of the same name do not create two outstanding obligations.
+proof fn pending_facts(m:&Pending)
+    requires vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+        vstd::std_specs::btree::btree_map_inv(m),
+    ensures m@.dom().is_empty() == m.deep_view().dom().is_empty(),
+        m@.values().contains(true) == m.deep_view().values().contains(true),
+{
+    reveal(vstd::std_specs::btree::btree_map_deep_view_impl);
+    broadcast use Set::lemma_map_contains;
+    vstd::std_specs::btree::lemma_btree_map_deepview_dom(*m);
+    if !m@.dom().is_empty() {
+        let key = choose|key:&str| m@.contains_key(key);
+        assert(m.deep_view().contains_key(key@));
+    }
+    if !m.deep_view().dom().is_empty() {
+        let dk = choose|dk:Seq<char>| m.deep_view().contains_key(dk);
+        assert(exists|k:&str| m@.contains_key(k) && #[trigger] k.deep_view() == dk);
+    }
+    if m@.values().contains(true) {
+        let k = choose|k:&str| m@.contains_key(k) && m@[k];
+        let key = choose|key:&str| m@.contains_key(key) && #[trigger] key.deep_view() == k@;
+        assert(key == k);
+        assert(m.deep_view().contains_key(k@));
+        assert(m.deep_view()[k@]);
+        assert(m.deep_view().values().contains(true));
+    }
+    if m.deep_view().values().contains(true) {
+        let dk = choose|dk:Seq<char>| m.deep_view().contains_key(dk) && m.deep_view()[dk];
+        let key = choose|key:&str| m@.contains_key(key) && #[trigger] key.deep_view() == dk;
+        assert(m@[key]);
+        assert(m@.values().contains(true));
+    }
+}
+
+fn validate_reply<'a>(actual:&str, plan:&str, selected:&[String], expected:&[&String],
+    tests:&[&String], ops:&[(&'a str,bool)], executed:Vec<ReplyRow<'a>>, blocked:Vec<ReplyRow<'a>>)
+    -> (out:Result<(),ReplyError<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+    ensures if actual@ != plan@ || !same_keys(selected@,expected@) || !same_keys(selected@,tests@) {
+        out matches Err(ReplyError::Selection)
+    } else {
+        let rows = executed@ + blocked@;
+        match consume(inventory(ops@,ops@.len()),rows,plan,rows.len()) {
+            Err(name) => out == Err::<(),_>(ReplyError::Unexpected(name)),
+            Ok((pending,gaps)) => final_reply(pending,gaps,out),
+        }
+    },
+{
+    if !plan_selected(actual,plan,selection_matches(selected,expected),selection_matches(selected,tests)) {
+        return Err(ReplyError::Selection);
+    }
+    let mut pending = pending_operations(ops);
+    let mut gaps = ReceiptGaps { proof: None, ordinary: None };
+    let ghost both = executed@ + blocked@;
+    let mut rows = executed;
+    let mut tail = blocked;
+    rows.append(&mut tail);
+    let ghost initial = inventory(ops@,ops@.len());
+    assert(rows@ == both);
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<&str>(), vstd::laws_cmp::obeys_cmp_deep_eq::<&str>(),
+            vstd::std_specs::btree::btree_map_inv(&pending),
+            initial == inventory(ops@,ops@.len()), rows@ == both, both == executed@ + blocked@,
+            actual@ == plan@, same_keys(selected@,expected@), same_keys(selected@,tests@),
+            consume(initial,rows@,plan,i as nat) == Ok::<_,&str>((pending.deep_view(),gaps)),
+    {
+        let row = &rows[i];
+        let ghost before = pending.deep_view();
+
+        let Some(next) = observe_receipt(&mut pending,gaps,row.name,plan,row.status,row.receipt) else {
+            assert(!bound_row(before,*row,plan));
+            assert(consume(initial,rows@,plan,(i+1) as nat) == Err::<_,&str>(row.name));
+            proof { first_invalid(initial,rows@,plan,(i+1) as nat,rows@.len(),row.name); }
+            assert(consume(inventory(ops@,ops@.len()),both,plan,both.len()) == Err::<_,&str>(row.name));
+            assert(both == executed@ + blocked@);
+            return Err(ReplyError::Unexpected(row.name));
+        };
+        gaps = next;
+        assert(consume(initial,rows@,plan,(i+1) as nat) == Ok::<_,&str>((pending.deep_view(),gaps)));
+    }
+    let is_proof = missing_proof(&pending);
+    proof { pending_facts(&pending); }
+    match reply_gap(gaps.proof,gaps.ordinary,!pending.is_empty(),is_proof) {
+        Some(ReplyGap::Receipt(name,required)) => Err(ReplyError::Receipt(name,required)),
+        Some(ReplyGap::Operations(required)) => Err(ReplyError::Missing(pending,required)),
+        None => Ok(()),
+    }
+}
+
+proof fn first_invalid<'a>(initial:Map<Seq<char>,bool>, rows:Seq<ReplyRow<'a>>, plan:&str,
+    n:nat, end:nat, name:&'a str)
+    requires n <= end, consume(initial,rows,plan,n) == Err::<_,&str>(name),
+    ensures consume(initial,rows,plan,end) == Err::<_,&str>(name),
+    decreases end-n,
+{
+    if n < end { first_invalid(initial,rows,plan,n,(end-1) as nat,name); }
+}
+
+/// Only an exact envelope is eligible for strict JSON decoding. Decode
+/// failures and non-object payloads remain ordinary diagnostics.
+fn notice_line<'a,F:FnOnce(&'a [u8])->Option<bool>>(line:&'a [u8], decode:F) -> (valid:bool)
+    requires forall|s:&'a [u8]| decode.requires((s,)),
+    ensures ({
+        let prefix:&[u8] = b"W_MAINTENANCE_ACTIVATION: ";
+        if !line.starts_with(prefix) { !valid } else {
+            exists|payload:&'a [u8],answer:Option<bool>| #[trigger] decode.ensures((payload,),answer)
+                && payload@ == line@.skip(prefix@.len() as int) && valid == (answer == Some(true))
+        }
+    }),
+{
+    let prefix:&[u8] = b"W_MAINTENANCE_ACTIVATION: ";
+    if !line.starts_with(prefix) { return false; }
+    let (_,payload) = line.split_at(prefix.len());
+    matches!(decode(payload),Some(true))
+}
+
+// A missing field, an explicit null and a value of the wrong type have
+// different meanings. Preserve the observations until status is known.
+type PathFact = Option<(bool,Option<bool>)>;
+
+struct Notice<'a> {
+    keys:&'a [&'a str],
+    schema:Option<&'a str>,
+    owner:Option<&'a str>,
+    completion:Option<&'a str>,
+    disposal:Option<&'a str>,
+    reason:Option<(usize,bool)>,
+    root:PathFact,
+    socket:PathFact,
+    digest:Option<Option<&'a str>>,
+    status:Option<&'a str>,
+    accepted:Option<bool>,
+    error:Option<Option<usize>>,
+}
+
+spec fn valid_path(path:PathFact) -> bool {
+    match path { None => true, Some((null,absolute)) => null || absolute == Some(true) }
+}
+
+fn notice_path(path:PathFact) -> (ok:bool)
+    ensures ok == valid_path(path),
+{
+    match path { None => true, Some((null,absolute)) => null || matches!(absolute,Some(true)) }
+}
+
+impl Notice<'_> {
+    fn valid(&self) -> (ok:bool)
+        ensures ok == (
+            (forall|i:int| 0 <= i < self.keys.len() ==> known_field(self.keys@[i]))
+            && field_matches(self.schema,"chrono-maintenance-request/v1")
+            && field_matches(self.owner,"existing-owner-state")
+            && field_matches(self.completion,"not-established")
+            && field_matches(self.disposal,"not-attempted")
+            && (self.reason matches Some((n,control)) && 0 < n <= 64 && !control)
+            && valid_path(self.root) && valid_path(self.socket)
+            && (self.digest.is_none() || (self.digest matches Some(Some(s)) && valid_digest(s)))
+            && ((field_matches(self.status,"requested") && self.accepted == Some(true)
+                && self.root.is_some() && self.digest.is_some() && self.socket.is_some() && self.error.is_none())
+              || (field_matches(self.status,"wake-failed") && self.accepted == Some(false)
+                && (self.error matches Some(Some(n)) && n > 0)))
+        ),
+    {
+        for i in 0..self.keys.len()
+            invariant forall|j:int| 0 <= j < i ==> known_field(self.keys@[j]),
+        {
+            if !maintenance_field(self.keys[i]) { return false; }
+        }
+        if !notice_header(self.schema,self.owner,self.completion,self.disposal,self.reason)
+            || !notice_path(self.root) || !notice_path(self.socket) { return false; }
+        match self.digest {
+            Some(None) => return false,
+            Some(Some(s)) if !digest(s) => return false,
+            _ => {},
+        }
+        let len = match self.error { Some(n) => n, None => None };
+        maintenance_outcome(self.status,self.accepted,self.root.is_some(),self.digest.is_some(),
+            self.socket.is_some(),self.error.is_some(),len)
+    }
 }
 
 }
