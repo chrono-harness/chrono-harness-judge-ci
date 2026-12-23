@@ -31,7 +31,7 @@ pub mod file_counts;
 #[cfg(not(verus_keep_ghost))]
 pub mod file_counts {
     pub use crate::files::{
-        file_identity, first_file, program_search, relative_bytes, resolve_program,
+        file_identity, first_file, program_search, regular_input, relative_bytes, resolve_program,
         stream_byte_count,
     };
 }
@@ -136,8 +136,8 @@ pub mod route_reply;
 #[cfg(not(verus_keep_ghost))]
 pub mod route_reply {
     pub use crate::route_query::{
-        PlanIdentity, accept_preparation, accept_reply, admit_ordered, check_scoped_plan,
-        registered_program, selection_rows,
+        PlanIdentity, accept_preparation, accept_reply, admit_ordered, check_full_reply,
+        check_scoped_plan, registered_program, selection_rows,
     };
     pub use crate::route_query::{ReceiptChecks, Replay, check_receipts};
     pub use crate::route_query::{

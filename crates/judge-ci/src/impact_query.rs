@@ -117,22 +117,13 @@ impl<'a> Query<'a> {
 
     /// Only endpoint scheduling observes the host environment afresh. Pass
     /// precisely the non-null inherited inputs from CI's bound Git reader.
-    // verus-boundary 591de6b08fa3bb5938eae737cc855a841495f379080ed06234a722d892c78288 Apply the runner's nullable inherited environment map to the child process environment.
+    // verus-boundary 3b5c8820cd4de74dab5b398e8824dc274452e39362918d5561ec1b8b56facbe4 Decode the optional inherited map as unique keys in reverse order for apply_inherited.
     pub fn with_git_environment(mut self, observation: &Value) -> Result<Self, String> {
         if !observation.is_null() {
             let inherited: BTreeMap<String, Option<String>> =
                 serde_json::from_value(observation["environment"]["inherited"].clone())
                     .map_err(|e| e.to_string())?;
-            for (key, value) in inherited {
-                match value {
-                    Some(value) => {
-                        self.env.insert(key, value);
-                    }
-                    None => {
-                        self.env.remove(&key);
-                    }
-                }
-            }
+            apply_inherited(&mut self.env, inherited.into_iter().rev().collect());
         }
         Ok(self)
     }
@@ -212,6 +203,42 @@ pub(crate) fn run_bound(
 
 use vstd::prelude::*;
 verus! {
+type Inherited = (String,Option<String>);
+
+spec fn with_inherited(env:Map<Seq<char>,Seq<char>>,rows:Seq<Inherited>) -> Map<Seq<char>,Seq<char>>
+    decreases rows.len(),
+{
+    if rows.len()==0 { env } else {
+        let (k,v)=rows.last();
+        let next=match v { Some(s) => env.insert(k@,s@), None => env.remove(k@) };
+        with_inherited(next,rows.drop_last())
+    }
+}
+
+/// Consume the bindings without cloning potentially large input strings.
+/// An explicit null removes a key. An empty string remains a value.
+fn apply_inherited(env:&mut std::collections::BTreeMap<String,String>, mut rows:Vec<Inherited>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(env)),
+    ensures final(env).deep_view() == with_inherited(old(env).deep_view(),rows@),
+{
+    let ghost goal=with_inherited(env.deep_view(),rows@);
+    while !rows.is_empty()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(env),
+            with_inherited(env.deep_view(),rows@)==goal,
+        decreases rows.len(),
+    {
+        let ghost before=rows@;
+        let (key,value)=rows.pop().unwrap();
+        match value {
+            Some(text) => { env.insert(key,text); },
+            None => { env.remove(&key); },
+        }
+        assert(rows@ =~= before.drop_last());
+    }
+}
+
 /// A runner failure takes precedence even when the child produced decodable bytes.
 pub fn process_streams<T>(failure:Option<String>, streams:T) -> (out:Result<T,String>)
     ensures out == match failure { Some(error) => Err(error), None => Ok(streams) },

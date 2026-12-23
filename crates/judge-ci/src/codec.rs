@@ -4,7 +4,7 @@ use serde::Deserialize;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::Value;
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2627fa86dad7719f62acdb7ed5c4c39bdedd9e277897a012aa7ca0535b052515 Use the Serde visitor protocol to deserialize a JSON value recursively.
+// verus-boundary 2c340c9bb112a817447272811630476587542e91794092801027de2a23183d0c Use the Serde visitor protocol to deserialize a JSON value recursively.
 fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
     struct Strict;
     impl<'de> serde::de::Visitor<'de> for Strict {
@@ -35,16 +35,8 @@ fn strict_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Value, D:
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Value, E> {
             Ok(v.into())
         }
-        // verus-boundary 44b29059d12a92d8d9ed1c9f9bba174ae675ee9bc36f909a177bc81bfdffef1b Move a Serde string into a JSON value.
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Value, E> {
-            Ok(v.into())
-        }
         // verus-boundary abaa73e1eda03c02903614696d89d8a4cc529a9d77d260a468c355751eabd226 Translate the Serde unit token to JSON null.
         fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
-            Ok(Value::Null)
-        }
-        // verus-boundary a906a0efb0760855a1205f904ad471bbb0b7d82177bc8e32799aaaf08cc4c796 Translate the Serde absent token to JSON null.
-        fn visit_none<E: serde::de::Error>(self) -> Result<Value, E> {
             Ok(Value::Null)
         }
         // verus-boundary 41c4aab503329c82017df0b0b829d073f04715a09f190213fc04ab44c9744476 Read the Serde sequence recursively through StrictValue.

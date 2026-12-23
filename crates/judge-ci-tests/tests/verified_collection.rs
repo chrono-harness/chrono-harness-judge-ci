@@ -13,6 +13,145 @@ use vstd::prelude::*;
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn file_identity_checks_the_opened_descriptor_before_hashing() {
+    use policy::file_counts::regular_input;
+    let skipped = |_| -> Result<u32, &str> { panic!("hashed a rejected file") };
+    for (path, reason) in [(Err("stat"), "stat"), (Ok(false), "type")] {
+        assert_eq!(
+            regular_input(
+                path,
+                || -> Result<u32, &str> { panic!("opened a rejected path") },
+                |_| panic!("metadata"),
+                skipped,
+                || "type"
+            ),
+            Err(reason)
+        );
+    }
+    assert_eq!(
+        regular_input(
+            Ok(true),
+            || Err("open"),
+            |_| panic!("metadata"),
+            skipped,
+            || "type"
+        ),
+        Err("open")
+    );
+    for (metadata, reason) in [(Err("metadata"), "metadata"), (Ok(false), "type")] {
+        assert_eq!(
+            regular_input(
+                Ok(true),
+                || Ok(7),
+                |fd| {
+                    assert_eq!(*fd, 7);
+                    metadata
+                },
+                skipped,
+                || "type"
+            ),
+            Err(reason)
+        );
+    }
+    let handle = String::from("input");
+    let address = handle.as_ptr();
+    for digest in [Ok(65537), Err("hash")] {
+        assert_eq!(
+            regular_input(
+                Ok(true),
+                || Ok(&handle),
+                |fd| {
+                    assert_eq!(fd.as_ptr(), address);
+                    Ok(true)
+                },
+                |fd| {
+                    assert_eq!(fd.as_ptr(), address);
+                    digest
+                },
+                || "type"
+            ),
+            digest
+        );
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn full_reply_preserves_the_first_plan_error_before_looking_up_units() {
+    use policy::route_reply::check_full_reply;
+    use std::cell::Cell;
+    let unexpected = |_: u8| -> Result<Vec<String>, String> { panic!("unexpected lookup") };
+    let plan = "E_PLAN_BINDING: routes selected different test plans";
+    let assignment = "E_UNIT_ASSIGNMENT: routes returned different required units";
+    assert_eq!(
+        check_full_reply(
+            false,
+            1,
+            |_| panic!("unexpected read"),
+            Some(8),
+            unexpected,
+            &None
+        ),
+        Err(plan.into())
+    );
+    for (second, reason) in [
+        (Ok(false), plan),
+        (Err("declaration".into()), "declaration"),
+    ] {
+        let next = Cell::new(0);
+        let result = check_full_reply(
+            true,
+            3,
+            |i| {
+                assert_eq!(next.replace(i + 1), i);
+                match i {
+                    0 => Ok(true),
+                    1 => second.clone(),
+                    _ => panic!("late read"),
+                }
+            },
+            Some(8),
+            unexpected,
+            &None,
+        );
+        assert_eq!(result, Err(reason.into()));
+        assert_eq!(next.get(), 2);
+    }
+    for (got, expected) in [(None, Ok(())), (Some(vec![]), Err(assignment.into()))] {
+        assert_eq!(
+            check_full_reply(true, 0, |_| panic!("empty"), None, unexpected, &got),
+            expected
+        );
+    }
+    let got = Some(vec!["ci".into(), "run".into()]);
+    for (units, verdict) in [
+        (Ok(got.clone().unwrap()), Ok(())),
+        (Ok(vec!["run".into(), "ci".into()]), Err(assignment.into())),
+        (Err("refused".into()), Err("refused".into())),
+    ] {
+        let seen = Cell::new(false);
+        let result = check_full_reply(
+            true,
+            1,
+            |i| {
+                assert_eq!(i, 0);
+                assert!(!seen.replace(true));
+                Ok(true)
+            },
+            Some(8),
+            |id| {
+                assert_eq!(id, 8);
+                assert!(seen.get());
+                units
+            },
+            &got,
+        );
+        assert_eq!(result, verdict);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn only_successful_probes_with_supported_declarations_are_accepted() {
     use chrono_judge_ci::check_unit_version;
     use serde_json::json;
@@ -141,6 +280,20 @@ fn duplicate_member_is_rejected_before_reading_its_value() {
 #[test]
 fn strict_input_keeps_nested_values_and_rejects_trailing_content_before_conversion() {
     use chrono_judge_ci::codec::{decode, digest, json};
+    assert_eq!(decode::<Option<String>>(b"null").unwrap(), None);
+    assert_eq!(decode::<String>(br#""text""#).unwrap(), "text");
+    assert_eq!(json(br#""\u0074ext""#).unwrap(), "text");
+    assert_eq!(
+        decode::<std::collections::BTreeMap<String, Option<String>>>(
+            br#"{"a":null,"b":"a\nb","c":"raw"}"#
+        )
+        .unwrap(),
+        std::collections::BTreeMap::from([
+            ("a".into(), None),
+            ("b".into(), Some("a\nb".into())),
+            ("c".into(), Some("raw".into()))
+        ])
+    );
     let input = br#"{"group":[true,null,-1,18446744073709551615,0.5,"text","a\nb",{}]}"#;
     assert_eq!(
         json(input).unwrap(),
@@ -846,11 +999,12 @@ fn scoped_plan_inputs_and_publication_keep_the_original_coordinates() {
             assert_eq!(root, req.host_root);
             assert_eq!(registered, &units);
             assert_eq!(ids, &selected);
-            Ok(vec!["lint".into(), "build".into()])
+            Ok(vec!["lint".into(), "build".into(), "lint".into()])
         },
     )
     .unwrap();
-    assert_eq!(evidence["required_units"], json!(["lint", "build"]));
+    assert_eq!(evidence["global_selected"], json!(["a", "b", "c"]));
+    assert_eq!(evidence["required_units"], json!(["lint", "build", "lint"]));
     assert_eq!(evidence["assigned_elsewhere"], json!(["a", "c"]));
     assert_eq!(evidence["execution_scope"], json!(req.scope));
     assert_eq!(
@@ -866,17 +1020,35 @@ fn scoped_plan_inputs_and_publication_keep_the_original_coordinates() {
         .unwrap(),
         "global"
     );
-    let mut untouched = json!({});
+    let mut untouched = evidence.clone();
+    untouched["global_selected"] = json!(["old"]);
+    let mut expected = untouched.clone();
     decorate(&req, None, &selected, &mut untouched, |_, _, _| {
         panic!("queried without units")
     })
     .unwrap();
-    assert_eq!(untouched, json!({}));
-    let error = decorate(&req, Some(&units), &selected, &mut untouched, |_, _, _| {
-        Err("units".into())
-    });
+    assert_eq!(untouched, expected);
+    let error = decorate(
+        &req,
+        Some(&BTreeMap::new()),
+        &selected,
+        &mut untouched,
+        |root, table, ids| {
+            assert_eq!(root, req.host_root);
+            assert!(table.is_empty());
+            assert_eq!(ids, &selected);
+            Err("units".into())
+        },
+    );
     assert_eq!(error.unwrap_err(), "units");
-    assert!(untouched.get("acceptance").is_none());
+    expected["global_selected"] = json!(["a", "b", "c"]);
+    assert_eq!(untouched, expected);
+    decorate(&req, Some(&units), &selected, &mut untouched, |_, _, _| {
+        Ok(vec![])
+    })
+    .unwrap();
+    assert_eq!(untouched["acceptance"], "global");
+    assert_eq!(untouched["required_units"], json!([]));
 }
 
 #[cfg(not(verus_keep_ghost))]
