@@ -1708,6 +1708,7 @@ mod scoped_chain {
         RepairReplay,
         EditedFile,
         EditedShard,
+        MovedRow,
         DuplicateEdge,
         DuplicateTool,
         BadAction,
@@ -1786,6 +1787,7 @@ mod scoped_chain {
                 | RepairReplay
                 | EditedFile
                 | EditedShard
+                | MovedRow
                 | DuplicateEdge
                 | DuplicateTool
                 | BadAction
@@ -1972,6 +1974,11 @@ mod scoped_chain {
             map.as_object_mut().unwrap().remove("execution_plans");
         }
         let mut old_map = map.clone();
+        if case == MovedRow {
+            // Projection sees the same existing row. Its original document lost it.
+            let moved = map["files"].as_array_mut().unwrap().remove(0);
+            shard["files"].as_array_mut().unwrap().push(moved);
+        }
         if matches!(
             case,
             HistoricEdges | HistoricBrokenProject | HistoricBrokenScript | AdoptAssignments
@@ -2058,6 +2065,7 @@ mod scoped_chain {
                     continue;
                 }
                 let touched = (repair && path == SHARD)
+                    || (matches!(case, MovedRow | EditedShard) && path == MAP)
                     || (case == AdoptAssignments && matches!(path, PROJECTS | MAP | PROFILE))
                     || (action && path == PROJECTS)
                     || (matches!(case, MovedAction | Edges | MissingTarget | Rebound)
@@ -2152,7 +2160,19 @@ mod scoped_chain {
             };
             frame(blob(&head, CANONICAL), json!(doc));
         }
-        if repair && !invalid_base && !matches!(case, EditedFile | DuplicateEdge) {
+        if matches!(case, MovedRow | EditedShard) {
+            // MAP sorts before SHARD. Formatting alone is harmless, but a
+            // moved row rejects here and must prevent both later blob reads.
+            frame(
+                blob(&base, MAP),
+                json!(serde_json::to_vec(&old_map).unwrap()),
+            );
+            frame(
+                blob(&head, MAP),
+                json!(serde_json::to_vec_pretty(&map).unwrap()),
+            );
+        }
+        if repair && !invalid_base && !matches!(case, EditedFile | DuplicateEdge | MovedRow) {
             frame(
                 blob(&base, SHARD),
                 json!(serde_json::to_vec(&old_shard).unwrap()),
@@ -2167,6 +2187,7 @@ mod scoped_chain {
                 case,
                 EditedFile
                     | EditedShard
+                    | MovedRow
                     | DuplicateEdge
                     | FirstInvalid
                     | FirstRemovedAndMissing
@@ -2980,7 +3001,14 @@ mod scoped_chain {
         use Case::*;
         for (case, expected) in [
             (EditedFile, "non-FILEMAP bytes or file mode changed"),
-            (EditedShard, "non-file FILEMAP declaration changed"),
+            (
+                EditedShard,
+                "in .chrono-harness/filemap.app.json: non-file FILEMAP declaration changed",
+            ),
+            (
+                MovedRow,
+                "in .chrono-harness/FILEMAP.json: existing file row changed or moved: .chrono-harness/FILEMAP.json",
+            ),
             (DuplicateTool, "duplicate registered tool fmt"),
             (BadAction, "unknown tool missing"),
             (
@@ -3355,6 +3383,94 @@ fn repair_checks_tree_then_content_then_rows_then_non_file_declarations() {
     assert_eq!(
         forward_file_registration("base", root, &before, &old, &candidate, &new).unwrap(),
         ["missing".to_owned()].into()
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn repair_only_exempts_the_exact_root_and_its_case_sensitive_json_siblings() {
+    use chrono_judge_ci::forward_file_registration;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let root = "custom/index";
+    for (edited, allowed) in [
+        (root, true),
+        ("custom/filemap.文.json", true),
+        ("custom/filemap.json", true),
+        ("custom/filemap.x.json.bak", false),
+        ("custom/xfilemap.x.json", false),
+        ("custom/filemap.x.JSON", false),
+        ("custom/other/filemap.x.json", false),
+        ("filemap.x.json", false),
+    ] {
+        let mut before = BTreeMap::new();
+        for p in [root, edited, "gap"] {
+            before.insert(p.to_owned(), ("100644".to_owned(), "old".to_owned()));
+        }
+        let mut after = before.clone();
+        after.get_mut(edited).unwrap().1 = "new".into();
+        let file = |p: &str| json!({"path":p});
+        let mut rows = vec![file(root)];
+        if edited != root {
+            rows.push(file(edited));
+        }
+        let old = json!({"files":rows});
+        rows.push(file("gap"));
+        let new = json!({"files":rows});
+        let result = forward_file_registration("base", root, &before, &old, &after, &new);
+        if allowed {
+            assert_eq!(result.unwrap(), ["gap".to_owned()].into(), "{edited}");
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "unregistered tracked path at base: gap; forward registration denied: non-FILEMAP bytes or file mode changed",
+                "{edited}"
+            );
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn repair_indexes_rows_before_metadata_and_keeps_the_first_row_error() {
+    use chrono_judge_ci::{forward_file_registration, registration_document_additions};
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let tree = BTreeMap::from([("gap".to_owned(), ("100644".to_owned(), "oid".to_owned()))]);
+    let bad = json!({"files":[{"path":"x"},{"path":"x"},{}]});
+    let malformed = json!({"files":[{},{"path":"x"},{"path":"x"}],"other":true});
+    let run = |old, new| registration_document_additions(old, new, &Default::default());
+    assert_eq!(
+        run(json!(false), bad.clone()).unwrap_err(),
+        "expected FILEMAP document"
+    );
+    assert_eq!(
+        run(json!({"files":null}), bad.clone()).unwrap_err(),
+        "expected FILEMAP files array"
+    );
+    assert_eq!(
+        run(bad.clone(), malformed.clone()).unwrap_err(),
+        "duplicate file row"
+    );
+    assert_eq!(
+        run(json!({}), malformed.clone()).unwrap_err(),
+        "missing/string field path"
+    );
+    assert_eq!(run(json!({}), json!({"files":[]})), Ok(()));
+    let check = |a, b| forward_file_registration("base", "index", &tree, a, &tree, b);
+    assert_eq!(
+        check(&bad, &malformed).unwrap_err(),
+        "duplicate FILEMAP path x"
+    );
+    assert_eq!(
+        check(&malformed, &bad).unwrap_err(),
+        "missing/string field path"
+    );
+    // A complete historical inventory does not require a forward repair.
+    assert!(
+        check(&json!({"files":[{"path":"gap"}]}), &bad)
+            .unwrap()
+            .is_empty()
     );
 }
 
