@@ -13,6 +13,32 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// The second unit may refer to an earlier test. Both causes and all
+/// independent plan limits must survive in the same explanation.
+fn report_move_preserves_all_prior_causes(test:String,other:String,a:String,b:String)
+    requires test@!=other@,a@!=b@,
+{
+    use policy::judge_request::{assigned_reasons,group_reasons,plan_notes,changed_reasons};
+    let ghost old=Map::empty().insert(test@,set!["prior"@]);
+    let ghost limits=changed_reasons(false,Some((3u64,4u64,510usize,512usize,false)));
+    let ghost plan=plan_notes(old,test@,limits);
+    reveal_with_fuel(plan_notes,5);
+    assert(plan[test@] =~= set!["prior"@,"changed binding"@,"changed operation timeout"@,
+        "changed operation output limit"@,"changed operation bounds"@]);
+    let ghost schedule=group_reasons(plan,seq![&test,&other],"changed execution scheduling declaration"@);
+    reveal_with_fuel(group_reasons,4);
+    let first=vec![&test,&other];
+    let second=vec![&test];
+    let ghost final_map=assigned_reasons(schedule,seq![(a,first),(b,second)]);
+    reveal_with_fuel(assigned_reasons,3);
+    assert(first@ =~= seq![&test,&other]);
+    assert(second@ =~= seq![&test]);
+    assert(final_map[test@] =~= plan[test@].insert("changed execution scheduling declaration"@)
+        .insert("changed unit assignment: "@ + a@).insert("changed unit assignment: "@ + b@));
+    assert(final_map[other@] =~= set!["changed execution scheduling declaration"@,
+        "changed unit assignment: "@ + a@]);
+}
+
 /// Empty and absent observations have different effects. A missing key
 /// between two present keys must not discard either value or the base.
 proof fn inherited_observations_keep_the_present_entries(

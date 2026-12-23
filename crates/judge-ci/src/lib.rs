@@ -791,7 +791,7 @@ fn seed_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e2358c5ad913b451325116f9ae6251d4c6c18c7a157dcf137a56efa13649adfc Project plan and unit differences into reasons. Supply the scheduling reply and both plan tables to check_scheduled before recording the returned tests.
+// verus-boundary 2f913d68df754e4953d664b9397666b15d597139fc94948a068a349c08624df7 Project both plan tables, scheduling reply and changed unit memberships into note_changes. JSON, equality observations and ordered map iteration are native.
 fn plan_changes(
     query: &Query<'_>,
     registration: &str,
@@ -800,24 +800,26 @@ fn plan_changes(
     extras: &mut BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(), String> {
     // Effective plans retain explicit v2 bounds and the projected legacy v1 bounds.
-    for test in changed(&old.plans, &new.plans) {
-        let before = old.plans.get(&test);
-        let after = new.plans.get(&test);
-        let reasons = extras.entry(test).or_default();
-        let change = plan_change(
-            before.map(|p| &p.operations) == after.map(|p| &p.operations),
-            before.zip(after).map(|(a, b)| {
-                (
-                    a.timeout_seconds,
-                    b.timeout_seconds,
-                    a.output_limit_bytes,
-                    b.output_limit_bytes,
-                    a.operation_bounds == b.operation_bounds,
-                )
-            }),
-        );
-        reasons.extend(change.into_iter().flatten().map(str::to_owned));
-    }
+    let plans = changed(&old.plans, &new.plans)
+        .into_iter()
+        .map(|test| {
+            let before = old.plans.get(&test);
+            let after = new.plans.get(&test);
+            (
+                test,
+                before.map(|p| &p.operations) == after.map(|p| &p.operations),
+                before.zip(after).map(|(a, b)| {
+                    (
+                        a.timeout_seconds,
+                        b.timeout_seconds,
+                        a.output_limit_bytes,
+                        b.output_limit_bytes,
+                        a.operation_bounds == b.operation_bounds,
+                    )
+                }),
+            )
+        })
+        .collect::<Vec<_>>();
     let scheduling = admitted_plan(old.scheduling != new.scheduling, || {
         let endpoints = [old, new].map(|snapshot| {
             let operations: BTreeMap<_, _> = snapshot
@@ -829,29 +831,26 @@ fn plan_changes(
         });
         query.read::<BTreeSet<String>>(registration, "scheduling-tests-v1", &object!(endpoints))
     });
-    if let Some(tests) = scheduling.transpose()? {
-        check_scheduled(&tests.iter().collect::<Vec<_>>(), &old.plans, &new.plans)?;
-        for test in tests {
-            extras
-                .entry(test)
-                .or_default()
-                .insert("changed execution scheduling declaration".into());
-        }
-    }
+    let tests = scheduling.transpose()?.unwrap_or_default();
     let empty_units = BTreeMap::new();
-    let old_units = old.policy.units.as_ref().unwrap_or(&empty_units);
-    let new_units = new.policy.units.as_ref().unwrap_or(&empty_units);
-    for id in changed(old_units, new_units) {
-        let old_unit = old_units.get(&id);
-        let new_unit = new_units.get(&id);
-        for test in units::changed_assignments(old_unit, new_unit) {
-            extras
-                .entry(test.clone())
-                .or_default()
-                .insert(format!("changed unit assignment: {id}"));
-        }
-    }
-
+    note_changes(
+        extras,
+        &plans,
+        &tests.iter().collect::<Vec<_>>(),
+        &old.plans,
+        &new.plans,
+        || {
+            let old_units = old.policy.units.as_ref().unwrap_or(&empty_units);
+            let new_units = new.policy.units.as_ref().unwrap_or(&empty_units);
+            changed(old_units, new_units)
+                .into_iter()
+                .map(|id| {
+                    let tests = units::changed_assignments(old_units.get(&id), new_units.get(&id));
+                    (id, tests.into_iter().collect())
+                })
+                .collect()
+        },
+    )?;
     Ok(())
 }
 
@@ -3797,6 +3796,187 @@ fn inventory_conflict<'a,T,F:Fn(&'a String)->bool>(
     None
 }
 
+type ReasonTable = std::collections::BTreeMap<String,std::collections::BTreeSet<String>>;
+type Reasons = Map<Seq<char>,Set<Seq<char>>>;
+type LimitsDelta = Option<(u64,u64,usize,usize,bool)>;
+type PlanDelta = (String,bool,LimitsDelta);
+type UnitDelta<'a> = (String,Vec<&'a String>);
+
+pub open spec fn changed_reasons(same_ops:bool,bounds:LimitsDelta) -> Seq<Option<&'static str>> {
+    let binding = if same_ops { None } else { Some("changed binding") };
+    match bounds {
+        None => seq![binding,None,None,None],
+        Some((a,b,c,d,same)) => seq![binding,
+            if a==b {None} else {Some("changed operation timeout")},
+            if c==d {None} else {Some("changed operation output limit")},
+            if same {None} else {Some("changed operation bounds")}],
+    }
+}
+
+pub(crate) open spec fn plan_notes(prior:Reasons,test:Seq<char>,reasons:Seq<Option<&str>>) -> Reasons
+    decreases reasons.len(),
+{
+    if reasons.len()==0 {prior} else {
+        let prev=plan_notes(prior,test,reasons.drop_last());
+        match reasons.last() {
+            None=>prev,Some(reason)=>with_reason(prev,test,reason@),
+        }
+    }
+}
+
+fn note_plan(rows:&mut ReasonTable,test:&String,same_ops:bool,bounds:LimitsDelta)
+    requires ready_reasons(old(rows)),
+    ensures ready_reasons(final(rows)),
+        final(rows).deep_view()==plan_notes(old(rows).deep_view(),test@,changed_reasons(same_ops,bounds)),
+{
+    let reasons=plan_change(same_ops,bounds);
+    for i in 0..reasons.len()
+        invariant ready_reasons(rows), reasons@==changed_reasons(same_ops,bounds),
+            rows.deep_view()==plan_notes(old(rows).deep_view(),test@,reasons@.take(i as int)),
+    {
+        if let Some(reason)=reasons[i] {
+            note_reason(rows,test,reason.to_string());
+        }
+        assert(reasons@.take(i+1).drop_last() =~= reasons@.take(i as int));
+        assert(reasons@.take(i+1).last()==reasons@[i as int]);
+    }
+    assert(reasons@.take(reasons.len() as int) =~= reasons@);
+}
+
+pub(crate) open spec fn plan_reasons(prior:Reasons,plans:Seq<PlanDelta>) -> Reasons
+    decreases plans.len(),
+{
+    if plans.len()==0 {prior} else {
+        let row=plans.last();
+        plan_notes(plan_reasons(prior,plans.drop_last()),row.0@,changed_reasons(row.1,row.2))
+    }
+}
+
+fn note_plans(rows:&mut ReasonTable,plans:&[PlanDelta])
+    requires ready_reasons(old(rows)),
+    ensures ready_reasons(final(rows)),
+        final(rows).deep_view()==plan_reasons(old(rows).deep_view(),plans@),
+{
+    for i in 0..plans.len()
+        invariant ready_reasons(rows),
+            rows.deep_view()==plan_reasons(old(rows).deep_view(),plans@.take(i as int)),
+    {
+        let row=&plans[i];
+        note_plan(rows,&row.0,row.1,row.2);
+        assert(plans@.take(i+1).drop_last() =~= plans@.take(i as int));
+        assert(plans@.take(i+1).last()==plans@[i as int]);
+    }
+    assert(plans@.take(plans.len() as int) =~= plans@);
+}
+
+pub(crate) open spec fn assigned_reasons(prior:Reasons,units:Seq<UnitDelta>) -> Reasons
+    decreases units.len(),
+{
+    if units.len()==0 {prior} else {
+        let row=units.last();
+        group_reasons(assigned_reasons(prior,units.drop_last()),row.1@,"changed unit assignment: "@+row.0@)
+    }
+}
+
+fn note_assignments(rows:&mut ReasonTable,units:&[UnitDelta])
+    requires ready_reasons(old(rows)),
+    ensures ready_reasons(final(rows)),
+        final(rows).deep_view()==assigned_reasons(old(rows).deep_view(),units@),
+{
+    for i in 0..units.len()
+        invariant ready_reasons(rows),
+            rows.deep_view()==assigned_reasons(old(rows).deep_view(),units@.take(i as int)),
+    {
+        let row=&units[i];
+        let mut reason="changed unit assignment: ".to_string();
+        reason.push_str(row.0.as_str());
+        note_group(rows,&row.1,reason.as_str());
+        assert(units@.take(i+1).drop_last() =~= units@.take(i as int));
+        assert(units@.take(i+1).last()==units@[i as int]);
+    }
+    assert(units@.take(units.len() as int) =~= units@);
+}
+
+spec fn ready_reasons(rows:&ReasonTable) -> bool {
+    vstd::laws_cmp::obeys_cmp::<String>() && vstd::laws_cmp::obeys_cmp_deep_eq::<String>() &&
+    vstd::std_specs::btree::btree_map_inv(rows) &&
+    forall|key:String| #[trigger] rows@.contains_key(key) ==>
+        vstd::std_specs::btree::btree_set_inv(&rows@[key])
+}
+
+pub(crate) open spec fn with_reason(prior:Reasons,test:Seq<char>,reason:Seq<char>) -> Reasons {
+    let before=if prior.contains_key(test) { prior[test] } else { Set::empty() };
+    prior.insert(test,before.insert(reason))
+}
+
+fn note_reason(rows:&mut ReasonTable,test:&String,reason:String)
+    requires ready_reasons(old(rows)),
+    ensures ready_reasons(final(rows)),
+        final(rows).deep_view()==with_reason(old(rows).deep_view(),test@,reason@),
+{
+    if let Some(current)=rows.get_mut(test) {
+        current.insert(reason);
+    } else {
+        let mut current=std::collections::BTreeSet::new();
+        assert(current.deep_view() =~= Set::empty());
+        current.insert(reason);
+        rows.insert(test.clone(),current);
+    }
+}
+
+pub(crate) open spec fn group_reasons(prior:Reasons,tests:Seq<&String>,reason:Seq<char>)->Reasons
+    decreases tests.len(),
+{
+    if tests.len()==0 {prior} else {
+        with_reason(group_reasons(prior,tests.drop_last(),reason),tests.last()@,reason)
+    }
+}
+
+fn note_group(rows:&mut ReasonTable,tests:&[&String],reason:&str)
+    requires ready_reasons(old(rows)),
+    ensures ready_reasons(final(rows)),
+        final(rows).deep_view()==group_reasons(old(rows).deep_view(),tests@,reason@),
+{
+    for i in 0..tests.len()
+        invariant ready_reasons(rows),
+            rows.deep_view()==group_reasons(old(rows).deep_view(),tests@.take(i as int),reason@),
+    {
+        note_reason(rows,tests[i],reason.to_string());
+        assert(tests@.take(i+1).drop_last() =~= tests@.take(i as int));
+        assert(tests@.take(i+1).last()==tests@[i as int]);
+    }
+    assert(tests@.take(tests.len() as int) =~= tests@);
+}
+
+/// A rejected scheduling reply must not contribute even its valid prefix.
+/// Only project unit assignments once every returned name is registered.
+fn note_changes<'a,T,F:FnOnce()->Vec<UnitDelta<'a>>>(
+    rows:&mut ReasonTable,plans:&[PlanDelta],tests:&[&String],
+    before:&RepairTable<T>,after:&RepairTable<T>,assignments:F,
+) -> (out:Result<(),&'static str>)
+    requires ready_reasons(old(rows)),vstd::std_specs::btree::btree_map_inv(before),
+        vstd::std_specs::btree::btree_map_inv(after),assignments.requires(()),
+    ensures ready_reasons(final(rows)),
+        if forall|i:int| 0<=i<tests.len() ==>
+            plan_exists(before,tests@[i]) || plan_exists(after,tests@[i]) {
+            out==Ok(()) && exists|units:Vec<UnitDelta<'a>>| #[trigger] assignments.ensures((),units)
+                && final(rows).deep_view()==assigned_reasons(
+                    group_reasons(plan_reasons(old(rows).deep_view(),plans@),tests@,
+                        "changed execution scheduling declaration"@),units@)
+        } else {
+            out==Err("E_PLAN_BINDING: scheduling returned an unregistered test") &&
+            *final(rows)==*old(rows)
+        },
+{
+    check_scheduled(tests,before,after)?;
+    note_plans(rows,plans);
+    note_group(rows,tests,"changed execution scheduling declaration");
+    let units=assignments();
+    assert(assignments.ensures((),units));
+    note_assignments(rows,&units);
+    Ok(())
+}
+
 /// A scheduling reply may include retired tests, but cannot introduce a
 /// test unknown at both endpoints. No scheduling reason is used on failure.
 fn check_scheduled<T>(tests:&[&String],before:&std::collections::BTreeMap<String,T>,
@@ -3825,16 +4005,9 @@ pub fn registered_test(before: bool, after: bool) -> (valid: bool)
     before || after
 }
 
-pub fn plan_change(same_ops: bool, bounds: Option<(u64,u64,usize,usize,bool)>)
+pub fn plan_change(same_ops: bool, bounds: LimitsDelta)
     -> (reasons: [Option<&'static str>; 4])
-    ensures reasons@[0] == if same_ops { None } else { Some("changed binding") },
-        match bounds {
-            None => reasons@[1].is_none() && reasons@[2].is_none() && reasons@[3].is_none(),
-            Some((a,b,c,d,same)) =>
-                reasons@[1] == (if a == b { None } else { Some("changed operation timeout") })
-                && reasons@[2] == (if c == d { None } else { Some("changed operation output limit") })
-                && reasons@[3] == (if same { None } else { Some("changed operation bounds") }),
-        },
+    ensures reasons@ == changed_reasons(same_ops,bounds),
 {
     let binding = if same_ops { None } else { Some("changed binding") };
     let Some((a,b,c,d,same)) = bounds else { return [binding, None, None, None]; };
