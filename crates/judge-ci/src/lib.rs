@@ -2324,7 +2324,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 448c627fa8ef93cf3f6d509080ab3495943b5083452bad4c86071b17023883ea Supply snapshot and repair observations to inventory_impact and changed to adoption_paths. Pass paths to consumption, then route all admitted actions with their owner nodes via routing_methods to ordering and source queries.
+// verus-boundary 0acfef43aea925a7f79afcf585a82f3654160d6dab640b88d1700fca13c27169 Supply snapshot and repair inputs to inventory_impact and adoption_paths. Pass consumption.required_tests to register_selection and its full result to route_registered with candidate plans, actions, affected nodes and native queries. Publish the returned global selection and diagnostics.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2395,7 +2395,7 @@ fn inventory_profile<I: Write, O: Read, C>(
         false,
     )?;
     let repaired_files = repaired_inventory(req, reader, &p, base, old.as_ref(), &new)?;
-    let (impact_paths, mut selected, mut selection_explanation, affected) = inventory_impact(
+    let (impact_paths, selected, mut selection_explanation, affected) = inventory_impact(
         old.as_ref().map(|s| (s, &s.tree)),
         unregistered_base.as_ref(),
         &new,
@@ -2452,22 +2452,12 @@ fn inventory_profile<I: Write, O: Read, C>(
         &paths,
         &affected,
     )?;
-    include_nodes(
-        &mut selected,
-        &consumption.required_tests.iter().collect::<Vec<_>>(),
-    );
     selection_explanation["causal_consumption"] = object!(consumption);
-    let RegistrationInputs {
-        declarations,
-        reused,
-        conversion,
-        removed,
-        retirement_context,
-        environment,
-        environment_policy,
-    } = check_before_registration(
+    let registration = register_selection(
         new.registry["schema_version"].as_u64(),
         &affected,
+        selected,
+        &consumption.required_tests,
         |owners| {
             project_pairs::check(
                 &new.registry,
@@ -2479,8 +2469,8 @@ fn inventory_profile<I: Write, O: Read, C>(
                 |command, input| (commands.invoke)(root, command.clone(), input),
             )
         },
-        || {
-            registration_inputs(
+        |mut tests| {
+            let inputs = registration_inputs(
                 req,
                 reader,
                 commands.runner,
@@ -2491,29 +2481,30 @@ fn inventory_profile<I: Write, O: Read, C>(
                 program,
                 registered,
                 &new,
-                &mut selected,
-            )
+                &mut tests,
+            )?;
+            Ok((tests, inputs))
         },
-    )?;
-    let blocked = blocked_plans(&selected.iter().collect::<Vec<_>>(), &new.plans);
-    let methods = routing_methods(&new.operations, &new.owner_nodes);
-    let global_selected = selected.clone();
-    verified_collection::validate_source_plan(
-        &blocked,
-        || {
+    );
+    let (global_selected, inputs, blocked, methods) = route_registered(
+        registration,
+        &new.plans,
+        &affected,
+        || routing_methods(&new.operations, &new.owner_nodes),
+        |selected, plans, methods| {
             // Validate the complete obligation graph before selecting any unit.
             let program = route_query::installed(root, &new.tools, "chrono-judge-routes")?;
             let operations = route_query::Graph {
-                selected: &global_selected,
-                plans: &new.plans,
-                methods: &methods,
+                selected,
+                plans,
+                methods,
                 execute: &new.execute,
             }
             .ordered(root, &program, None, commands.ordered)?
             .operations;
             Ok((program, operations))
         },
-        |(program, operations)| {
+        |affected, methods, (program, operations)| {
             let mut query = Query::scoped(root, &p)?;
             query.invoke = commands.invoke;
             route_query::source_plan(
@@ -2524,14 +2515,24 @@ fn inventory_profile<I: Write, O: Read, C>(
                 registered
                     .map(|(oid, snapshot)| route_query::SourceEndpoint::scoped(oid, snapshot)),
                 route_query::SourceEndpoint::scoped(&req.candidate, &new),
-                &affected,
-                &methods,
+                affected,
+                methods,
                 &operations,
                 &reader.observation()?,
                 evidence,
             )
         },
     )?;
+    let RegistrationInputs {
+        declarations,
+        reused,
+        conversion,
+        removed,
+        retirement_context,
+        environment,
+        environment_policy,
+    } = inputs;
+    let selected = global_selected.clone();
     let mut p = p;
     p.units.clone_from(&new.policy.units);
     Ok(Inventory {
@@ -2808,13 +2809,13 @@ use super::unit_admission::verify_in_order;
 #[cfg(verus_keep_ghost)]
 pub use super::verified_text::{artifact_match, artifact_matches};
 #[cfg(verus_keep_ghost)]
-use super::{ActionIssue, action_issue, authoritative_tool_present, contains_nul};
+use super::{ActionIssue, action_issue, authoritative_tool_present, contains_nul, validate_source_plan};
 #[cfg(not(verus_keep_ghost))]
 use crate::collect::verify_in_order;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::verified_collection::verified_text::artifact_matches;
 #[cfg(not(verus_keep_ghost))]
-use crate::verified_collection::{ActionIssue, action_issue};
+use crate::verified_collection::{ActionIssue, action_issue, validate_source_plan};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
@@ -3950,20 +3951,134 @@ fn append_edges<T>(edges:&mut Vec<T>,mut extra:Vec<T>)
     edges.append(&mut extra);
 }
 
-/// A v2 refusal owns the error and prevents registration. Older registries
-/// proceed directly, without resolving a Projects program or PATH.
-fn check_before_registration<'a,T,C:FnOnce(&'a std::collections::BTreeSet<String>)->Result<(),String>,
-    R:FnOnce()->Result<T,String>>(version:Option<u64>,affected:&'a std::collections::BTreeSet<String>,
-    check:C,register:R) -> (out:Result<T,String>)
-    requires version == Some(2u64) ==> check.requires((affected,)),
-        (version != Some(2u64) || check.ensures((affected,),Ok(()))) ==> register.requires(()),
-    ensures if version == Some(2u64) {
-        (out matches Err(e) && check.ensures((affected,),Err(e))) ||
-        (check.ensures((affected,),Ok(())) && register.ensures((),out))
-    } else { register.ensures((),out) },
+type Selection = std::collections::BTreeSet<String>;
+
+/// Traverse every selection in key order, for both evidence and final diagnostics.
+fn selection_keys(tests:&Selection)->(out:Vec<&String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::std_specs::btree::btree_set_inv(tests),
+    ensures out.len()==tests.len(),out@.unref().to_set()==tests@,
+        vstd::std_specs::btree::increasing_seq(out@),
 {
-    if version == Some(2) {check(affected)?;}
-    register()
+    let mut iter=tests.iter();
+    let ghost keys=iter.remaining();
+    let mut out=Vec::with_capacity(tests.len());
+    while out.len()<tests.len()
+        invariant out.len()<=keys.len()==tests.len(),keys.unref().to_set()==tests@,
+            vstd::std_specs::btree::increasing_seq(keys),
+            out@==keys.take(out.len() as int),iter.remaining()==keys.skip(out.len() as int),
+        decreases tests.len()-out.len(),
+    {
+        out.push(iter.next().unwrap());
+        assert(out@ =~= keys.take(out.len() as int));
+        assert(iter.remaining() =~= keys.skip(out.len() as int));
+    }
+    assert(out@ =~= keys);
+    out
+}
+
+/// The closure may omit a startup obligation. Only registration can retire
+/// or replace members of the union. Projects checks the affected owners.
+pub(crate) fn register_selection<T,C:FnOnce(&Selection)->Result<(),String>,
+    R:FnOnce(Selection)->Result<(Selection,T),String>>(
+    version:Option<u64>,affected:&Selection,mut selected:Selection,required:&Selection,
+    check:C,register:R)->(out:Result<(Selection,T),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(&selected),vstd::std_specs::btree::btree_set_inv(required),
+        version == Some(2u64) ==> check.requires((affected,)),
+        forall|s:Selection| (version != Some(2u64) || check.ensures((affected,),Ok(()))) &&
+            s.deep_view()==selected.deep_view().union(required.deep_view()) &&
+            vstd::std_specs::btree::btree_set_inv(&s) ==> #[trigger] register.requires((s,)),
+    ensures (version==Some(2u64) && (out matches Err(e) && check.ensures((affected,),Err(e)))) ||
+        ((version!=Some(2u64) || check.ensures((affected,),Ok(()))) &&
+            exists|s:Selection| s.deep_view()==selected.deep_view().union(required.deep_view()) &&
+                vstd::std_specs::btree::btree_set_inv(&s) && #[trigger] register.ensures((s,),out)),
+{
+    let keys=selection_keys(required);
+    let ghost prior=selected.deep_view();
+    include_nodes(&mut selected,&keys);
+    assert forall|n:Seq<char>| #[trigger] selected.deep_view().contains(n) <==>
+        prior.union(required.deep_view()).contains(n) by {
+        if required.deep_view().contains(n) {
+            let k=choose|k:String| required@.contains(k) && k@==n;
+            let j=choose|j:int| 0<=j<keys.len() && keys@.unref()[j]==k;
+            assert(*keys@[j]==k);
+        } else if exists|i:int| 0<=i<keys.len() && (#[trigger] keys@[i])@==n {
+            let i=choose|i:int| 0<=i<keys.len() && keys@[i]@==n;
+            assert(keys@.unref()[i]==*keys@[i]);
+            assert(required@.contains(*keys@[i]));
+        }
+    }
+    assert(selected.deep_view() =~= prior.union(required.deep_view()));
+    if version==Some(2) {check(affected)?;}
+    let result=register(selected);
+    assert(register.ensures((selected,),result));
+    result
+}
+
+/// A missing replacement plan blocks routing even if all original tests had plans.
+pub(crate) open spec fn selection_gaps<V>(tests:&Selection,plans:&RepairTable<V>,blocked:Seq<Seq<char>>)->bool {
+    exists|keys:Seq<&String>| keys.len()==tests.len() && keys.unref().to_set()==tests@ &&
+        #[trigger] vstd::std_specs::btree::increasing_seq(keys) &&
+        blocked==keys.filter(|t:&String| !plan_exists(plans,t))
+            .map_values(|t:&String| "affected binding removed: "@ + t@)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn routed<V,M,U,O:FnOnce(&Selection,&RepairTable<V>,&M)->Result<U,String>,
+    S:FnOnce(&Selection,&M,U)->Result<(),String>>(
+    tests:&Selection,plans:&RepairTable<V>,affected:&Selection,methods:&M,
+    order:O,source:S,result:Result<(),String>)->bool {
+    (result matches Err(e) && order.ensures((tests,plans,methods),Err(e))) ||
+    exists|v:U| order.ensures((tests,plans,methods),Ok(v)) &&
+        source.ensures((affected,methods,v),result)
+}
+
+/// Use the post-transition selection for both blocking and ordering. The
+/// original affected nodes and this same method table go to source planning.
+pub(crate) fn route_registered<T,V,M,U,F:FnOnce()->M,
+    O:FnOnce(&Selection,&RepairTable<V>,&M)->Result<U,String>,
+    S:FnOnce(&Selection,&M,U)->Result<(),String>>(
+    registered:Result<(Selection,T),String>,plans:&RepairTable<V>,affected:&Selection,
+    methods:F,order:O,source:S)->(out:Result<(Selection,T,Vec<String>,M),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(plans),
+        registered matches Ok((tests,_)) ==> vstd::std_specs::btree::btree_set_inv(&tests) &&
+            methods.requires(()),
+        forall|m:M,tests:Selection| registered.is_ok() && registered.unwrap().0==tests && methods.ensures((),m) &&
+            selection_gaps(&tests,plans,Seq::empty()) ==> #[trigger] order.requires((&tests,plans,&m)),
+        forall|m:M,v:U,tests:Selection| registered.is_ok() && registered.unwrap().0==tests && methods.ensures((),m) &&
+            selection_gaps(&tests,plans,Seq::empty()) && #[trigger] order.ensures((&tests,plans,&m),Ok(v))
+            ==> source.requires((affected,&m,v)),
+    ensures match registered {
+        Err(e)=>out==Err(e),
+        Ok((tests,data))=> match out {
+            Ok((selected,inputs,blocked,m))=>selected==tests && inputs==data &&
+                selection_gaps(&tests,plans,blocked.deep_view()) && methods.ensures((),m) &&
+                (blocked.len()==0 ==> routed(&tests,plans,affected,&m,order,source,Ok(()))),
+            Err(e)=>selection_gaps(&tests,plans,Seq::empty()) &&
+                exists|m:M| methods.ensures((),m) && routed(&tests,plans,affected,&m,order,source,Err(e)),
+        },
+    },
+{
+    let (tests,data)=registered?;
+    let keys=selection_keys(&tests);
+    let blocked=blocked_plans(&keys,plans);
+    assert(selection_gaps(&tests,plans,blocked.deep_view()));
+    let table=methods();
+    assert(methods.ensures((),table));
+    if blocked.len()==0 {assert(blocked.deep_view() =~= Seq::empty());}
+    let result=validate_source_plan(&blocked,
+        || -> (r:Result<U,String>)
+            requires order.requires((&tests,plans,&table)),
+            ensures order.ensures((&tests,plans,&table),r),
+        {order(&tests,plans,&table)},
+        |v:U| -> (r:Result<(),String>)
+            requires source.requires((affected,&table,v)),
+            ensures source.ensures((affected,&table,v),r),
+        {source(affected,&table,v)});
+    assert(blocked.len()==0 ==> routed(&tests,plans,affected,&table,order,source,result));
+    result?;
+    Ok((tests,data,blocked,table))
 }
 
 pub fn registry_versions(filemap: Option<u64>, projects: Option<u64>) -> (ok: bool)
