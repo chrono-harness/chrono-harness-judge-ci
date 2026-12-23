@@ -9,10 +9,13 @@ use crate::{
     wire::{Scope, Unit},
 };
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields)]
-enum Query {
+#[cfg(verus_keep_ghost)]
+use super::{original_sizes::ArtifactTransport, request_wire::Scope};
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(tag = "operation", rename_all = "kebab-case", deny_unknown_fields))]
+pub(crate) enum Query<R> {
     Schedule {
         profile: String,
         base: Option<String>,
@@ -42,64 +45,174 @@ enum Query {
         profile: String,
         profile_sha256: String,
         unit: String,
-        report: Original,
+        report: R,
         transport: ArtifactTransport,
     },
 }
 
+#[verifier::prophetic]
+pub(crate) open spec fn path_valid<P,F: Fn(&String)->Result<P,String>>(f:F, s:&String) -> bool {
+    exists|p:P| #[trigger] f.ensures((s,),Ok(p))
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn path_failed<P,T,F: Fn(&String)->Result<P,String>>(
+    f:F, s:&String, out:Result<T,String>,
+) -> bool {
+    out matches Err(e) && f.ensures((s,),Err(e))
+}
+
+/// Preserve the provider coordinates. Reject the profile before any manifest or context.
+pub(crate) fn dispatch<R, P, T, PathCheck, Manifest, S, F, C, G, O>(
+    request: Query<R>, path: PathCheck, artifact: Manifest,
+    schedule: S, full_schedule: F, collect: C, full_collect: G, originals: O,
+) -> (out: Result<T,String>)
+    where
+        PathCheck: Fn(&String) -> Result<P,String>,
+        Manifest: FnOnce(&String) -> Result<(),String>,
+        S: FnOnce(String,Option<String>,String,bool) -> Result<T,String>,
+        F: FnOnce(String,String,String) -> Result<T,String>,
+        C: FnOnce(String,String,Option<String>,String,bool) -> Result<T,String>,
+        G: FnOnce(String,String,Option<Scope>,String,String) -> Result<T,String>,
+        O: FnOnce(P,String,String,R,ArtifactTransport) -> Result<T,String>,
+    requires
+        forall|s:&String| path.requires((s,)),
+        match request {
+            Query::Schedule { profile,base,candidate,initial } =>
+                schedule.requires((profile,base,candidate,initial)),
+            Query::FullSchedule { profile,base,candidate } =>
+                full_schedule.requires((profile,base,candidate)),
+            Query::Collect { profile,manifest,base,candidate,initial } =>
+                artifact.requires((&manifest,)) &&
+                collect.requires((profile,manifest,base,candidate,initial)),
+            Query::FullCollect { profile,context,scope,base,candidate } =>
+                full_collect.requires((profile,context,scope,base,candidate)),
+            Query::UnitOriginals { profile,profile_sha256,unit,report,transport } =>
+                forall|p:P| path.ensures((&profile,),Ok(p)) ==>
+                    originals.requires((p,profile_sha256,unit,report,transport)),
+        },
+    ensures match request {
+        Query::Schedule { profile,base,candidate,initial } =>
+            path_failed(path,&profile,out) || path_valid(path,&profile)
+                && schedule.ensures((profile,base,candidate,initial),out),
+        Query::FullSchedule { profile,base,candidate } =>
+            path_failed(path,&profile,out) || path_valid(path,&profile)
+                && full_schedule.ensures((profile,base,candidate),out),
+        Query::Collect { profile,manifest,base,candidate,initial } =>
+            path_failed(path,&profile,out) || path_valid(path,&profile) && (
+                (out matches Err(e) && artifact.ensures((&manifest,),Err(e)))
+                || artifact.ensures((&manifest,),Ok(()))
+                    && collect.ensures((profile,manifest,base,candidate,initial),out)),
+        Query::FullCollect { profile,context,scope,base,candidate } =>
+            path_failed(path,&profile,out) || path_valid(path,&profile) && (
+                path_failed(path,&context,out) || path_valid(path,&context)
+                    && full_collect.ensures((profile,context,scope,base,candidate),out)),
+        Query::UnitOriginals { profile,profile_sha256,unit,report,transport } =>
+            path_failed(path,&profile,out) ||
+                exists|p:P| #[trigger] path.ensures((&profile,),Ok(p))
+                    && originals.ensures((p,profile_sha256,unit,report,transport),out),
+    },
+{
+    match request {
+        Query::Schedule { profile,base,candidate,initial } => {
+            path(&profile)?;
+            schedule(profile,base,candidate,initial)
+        },
+        Query::FullSchedule { profile,base,candidate } => {
+            path(&profile)?;
+            full_schedule(profile,base,candidate)
+        },
+        Query::Collect { profile,manifest,base,candidate,initial } => {
+            path(&profile)?;
+            artifact(&manifest)?;
+            collect(profile,manifest,base,candidate,initial)
+        },
+        Query::FullCollect { profile,context,scope,base,candidate } => {
+            path(&profile)?;
+            path(&context)?;
+            full_collect(profile,context,scope,base,candidate)
+        },
+        Query::UnitOriginals { profile,profile_sha256,unit,report,transport } => {
+            let checked = path(&profile)?;
+            originals(checked,profile_sha256,unit,report,transport)
+        },
+    }
+}
+
+/// The same registration supplies the unit table and the per-report byte limit.
+pub(crate) fn provider<B,U,D,L>(block: Option<B>, decode: D, limit: L)
+    -> (out: Result<(U,u64),String>)
+    where D: FnOnce(&B)->Result<U,String>, L: FnOnce(&B)->Option<u64>,
+    requires match block {
+        None => true,
+        Some(b) => decode.requires((&b,)) && limit.requires((&b,)),
+    },
+    ensures match block {
+        None => out matches Err(e) && e@ == "full provider requires registered full units"@,
+        Some(b) => match out {
+            Ok((units,n)) => decode.ensures((&b,),Ok(units)) && limit.ensures((&b,),Some(n)),
+            Err(e) => decode.ensures((&b,),Err(e)) ||
+                ((exists|units:U| #[trigger] decode.ensures((&b,),Ok(units))) &&
+                    limit.ensures((&b,),None) && e@ == "full report bound"@),
+        },
+    },
+{
+    let Some(block) = block else {
+        return Err("full provider requires registered full units".to_string());
+    };
+    let units = decode(&block)?;
+    assert(decode.ensures((&block,),Ok(units)));
+    match limit(&block) {
+        None => Err("full report bound".to_string()),
+        Some(n) => Ok((units,n)),
+    }
+}
+
+pub(crate) fn migration_report<'a,T,F: FnOnce(&'a String,u64)->Result<T,String>>(
+    path: Option<&'a String>, limit: u64, read: F,
+) -> (out: Result<T,String>)
+    requires path is Some ==> read.requires((path.unwrap(),limit)),
+    ensures match path {
+        None => out matches Err(e) && e@ == "migration unit missing provider registration"@,
+        Some(name) => read.ensures((name,limit),out),
+    },
+{
+    match path {
+        None => Err("migration unit missing provider registration".to_string()),
+        Some(name) => read(name,limit),
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2760d2bd09c42ced336c77b0b0795ed0f9b322cbfb2c694d493e729a087d29d5 Decode the requirements wire variant, invoke the registered provider, read_reports in provider order and bind profile, report path and admitted_report bytes before restoration.
+// verus-boundary 2cdda1650b38854c85386ee9ab21fa3a3bdc11c192d042885a98c93c199b79da Decode the wire request for dispatch, project provider data and migration_report into the manifest, and pass registered unit originals to the native reader.
 pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
-    match decode::<Query>(input)? {
-        Query::Schedule {
-            profile,
-            base,
-            candidate,
-            initial,
-        } => {
-            crate::files::no_symlink_parents(root, &profile)?;
+    dispatch(
+        decode::<Query<Original>>(input)?,
+        |path| crate::files::no_symlink_parents(root, path),
+        |manifest| units::artifact_path(manifest),
+        |profile, base, candidate, initial| {
             scheduling_requirements(root, &profile, base, candidate, initial)
-        }
-        Query::FullSchedule {
-            profile,
-            base,
-            candidate,
-        } => {
-            crate::files::no_symlink_parents(root, &profile)?;
-            full_scheduling_requirements(root, &profile, &base, &candidate)
-        }
-        Query::Collect {
-            profile,
-            manifest,
-            base,
-            candidate,
-            initial,
-        } => {
-            crate::files::no_symlink_parents(root, &profile)?;
-            units::artifact_path(&manifest)?;
+        },
+        |profile, base, candidate| full_scheduling_requirements(root, &profile, &base, &candidate),
+        |profile, manifest, base, candidate, initial| {
             collection_requirements(root, &profile, &manifest, base, candidate, initial)
-        }
-        Query::FullCollect {
-            profile,
-            context,
-            scope,
-            base,
-            candidate,
-        } => {
-            crate::files::no_symlink_parents(root, &profile)?;
-            crate::files::no_symlink_parents(root, &context)?;
+        },
+        |profile, context, scope, base, candidate| {
             let config = crate::runtime_session::Session::selected_config(root, &profile)?;
             let block: Option<Value> = crate::runtime_session::Session::query(
                 root,
                 "judge-evidence-v1",
                 object!({"operation":"full-execution-units","profile":config}),
             )?;
-            let block = block.ok_or("full provider requires registered full units")?;
-            let registered: BTreeMap<String, Unit> =
-                serde_json::from_value(block["units"].clone()).map_err(|e| e.to_string())?;
-            let limit = block["collection_limits"]["report_bytes"]
-                .as_u64()
-                .ok_or("full report bound")?;
+            let (registered, limit) = provider(
+                block,
+                |block| {
+                    serde_json::from_value::<BTreeMap<String, Unit>>(block["units"].clone())
+                        .map_err(|e| e.to_string())
+                },
+                |block| block["collection_limits"]["report_bytes"].as_u64(),
+            )?;
             full_collection_at(
                 root,
                 &profile,
@@ -108,19 +221,22 @@ pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
                 Path::new(&context),
                 scope,
                 &|units| {
-                    let reports = read_reports(units, |unit| -> Result<_, String> {
-                        let input = registered
-                            .get(unit)
-                            .ok_or("migration unit missing provider registration")?;
-                        let raw = read_bounded(root, &input.report_path, limit)?;
-                        Ok(FullReportInput {
-                            unit: unit.clone(),
-                            path: input.report_path.clone(),
-                            sha256: sha256(&raw),
-                            runner_sha256: None,
-                            judge_sha256: None,
-                            artifacts: None,
-                        })
+                    let reports = read_reports(units, |unit| {
+                        migration_report(
+                            registered.get(unit).map(|input| &input.report_path),
+                            limit,
+                            |path, bound| {
+                                let raw = read_bounded(root, path, bound)?;
+                                Ok(FullReportInput {
+                                    unit: unit.clone(),
+                                    path: path.clone(),
+                                    sha256: sha256(&raw),
+                                    runner_sha256: None,
+                                    judge_sha256: None,
+                                    artifacts: None,
+                                })
+                            },
+                        )
                     })?;
                     Ok(FullManifest {
                         schema: "chrono-full-collection/v1".into(),
@@ -128,16 +244,9 @@ pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
                     })
                 },
             )
-        }
-        Query::UnitOriginals {
-            profile,
-            profile_sha256,
-            unit,
-            report,
-            transport,
-        } => {
-            let raw = fs::read(crate::files::no_symlink_parents(root, &profile)?)
-                .map_err(|e| e.to_string())?;
+        },
+        |path, profile_sha256, unit, report, transport| {
+            let raw = fs::read(path).map_err(|e| e.to_string())?;
             if !profile_matches(&sha256(&raw), &profile_sha256) {
                 return Err("collection check profile changed".into());
             }
@@ -171,8 +280,8 @@ pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
                 .ok_or_else(|| format!("unit {unit} report digest mismatch"))?;
             unit_originals(root, &config, &unit, accepted, Some(&transport), mapped)?;
             Ok(object!({"unit":unit,"report_sha256":report.sha256}))
-        }
-    }
+        },
+    )
 }
 
 #[cfg(verus_keep_ghost)]

@@ -13,6 +13,46 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn missing_registration_stops_before_the_report_limit() {
+    use policy::original_identity::{provider,migration_report};
+    let missing = provider(None::<u8>,
+        |_: &u8| -> (v:Result<u8,String>) ensures v == Ok::<u8,String>(42u8), { Ok(42) },
+        |_: &u8| -> (v:Option<u64>) ensures v == Some(12u64), { Some(12) });
+    assert(missing matches Err(e) && e@ == "full provider requires registered full units"@);
+    let table = provider(Some(4u8),
+        |b: &u8| -> (v:Result<u8,String>) ensures v == Ok::<u8,String>(*b), { Ok(*b) },
+        |_: &u8| -> (v:Option<u64>) ensures v == Some(17u64), { Some(17) });
+    assert(table == Ok::<(u8,u64),String>((4u8,17u64)));
+    let path = "registered".to_string();
+    let read = migration_report(Some(&path), 17,
+        |p: &String, n:u64| -> (v:Result<(String,u64),String>)
+            ensures v matches Ok((s,limit)) && s@ == p@ && limit == n,
+        { Ok((p.clone(),n)) });
+    assert(read matches Ok((s,n)) && s@ == "registered"@ && n == 17);
+}
+
+fn original_path_result_reaches_only_the_requested_reader() {
+    use policy::original_identity::{Query,dispatch};
+    use policy::original_sizes::ArtifactTransport;
+    use policy::request_wire::Scope;
+    let req = Query::UnitOriginals {
+        profile: "current".to_string(), profile_sha256:"hash".to_string(), unit:"ci".to_string(),
+        report: 4u64, transport:ArtifactTransport {
+            source_directory:"from".to_string(),directory:"to".to_string(),
+        },
+    };
+    let out = dispatch(req,
+        |_: &String| -> (r:Result<u64,String>) ensures r == Ok::<u64,String>(8u64), { Ok(8) },
+        |_: &String| -> Result<(),String> { Ok(()) },
+        |_:String,_:Option<String>,_:String,_:bool| -> Result<(u64,u64),String> { Ok((0,0)) },
+        |_:String,_:String,_:String| -> Result<(u64,u64),String> { Ok((0,0)) },
+        |_:String,_:String,_:Option<String>,_:String,_:bool| -> Result<(u64,u64),String> { Ok((0,0)) },
+        |_:String,_:String,_:Option<Scope>,_:String,_:String| -> Result<(u64,u64),String> { Ok((0,0)) },
+        |p:u64,_:String,_:String,r:u64,_:ArtifactTransport| -> (v:Result<(u64,u64),String>)
+            ensures v == Ok::<(u64,u64),String>((p,r)), { Ok((p,r)) });
+    assert(out == Ok::<(u64,u64),String>((8u64,4u64)));
+}
+
 fn late_diagnostics_follow_the_original_business_row() {
     let marker = "custom".to_string();
     let disabled = policy::diagnostic_program::<u8>(None, Some(&marker));

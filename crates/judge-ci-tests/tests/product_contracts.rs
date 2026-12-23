@@ -2647,6 +2647,67 @@ mod publication {
     }
 
     #[test]
+    fn full_provider_gates_precede_git_and_bound_the_actual_migration_report() {
+        let f = Fixture::new("provider-gates");
+        let request = json!({"operation":"full-collect","profile":"profile","context":"ctx",
+            "base":f.data["base"],"candidate":f.data["head"],
+            "scope":{"kind":"collect","manifest":MANIFEST}});
+        let launch = |body: &Value, fault: &str, expected: &str| {
+            let input = serde_json::to_vec(body).unwrap();
+            let (out, calls) = f.launch(&["requirements-v1"], &input, false, fault);
+            assert_eq!(out.status.code(), Some(2), "{out:?} {calls:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                format!("E_REQUIREMENTS: {expected}\n"),
+                "{calls:?}"
+            );
+            assert_eq!(count(&calls, "source-plan-v1"), 0);
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+            calls
+        };
+        let mut bad = request.clone();
+        bad["profile"] = json!("../profile");
+        bad["context"] = json!("../ctx");
+        for key in ["profile", "ctx"] {
+            let calls = launch(&bad, "", &format!("invalid relative path: \"../{key}\""));
+            assert_eq!(count(&calls, "full-execution-units"), 0);
+            assert_eq!(count(&calls, "git-facts-v1"), 0);
+            bad["profile"] = json!("profile");
+        }
+        for (fault, error) in [
+            (
+                "no-registration",
+                "full provider requires registered full units",
+            ),
+            ("no-report-limit", "full report bound"),
+        ] {
+            let calls = launch(&request, fault, error);
+            assert_eq!(count(&calls, "full-execution-units"), 1);
+            assert_eq!(count(&calls, "git-facts-v1"), 0);
+            assert_eq!(count(&calls, "retain-read"), 0);
+        }
+        fs::write(f.root.join(UNIT), b"two").unwrap();
+        for (fault, error, reads) in [
+            (
+                "missing-provider",
+                "migration unit missing provider registration".to_string(),
+                0,
+            ),
+            (
+                "short-report-limit",
+                format!("bounded collection input rejected: {UNIT}"),
+                1,
+            ),
+        ] {
+            let calls = launch(&request, fault, &error);
+            assert_eq!(count(&calls, "git-facts-v1"), 1);
+            assert_eq!(count(&calls, "retain-read"), reads);
+        }
+        f.finish();
+    }
+
+    #[test]
     fn full_requirements_bind_all_keys_before_plans_and_plans_before_units() {
         let mut f = Fixture::new("full-plan-order");
         let request = json!({"operation":"full-schedule","base":f.data["base"],
