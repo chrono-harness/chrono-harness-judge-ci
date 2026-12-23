@@ -45,6 +45,38 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
         .with_git_environment(&observed)
         .unwrap();
     let request = json!({"config":"policy","base":"before","candidate":"after","scheduling":true});
+    for (observation, expected) in [
+        (Value::Null, json!({"PATH":"/selected","EXAMPLE":""})),
+        (
+            json!({"environment":{"inherited":{"PATH":null,"MISSING":null}}}),
+            json!({"EXAMPLE":""}),
+        ),
+        (
+            json!({"environment":{"inherited":{"PATH":"","EXAMPLE":"value"}}}),
+            json!({"PATH":"","EXAMPLE":"value"}),
+        ),
+    ] {
+        let actual = Query::full(Path::new("."), &config)
+            .unwrap()
+            .with_git_environment(&observed)
+            .unwrap()
+            .with_git_environment(&observation)
+            .unwrap()
+            .read_with::<Value>("filemap", "endpoint-tests", &request, |spec, _| {
+                assert_eq!(serde_json::to_value(spec.env).unwrap(), expected);
+                Ok((0, b"[]".to_vec(), vec![]))
+            })
+            .unwrap();
+        assert_eq!(actual, json!([]));
+    }
+    for invalid in [json!({}), json!({"environment":{"inherited":null}})] {
+        assert!(
+            Query::full(Path::new("."), &config)
+                .unwrap()
+                .with_git_environment(&invalid)
+                .is_err()
+        );
+    }
     let run = |reply| {
         query.read_with::<Value>("filemap", "endpoint-tests", &request, |spec, stdin| {
             assert_eq!(spec.program, "filemap");

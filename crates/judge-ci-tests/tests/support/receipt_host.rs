@@ -299,10 +299,14 @@ fn mock() {
             let op = command["args"][0].as_str().unwrap();
             assert_eq!(command["args"], json!([op]));
             assert_eq!(header["expected_sha256"], hash(&[]));
-            assert_eq!(
-                command["env"]["PATH"],
-                json!(root.join(".chrono-harness/bin"))
-            );
+            if op == "endpoint-tests" && fault == "remove-path" {
+                assert_eq!(command["env"], json!({"EMPTY":""}));
+            } else {
+                assert_eq!(
+                    command["env"]["PATH"],
+                    json!(root.join(".chrono-harness/bin"))
+                );
+            }
             let mut bytes = Vec::new();
             input.read_to_end(&mut bytes).unwrap();
             let request: Value = serde_json::from_slice(&bytes).unwrap();
@@ -620,14 +624,17 @@ fn session(
         "checkout-index-issue" | "validate-request" => Value::Null,
         "required-units" | "unit-tests" => {
             assert_eq!(&q["units"], &config["execution_units"]["units"]);
+            let two_units = !f["runner_order"].is_null();
+            let expected = if two_units {
+                json!(["test:app", "test:host-bootstrap-native-tests"])
+            } else {
+                json!(["test:app"])
+            };
+            assert_eq!(q["selected"], expected);
             if op == "required-units" && fault == "required-refused" {
                 return Err("unit lookup refused".into());
             }
-            if !f["runner_order"].is_null() {
-                assert_eq!(
-                    q["selected"],
-                    json!(["test:app", "test:host-bootstrap-native-tests"])
-                );
+            if two_units {
                 return Ok(if op == "required-units" {
                     json!(["ci", "runner"])
                 } else {
@@ -638,7 +645,6 @@ fn session(
                     }
                 });
             }
-            assert_eq!(q["selected"], json!(["test:app"]));
             if op == "unit-tests" {
                 assert_eq!(q["unit"], "ci");
                 json!(["test:app"])
@@ -774,7 +780,10 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             assert_eq!(&q["git"], expected, "{op}");
         }
     }
-    let selected = json!(["test:app"]);
+    let selected = f
+        .get("full_selection")
+        .cloned()
+        .unwrap_or_else(|| json!(["test:app"]));
     let endpoint =
         json!({"config":docs["config"],"filemap":docs["map"],"projects":docs["projects"]});
     let planning = json!({"previous":endpoint,"candidate":endpoint,"test_operations":{"test:app":["build","check"]}});
@@ -932,9 +941,12 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             selected
         }
         "full-operations-v1" => {
+            assert_eq!(q["selected"], selected);
             let mut ordered = f["order"].clone();
             ordered["methods"] = f["methods"].clone();
-            if !q["execution_units"].is_null() {
+            if f["fault"] == "required-refused" || f["fault"] == "unexpected-assignment" {
+                ordered["required_units"] = json!([]);
+            } else if !q["execution_units"].is_null() {
                 ordered["required_units"] = json!(["ci"]);
             }
             ordered

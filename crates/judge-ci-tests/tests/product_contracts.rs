@@ -547,6 +547,38 @@ mod publication {
     }
 
     #[test]
+    fn unit_lookup_refusal_after_execution_publishes_only_the_inventory_failure() {
+        let mut f = Fixture::new("refuse-unit-publication");
+        f.adopt_startup();
+        f.request["scope"]["unit"] = json!("runner");
+        let (out, calls) = f.cli("required-refused", 1);
+        let response: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let events: Vec<_> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|op| matches!(*op, "execute-plan-v1" | "required-units"))
+            .collect();
+        assert_eq!(events, ["execute-plan-v1", "required-units"], "{calls:?}");
+        assert_eq!(response["status"], "failed");
+        assert_eq!(response["results"][0]["id"], "ci.inventory");
+        assert_eq!(response["results"][0]["cause"], "unit lookup refused");
+        let evidence = &response["evidence"];
+        for key in ["selected", "executed"] {
+            assert_eq!(evidence[key], json!([]));
+        }
+        for key in [
+            "acceptance",
+            "global_selected",
+            "operation_state",
+            "required_units",
+            "assigned_elsewhere",
+        ] {
+            assert!(evidence.get(key).is_none(), "{key} leaked in {evidence}");
+        }
+        f.finish();
+    }
+
+    #[test]
     fn affected_startup_reaches_both_units_and_collection_replays_their_originals() {
         let mut f = Fixture::new("affected-startup");
         f.adopt_startup();
@@ -2223,6 +2255,91 @@ mod publication {
             assert_eq!(count(&calls, "observation"), observations, "{calls:?}");
             assert_eq!(count(&calls, "execute-plan-v1"), 0);
         }
+        f.finish();
+    }
+
+    #[test]
+    fn full_requirements_bind_all_keys_before_plans_and_plans_before_units() {
+        let mut f = Fixture::new("full-plan-order");
+        let request = json!({"operation":"full-schedule","base":f.data["base"],
+            "candidate":f.data["head"],"profile":"profile"});
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let plan = "E_PLAN_BINDING: routes selected different test plans";
+        let declaration = f.data["order"]["selected"]["test:app"].clone();
+        f.data["documents"]["map"]["execution_plans"]["test:app"]["operation_bounds"] = json!({});
+        f.data["facts"]["environment"]["inherited"] = json!({"PATH":null,"EMPTY":""});
+        let (out, calls) = f.launch(
+            &["requirements-v1", "--full-evidence"],
+            &bytes,
+            false,
+            "remove-path",
+        );
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{out:?} {calls:?}"
+        );
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["global_selected"], json!(["test:app"]));
+        assert_eq!(reply["required_units"], json!(["ci"]));
+        let ordered: Vec<_> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|op| {
+                matches!(
+                    *op,
+                    "endpoint-tests" | "full-operations-v1" | "required-units" | "source-plan-v1"
+                )
+            })
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                "endpoint-tests",
+                "full-operations-v1",
+                "required-units",
+                "source-plan-v1"
+            ]
+        );
+        f.data["facts"]["environment"]["inherited"] = json!({});
+        let reject = |f: &Fixture, input: &[u8], fault: &str, expected: &str, lookups: usize| {
+            let (out, calls) = f.launch(&["requirements-v1"], input, false, fault);
+            assert_eq!(out.status.code(), Some(2), "{out:?} {calls:?}");
+            assert!(out.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8_lossy(&out.stderr),
+                format!("E_REQUIREMENTS: {expected}\n"),
+                "{calls:?}"
+            );
+            assert_eq!(count(&calls, "full-operations-v1"), 1);
+            assert_eq!(count(&calls, "required-units"), lookups);
+            assert_eq!(count(&calls, "source-plan-v1"), 0);
+        };
+        reject(&f, &bytes, "required-refused", "unit lookup refused", 1);
+        let mut collection = request.clone();
+        collection["operation"] = json!("full-collect");
+        collection["context"] = json!("ctx");
+        collection["scope"] = json!({"kind":"collect","manifest":MANIFEST});
+        fs::write(f.root.join(UNIT), b"migration input").unwrap();
+        reject(
+            &f,
+            &serde_json::to_vec(&collection).unwrap(),
+            "unexpected-assignment",
+            "E_UNIT_ASSIGNMENT: routes returned different required units",
+            0,
+        );
+        let mut invalid = declaration.clone();
+        invalid.as_object_mut().unwrap().remove("operations");
+        let mut different = declaration.clone();
+        different["output_limit_bytes"] = json!(513);
+        f.data["order"]["selected"]["test:b"] = declaration;
+        f.data["documents"]["map"]["execution_plans"]["test:app"] = invalid.clone();
+        reject(&f, &bytes, "", plan, 0);
+        f.data["full_selection"] = json!(["test:app", "test:b"]);
+        f.data["documents"]["map"]["execution_plans"]["test:b"] = different.clone();
+        reject(&f, &bytes, "", "missing field `operations`", 0);
+        f.data["documents"]["map"]["execution_plans"] =
+            json!({"test:app":different,"test:b":invalid});
+        reject(&f, &bytes, "", plan, 0);
         f.finish();
     }
 

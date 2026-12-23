@@ -42,6 +42,31 @@ pub fn relative_bytes(path: &[u8]) -> (ok: bool)
     true
 }
 
+/// Both the original path and the opened descriptor must be regular.
+/// Hash the same descriptor whose metadata was accepted.
+pub fn regular_input<T,U,E,O,M,H,N>(path:Result<bool,E>, open:O, metadata:M, hash:H, invalid:N)
+    -> (out:Result<U,E>)
+    where O:FnOnce()->Result<T,E>, M:FnOnce(&T)->Result<bool,E>,
+          H:FnOnce(T)->Result<U,E>, N:FnOnce()->E,
+    requires open.requires(()), invalid.requires(()),
+        forall|t:&T| metadata.requires((t,)), forall|t:T| hash.requires((t,)),
+    ensures match path {
+        Err(e) => out == Err(e),
+        Ok(false) => out matches Err(e) && invalid.ensures((),e),
+        Ok(true) => (out matches Err(e) && open.ensures((),Err(e))) ||
+            (exists|t:T| #[trigger] open.ensures((),Ok(t)) && (
+                (out matches Err(e) && metadata.ensures((&t,),Err(e)))
+                || (out matches Err(e) && metadata.ensures((&t,),Ok(false)) && invalid.ensures((),e))
+                || (metadata.ensures((&t,),Ok(true)) && hash.ensures((t,),out)))),
+    },
+{
+    if !path? { return Err(invalid()); }
+    let input=open()?;
+    assert(open.ensures((),Ok(input)));
+    if !metadata(&input)? { return Err(invalid()); }
+    hash(input)
+}
+
 /// Count the bytes accepted by the sink before publishing a file identity.
 pub fn stream_byte_count(previous: u64, written: u64) -> (next: Option<u64>)
     ensures
@@ -125,19 +150,21 @@ fn copy_hashed(mut input: impl Read, mut output: impl Write) -> Result<(String, 
     Ok((hex::encode(hash.finalize()), total))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary babe85cc544a9f07fb580225c9354914ca3d0ee172d104c0d2c368c8f412cb1e Observe regular file metadata on the path and descriptor before hashing its bytes.
+// verus-boundary 2eb12bc38d6d5bd4cae0243e4c29435eb6658ff7472897296c9c9e704e6be54f Supply the path and file metadata, OS open and hash operations to regular_input.
 pub fn file_identity(path: &Path) -> Result<(String, u64), String> {
-    if !fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .is_file()
-    {
-        return Err(format!("not a regular input file: {}", path.display()));
-    }
-    let input = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !input.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err(format!("not a regular input file: {}", path.display()));
-    }
-    copy_hashed(input, std::io::sink())
+    let path_error = |e: std::io::Error| format!("{}: {e}", path.display());
+    regular_input(
+        fs::metadata(path).map(|m| m.is_file()).map_err(path_error),
+        || fs::File::open(path).map_err(path_error),
+        |input| {
+            input
+                .metadata()
+                .map(|m| m.is_file())
+                .map_err(|e| e.to_string())
+        },
+        |input| copy_hashed(input, std::io::sink()),
+        || format!("not a regular input file: {}", path.display()),
+    )
 }
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary b585b5fb00db02aee939e11880372210be46b09f589e40efafe5937f4321eccd Observe native candidate metadata in first_file order and return the selected path.

@@ -248,6 +248,29 @@ pub fn acceptance(unit: bool) -> (label: &'static str)
     if unit { "unit-only; global completion requires collection" } else { "global" }
 }
 
+/// Record the global selection before consulting the service. A refusal
+/// yields no scope label or unit list, even when the table was empty.
+fn unit_projection<R, U, S:Copy, T, E, P:FnOnce(S), F:FnOnce(R,U,S)->Result<T,E>>(
+    root:R, units:Option<U>, global:S, scoped:bool, record:P, lookup:F,
+) -> (out:Result<Option<(T,&'static str)>,E>)
+    requires units is Some ==> record.requires((global,)),
+        units matches Some(u) ==> lookup.requires((root,u,global)),
+    ensures match units {
+        None => out == Ok(None),
+        Some(u) => record.ensures((global,),()) && match out {
+            Err(e) => lookup.ensures((root,u,global),Err(e)),
+            Ok(Some((ids,label))) => lookup.ensures((root,u,global),Ok(ids))
+                && label == if scoped { "unit-only; global completion requires collection" } else { "global" },
+            Ok(None) => false,
+        },
+    },
+{
+    let Some(table) = units else { return Ok(None); };
+    record(global);
+    let ids = lookup(root,table,global)?;
+    Ok(Some((ids,acceptance(scoped))))
+}
+
 pub const SCOPED_PROTOCOL: &'static str = "chrono-ci-judge/v2";
 
 /// Decide whether a plan is affected by changes to its execution unit membership or report.
@@ -440,7 +463,7 @@ pub(super) fn required(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b8f0b1a25151791215cb581a8f82c6baecfed00954ecffbaa74e740050a036b Request required units and serialize the global selection, outside projection and scope acceptance.
+// verus-boundary fd081253633038a1fb5b9799f1233efe8e7f0a7ebf4ff2186f76945daa814744 Bind the host lookup to unit_projection and encode the returned fields and outside selection as JSON.
 pub fn decorate(
     req: &Request,
     units: Option<&BTreeMap<String, Unit>>,
@@ -452,16 +475,23 @@ pub fn decorate(
         &BTreeSet<String>,
     ) -> Result<Vec<String>, String>,
 ) -> Result<(), String> {
-    if let Some(units) = units {
-        evidence["global_selected"] = object!(selected);
-        evidence["required_units"] = object!(lookup(&req.host_root, units, selected)?);
+    let projection = unit_projection(
+        req.host_root.as_path(),
+        units,
+        selected,
+        matches!(req.scope, Some(Scope::Unit { .. })),
+        |global| evidence["global_selected"] = object!(global),
+        lookup,
+    )?;
+    if let Some((ids, label)) = projection {
+        evidence["required_units"] = object!(ids);
         evidence["execution_scope"] = object!(req.scope);
         let own: BTreeSet<String> = serde_json::from_value(evidence["selected"].clone()).unwrap();
         evidence["assigned_elsewhere"] = object!(crate::collect::outside(
             &selected.iter().collect::<Vec<_>>(),
             &own
         ));
-        evidence["acceptance"] = object!(acceptance(matches!(req.scope, Some(Scope::Unit { .. }))));
+        evidence["acceptance"] = object!(label);
     }
     Ok(())
 }

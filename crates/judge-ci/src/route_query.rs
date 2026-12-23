@@ -47,7 +47,7 @@ pub(super) struct FullOperations {
 
 /// Schedule and collect against the same interpreted endpoint, including retired bindings.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary dc5cfc0aa2aaebbb5f30431634ee6bc8de90d136a364925c906216c3eefba8d2 Decode the full route response and pass its ordered key, plan and assignment comparisons to selected_plans and required_units.
+// verus-boundary fd552e0f620ac22364a4e2b048496b8cc8294483d97f1f68c4d6242534ddcde5 Decode the full reply, project ordered map entries and bind FILEMAP decoding and the optional evidence query to check_full_reply.
 pub(super) fn full_operations(
     root: &Path,
     query: &crate::impact_query::Query<'_>,
@@ -57,28 +57,33 @@ pub(super) fn full_operations(
     selected: &BTreeSet<String>,
     execution_units: Option<&Value>,
 ) -> Result<FullOperations, String> {
-    let response: FullOperations = query.read(
+    let response = query.read::<FullOperations>(
         "chrono-judge-routes",
         "full-operations-v1",
         &json!({"selected":selected, "test_operations":actions, "filemap":filemap,
             "projects":projects, "execution_units":execution_units}),
-    )?;
-    selected_plans(response.selected.keys().eq(selected.iter()), true)
-        .map_err(ReplyMismatch::message)?;
-    for (test, plan) in &response.selected {
-        let declared: Plan = serde_json::from_value(filemap["execution_plans"][test].clone())
-            .map_err(|error| error.to_string())?;
-        selected_plans(true, plan == &declared).map_err(ReplyMismatch::message)?;
-    }
-    let expected_units = execution_units
-        .map(|block| {
-            let units = serde_json::from_value(block["units"].clone())
-                .map_err(|error| error.to_string())?;
-            crate::units::required(root, &units, selected)
-        })
-        .transpose()?;
-    required_units(&expected_units, &response.required_units).map_err(ReplyMismatch::message)?;
-    Ok(response)
+    );
+    admit_ordered(response, |reply| {
+        let rows: Vec<_> = reply.selected.iter().collect();
+        check_full_reply(
+            reply.selected.keys().eq(selected.iter()),
+            rows.len(),
+            |index| {
+                let (test, plan) = rows[index];
+                let declared: Plan =
+                    serde_json::from_value(filemap["execution_plans"][test].clone())
+                        .map_err(|error| error.to_string())?;
+                Ok(plan == &declared)
+            },
+            execution_units,
+            |block| {
+                let units = serde_json::from_value(block["units"].clone())
+                    .map_err(|error| error.to_string())?;
+                crate::units::required(root, &units, selected)
+            },
+            &reply.required_units,
+        )
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -353,7 +358,11 @@ pub(super) fn source_plan(
 }
 
 #[cfg(verus_keep_ghost)]
+use super::unit_admission::verify_in_order;
+#[cfg(verus_keep_ghost)]
 use super::verified_text::equal_text;
+#[cfg(not(verus_keep_ghost))]
+use crate::collect::verify_in_order;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
@@ -502,6 +511,100 @@ pub fn accept_reply<T,F:FnOnce()->String,W:FnOnce()->Result<(),String>,
         return Err("E_PLAN_BINDING: routes executable changed".to_string());
     }
     decode()
+}
+
+/// A failed decode and a valid but different plan have distinct diagnostics.
+fn plan_error(result:Result<bool,String>) -> (out:Option<String>)
+    ensures match result {
+        Err(error) => out == Some(error),
+        Ok(false) => out matches Some(e) && e@ == "E_PLAN_BINDING: routes selected different test plans"@,
+        Ok(true) => out is None,
+    },
+{
+    match result {
+        Err(e) => Some(e),
+        Ok(ok) => match selected_plans(true,ok) {
+            Err(reason) => Some(reason.message().to_string()),
+            Ok(()) => None,
+        },
+    }
+}
+
+pub open spec fn assignment_result(want:Option<Vec<String>>,got:Option<Vec<String>>,verdict:Result<(),String>) -> bool {
+    let same=match (want,got) {
+        (None,None) => true,
+        (Some(a),Some(b)) => same_unit_sequence(a@,b@),
+        _ => false,
+    };
+    if same { verdict is Ok } else {
+        verdict matches Err(e) && e@ == "E_UNIT_ASSIGNMENT: routes returned different required units"@
+    }
+}
+
+#[verifier::prophetic]
+pub open spec fn first_plan_error<F:Fn(usize)->Result<bool,String>>(
+    read:F, i:usize, error:String,
+) -> bool {
+    (forall|j:usize| j < i ==> read.ensures((j,),Ok(true)))
+        && (read.ensures((i,),Err(error)) || (read.ensures((i,),Ok(false))
+            && error@ == "E_PLAN_BINDING: routes selected different test plans"@))
+}
+
+/// Compare every key before reading any declaration. Never let a later
+/// decode error or a unit lookup displace the first failing plan.
+pub fn check_full_reply<U,F:Fn(usize)->Result<bool,String> + Copy,Q:FnOnce(U)->Result<Vec<String>,String>>(
+    keys:bool, count:usize, read:F, units:Option<U>, lookup:Q, got:&Option<Vec<String>>,
+) -> (out:Result<(),String>)
+    requires forall|i:usize| i < count ==> read.requires((i,)),
+        units matches Some(u) ==> lookup.requires((u,)),
+    ensures if !keys { out matches Err(e) && e@ == "E_PLAN_BINDING: routes selected different test plans"@ }
+        else {
+            (exists|i:usize,error:String| i < count && out == Err(error)
+                && #[trigger] first_plan_error(read,i,error))
+            || ((forall|i:usize| i < count ==> read.ensures((i,),Ok(true)))
+                && match units {
+                    None => assignment_result(None,*got,out),
+                    Some(u) => (out matches Err(e) && lookup.ensures((u,),Err(e)))
+                        || (exists|ids:Vec<String>| #[trigger] lookup.ensures((u,),Ok(ids))
+                            && assignment_result(Some(ids),*got,out)),
+                })
+        },
+{
+    if let Err(reason)=selected_plans(keys,true) { return Err(reason.message().to_string()); }
+    let check = |i:usize|
+        -> (error:Option<String>)
+        requires i < count,
+        ensures match error {
+            None => read.ensures((i,),Ok(true)),
+            Some(e) => read.ensures((i,),Err(e)) ||
+                (read.ensures((i,),Ok(false)) && e@ == "E_PLAN_BINDING: routes selected different test plans"@),
+        },
+    { plan_error(read(i)) };
+    let rows = verify_in_order(count,check);
+    if let Err((i,error))=rows {
+        assert forall|j:usize| j<i implies read.ensures((j,),Ok(true)) by {
+            assert(check.ensures((j,),None));
+        }
+        assert(check.ensures((i,),Some(error)));
+        assert(i<count && first_plan_error(read,i,error));
+        assert(exists|k:usize, e:String| k<count && e == error && #[trigger] first_plan_error(read,k,e));
+        return Err(error);
+    }
+    assert forall|i:usize| i<count implies read.ensures((i,),Ok(true)) by {
+        assert(check.ensures((i,),None));
+    }
+    let expected = match units {
+        None => None,
+        Some(u) => {
+            let ids=lookup(u)?;
+            assert(lookup.ensures((u,),Ok(ids)));
+            Some(ids)
+        },
+    };
+    match required_units(&expected,got) {
+        Ok(()) => Ok(()),
+        Err(reason) => Err(reason.message().to_string()),
+    }
 }
 
 /// The native adapters compare keys from ordered collections and the typed plans they decoded.
