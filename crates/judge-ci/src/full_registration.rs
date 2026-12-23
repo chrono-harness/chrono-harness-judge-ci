@@ -173,6 +173,89 @@ pub(crate) fn registered_runner<'a,R,V,P,C>(
     resolve(path)
 }
 
+/// Forward the migrated request only after FILEMAP accepts its obligations.
+pub(crate) fn collection_selection<P,M,Q,I,S,F,A,G>(
+    registration:Result<(P,M),String>, read:F, admit:A, select:G,
+) -> (out:Result<(P,I,S),String>)
+    where F:FnOnce(M)->Result<(Q,I),String>, A:FnOnce(&I)->Result<(),String>,
+          G:FnOnce(Q,&I)->Result<S,String>,
+    requires
+        forall|p:P,m:M| registration == Ok((p,m)) ==> read.requires((m,)),
+        forall|i:I| admit.requires((&i,)),
+        forall|q:Q,i:I| admit.ensures((&i,),Ok(())) ==> select.requires((q,&i)),
+    ensures match registration {
+        Err(e) => out == Err(e),
+        Ok((p,m)) => exists|lookup:Result<(Q,I),String>| #[trigger] read.ensures((m,),lookup) &&
+            match lookup {
+                Err(e) => out == Err(e),
+                Ok((q,i)) => exists|check:Result<(),String>| #[trigger] admit.ensures((&i,),check) &&
+                    match check {
+                        Err(e) => out == Err(e),
+                        Ok(()) => exists|choice:Result<S,String>| #[trigger] select.ensures((q,&i),choice) &&
+                            match choice {
+                                Err(e) => out == Err(e),
+                                Ok(selected) => out == Ok((p,i,selected)),
+                            },
+                    },
+            },
+    },
+{
+    let (plans,migration) = registration?;
+    let lookup = read(migration);
+    assert(read.ensures((migration,),lookup));
+    let (request,impact) = lookup?;
+    let check = admit(&impact);
+    assert(admit.ensures((&impact,),check));
+    check?;
+    let choice = select(request,&impact);
+    assert(select.ensures((request,&impact),choice));
+    let selected = choice?;
+    Ok((plans,impact,selected))
+}
+
+/// The same global selection drives the plan and the final unit lookup.
+/// Source evidence must succeed before querying the owners of those units.
+pub(crate) fn collection_result<P,I,S,R,T,U,F,G,H>(
+    inputs:Result<(P,I,S),String>, operations:F, source:G, units:H,
+) -> (out:Result<(I,S,T,U),String>)
+    where F:FnOnce(&P,&S)->Result<R,String>, G:FnOnce(&P,&I,&R)->Result<T,String>,
+          H:FnOnce(&P,&S)->Result<U,String>,
+    requires
+        forall|p:P,i:I,s:S| inputs == Ok((p,i,s)) ==> operations.requires((&p,&s)),
+        forall|p:P,i:I,r:R| source.requires((&p,&i,&r)),
+        forall|p:P,i:I,s:S,r:R,t:T| inputs == Ok((p,i,s)) &&
+            operations.ensures((&p,&s),Ok(r)) && source.ensures((&p,&i,&r),Ok(t))
+            ==> units.requires((&p,&s)),
+    ensures match inputs {
+        Err(e) => out == Err(e),
+        Ok((p,i,s)) => exists|plan:Result<R,String>| #[trigger] operations.ensures((&p,&s),plan) &&
+            match plan {
+                Err(e) => out == Err(e),
+                Ok(r) => exists|facts:Result<T,String>| #[trigger] source.ensures((&p,&i,&r),facts) &&
+                    match facts {
+                        Err(e) => out == Err(e),
+                        Ok(t) => exists|lookup:Result<U,String>| #[trigger] units.ensures((&p,&s),lookup) &&
+                            match lookup {
+                                Err(e) => out == Err(e),
+                                Ok(u) => out == Ok((i,s,t,u)),
+                            },
+                    },
+            },
+    },
+{
+    let (plans,impact,selected) = inputs?;
+    let plan = operations(&plans,&selected);
+    assert(operations.ensures((&plans,&selected),plan));
+    let routes = plan?;
+    let facts = source(&plans,&impact,&routes);
+    assert(source.ensures((&plans,&impact,&routes),facts));
+    let observed = facts?;
+    let lookup = units(&plans,&selected);
+    assert(units.ensures((&plans,&selected),lookup));
+    let required = lookup?;
+    Ok((impact,selected,observed,required))
+}
+
 /// The authenticated transition supplies the endpoint for FILEMAP and unit lookup.
 /// Do not ask about units until the global selection has succeeded.
 pub(crate) fn scheduling_inputs<P,I,S,B,F,G,U>(

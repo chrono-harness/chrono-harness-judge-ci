@@ -2708,6 +2708,77 @@ mod publication {
     }
 
     #[test]
+    fn collection_stops_on_the_first_rejected_obligation_plan_or_source() {
+        let mut f = Fixture::new("collection-stages");
+        f.data["expected_affected"] = json!(["file:src.rs"]);
+        let request = json!({"operation":"full-collect","profile":"profile","context":"ctx",
+            "base":f.data["base"],"candidate":f.data["head"],
+            "scope":{"kind":"collect","manifest":MANIFEST}});
+        fs::write(f.root.join(UNIT), b"only selected report").unwrap();
+        let input = serde_json::to_vec(&request).unwrap();
+        let stages = [
+            "validate-request",
+            "impact-views-v1",
+            "retain-read",
+            "impact-views-v1",
+            "collection-tests-v1",
+            "collected-selection-v1",
+            "full-operations-v1",
+            "source-plan-v1",
+            "required-units",
+        ];
+        for (fault, through, message) in [
+            (
+                "collection-blocked",
+                5,
+                r#"blocked full obligations: [{"code":"X","level":"error","message":"blocked","delta_refs":[],"causes":[]}]"#,
+            ),
+            (
+                "collected-selection-v1",
+                6,
+                "chrono-judge-routes collected-selection-v1 exited 17: collection refused",
+            ),
+            (
+                "full-operations-v1",
+                7,
+                "chrono-judge-routes full-operations-v1 exited 17: collection refused",
+            ),
+            (
+                "source-plan-v1",
+                8,
+                "chrono-judge-routes source-plan-v1 exited 17: schedule refused",
+            ),
+            ("collection-lookup", 9, "unit lookup refused"),
+            ("", 9, ""),
+        ] {
+            let (out, calls) = f.launch(&["requirements-v1"], &input, false, fault);
+            let actual: Vec<_> = calls
+                .iter()
+                .map(String::as_str)
+                .filter(|name| stages.contains(name))
+                .collect();
+            assert_eq!(actual, &stages[..through], "{fault} {calls:?} {out:?}");
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+            if message.is_empty() {
+                assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+                let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(result["filemap_git_facts"], json!({"filemap":true}));
+                assert_eq!(result["global_selected"], json!(["test:app"]));
+                assert_eq!(result["required_units"], json!(["ci"]));
+            } else {
+                assert_eq!(out.status.code(), Some(2), "{fault} {out:?}");
+                assert!(out.stdout.is_empty(), "{fault} {out:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stderr),
+                    format!("E_REQUIREMENTS: {message}\n"),
+                    "{fault}"
+                );
+            }
+        }
+        f.finish();
+    }
+
+    #[test]
     fn full_requirements_bind_all_keys_before_plans_and_plans_before_units() {
         let mut f = Fixture::new("full-plan-order");
         let request = json!({"operation":"full-schedule","base":f.data["base"],

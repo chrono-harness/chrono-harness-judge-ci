@@ -13,6 +13,43 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn collection_rejections_keep_the_original_error(error:String) {
+    use policy::registration_reply::{collection_selection,collection_result};
+    let denied = collection_selection(Ok((7u8,3u8)),
+        |m:u8| -> (r:Result<(u8,u8),String>) requires m == 3,
+            ensures r == Ok::<(u8,u8),String>((m,2u8)), {Ok((m,2))},
+        |_:&u8| -> (r:Result<(),String>) ensures r == Err::<(),String>(error), {Err(error.clone())},
+        |_:u8,_:&u8| -> Result<u8,String> requires false, {Ok(0)});
+    assert(denied == Err::<(u8,u8,u8),String>(error));
+    let refused = collection_result(Ok((1u8,2u8,3u8)),
+        |p:&u8,s:&u8| -> (r:Result<(u8,u8),String>) requires *p == 1, *s == 3,
+            ensures r == Ok::<(u8,u8),String>((*p,*s)), {Ok((*p,*s))},
+        |_:&u8,_:&u8,_:&(u8,u8)| -> (r:Result<u8,String>)
+            ensures r == Err::<u8,String>(error), {Err(error.clone())},
+        |_:&u8,_:&u8| -> Result<u8,String> requires false, {Ok(0)});
+    assert(refused == Err::<(u8,u8,u8,u8),String>(error));
+}
+
+fn collection_carries_the_migration_selection_and_source_to_unit_lookup() {
+    use policy::registration_reply::{collection_selection,collection_result};
+    let inputs = collection_selection(Ok((4u8,2u8)),
+        |m:u8| -> (r:Result<(u8,u8),String>) ensures r == Ok::<(u8,u8),String>((m,9u8)), {Ok((m,9))},
+        |_:&u8| -> (r:Result<(),String>) ensures r == Ok::<(),String>(()), {Ok(())},
+        |q:u8,i:&u8| -> (r:Result<(u8,u8),String>)
+            ensures r == Ok::<(u8,u8),String>((q,*i)), {Ok((q,*i))});
+    assert(inputs == Ok::<(u8,u8,(u8,u8)),String>((4u8,9u8,(2u8,9u8))));
+    let result = collection_result(inputs,
+        |p:&u8,s:&(u8,u8)| -> (r:Result<(u8,u8),String>)
+            ensures r == Ok::<(u8,u8),String>((*p,s.0)), {Ok((*p,s.0))},
+        |_:&u8,i:&u8,r:&(u8,u8)| -> (f:Result<(u8,u8,u8),String>)
+            ensures f == Ok::<(u8,u8,u8),String>((r.0,r.1,*i)), {Ok((r.0,r.1,*i))},
+        |p:&u8,s:&(u8,u8)| -> (r:Result<(u8,u8),String>)
+            requires *p == 4, *s == (2u8,9u8),
+            ensures r == Ok::<(u8,u8),String>((*p,s.1)), {Ok((*p,s.1))});
+    assert(result matches Ok((i,s,f,u)) && i == 9 && s == (2u8,9u8)
+        && f == (4u8,2u8,9u8) && u == (4u8,9u8));
+}
+
 fn only_validated_locations_resolve_the_registered_path(original:String) {
     use policy::registration_reply::registered_runner;
     proof { reveal_strlit("link"); reveal_strlit(""); }

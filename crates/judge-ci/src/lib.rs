@@ -1514,7 +1514,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary d97f003561583d222456783df9973d39456e7630504d9f85b068e0bd2d631d91 Give session_outcomes the reader. Pass the declared path and its native parent to registered_runner, then bind the executable and validate the request before selecting and closing.
+// verus-boundary e9623ecfbe0d29d217b2f714b124f3a6c1d5cb1a54c2b179b310044aee563cde Use registered_runner before validating the request. Pass the migrated projection, FILEMAP obligations, selected routes, source facts and unit lookup through collection_selection and collection_result within session_outcomes.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1561,57 +1561,79 @@ fn full_collection_at(
         })?;
         let query = Query::full(root, &cfg)?;
         let mut evidence = source_observations::GitEvidence::default();
-        let (plans, migration) = full_registration::collection(
+        let registration = full_registration::collection(
             &req,
             &original,
             reader,
             &query,
             &mut evidence,
             originals,
+        );
+        let inputs = full_registration::collection_selection(
+            registration,
+            |migration| {
+                let collection = object!({"request":original,"migration":migration});
+                let impact: impact_query::Obligations =
+                    query.read("chrono-judge-filemap", "collection-tests-v1", &collection)?;
+                Ok((collection, impact))
+            },
+            |impact| impact.require_valid("blocked full obligations"),
+            |mut collection, impact| {
+                collection["tests"] = object!(impact.tests);
+                collection["retired_tests"] = object!(impact.retired_tests);
+                query.read::<BTreeSet<String>>(
+                    "chrono-judge-routes",
+                    "collected-selection-v1",
+                    &collection,
+                )
+            },
+        );
+        let (impact, selected, git_facts, required) = full_registration::collection_result(
+            inputs,
+            |plans, selected| {
+                route_query::full_operations(
+                    root,
+                    &query,
+                    &plans.candidate.filemap,
+                    &plans.candidate.projects,
+                    &plans.test_operations,
+                    selected,
+                    None,
+                )
+            },
+            |plans, impact, routes| {
+                let facts = reader.observation()?;
+                let (before, after) = SourceEndpoint::registered(
+                    root,
+                    (&req.base.commit, &plans.previous),
+                    (&req.candidate.commit, &plans.candidate),
+                    runtime_session::Session::query,
+                )?;
+                route_query::source_plan(
+                    &query,
+                    "chrono-judge-routes",
+                    profile,
+                    None,
+                    Some(before),
+                    after,
+                    &impact.reached,
+                    &routes.methods,
+                    &routes.operations,
+                    &facts,
+                    &mut evidence,
+                )?;
+                Ok(evidence.finish(facts))
+            },
+            |plans, selected| {
+                let units = serde_json::from_value(
+                    plans.candidate.config["execution_units"]["units"].clone(),
+                )
+                .map_err(|e| e.to_string())?;
+                units::required(root, &units, selected)
+            },
         )?;
-        let old = &plans.previous;
-        let r = &plans.candidate;
-        let mut collection = object!({"request":original,"migration":migration});
-        let impact: impact_query::Obligations =
-            query.read("chrono-judge-filemap", "collection-tests-v1", &collection)?;
-        impact.require_valid("blocked full obligations")?;
-        collection["tests"] = object!(impact.tests);
-        collection["retired_tests"] = object!(impact.retired_tests);
-        let selected = query.read("chrono-judge-routes", "collected-selection-v1", &collection)?;
-        let routes = route_query::full_operations(
-            root,
-            &query,
-            &r.filemap,
-            &r.projects,
-            &plans.test_operations,
-            &selected,
-            None,
-        )?;
-        let facts = reader.observation()?;
-        let (before, after) = SourceEndpoint::registered(
-            root,
-            (&req.base.commit, old),
-            (&req.candidate.commit, r),
-            runtime_session::Session::query,
-        )?;
-        route_query::source_plan(
-            &query,
-            "chrono-judge-routes",
-            profile,
-            None,
-            Some(before),
-            after,
-            &impact.reached,
-            &routes.methods,
-            &routes.operations,
-            &facts,
-            &mut evidence,
-        )?;
-        let git_facts = evidence.finish(facts);
-        let units = serde_json::from_value(r.config["execution_units"]["units"].clone())
-            .map_err(|e| e.to_string())?;
         Ok(
-            object!({"required_units":units::required(root, &units, &selected)?,"global_selected":selected,"git_facts":git_facts,"filemap_git_facts":impact.git_facts}),
+            object!({"required_units":required,"global_selected":selected,"git_facts":git_facts,"filemap_git_facts":impact.git_facts}),
         )
     };
     let (result, closed) = storage::session_outcomes(reader, collect, Reader::close);
