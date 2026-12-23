@@ -466,11 +466,15 @@ fn endpoint_tools(
     })
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct TestBinding {
-    owner: String,
-    operation: String,
+#[cfg(verus_keep_ghost)]
+use super::timeout_bounds as route_wire;
+
+verus! {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+pub(crate) struct TestBinding {
+    pub owner: String,
+    pub operation: String,
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -484,8 +488,7 @@ type Operations = BTreeMap<
     ),
 >;
 
-#[cfg(not(verus_keep_ghost))]
-type TestBindings = BTreeMap<String, Vec<TestBinding>>;
+type TestBindings = std::collections::BTreeMap<String, Vec<TestBinding>>;
 
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary 7674cede4eca5f995af09e75dd70a685f1cca09a40467d490a258ddea324bb07 Supply JSON buckets to edge_graph and fields to edge_source and record_edge. Render edge failures.
@@ -855,7 +858,7 @@ fn plan_changes(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 19f135988fd85986c3972ce9d0cb78218750ab0f965fa352ec5f2dbf0b152d8d Read fixed Git and JSON observations for scoped_documents and load_profile. Decode each action row for historical_operations and retain the bindings admitted by historical_binding.
+// verus-boundary 6dc1f77291f3d266ce4bbde17c94e4f7541e58731b65bfa1377fc89e6762d9b3 Decode fixed Git, JSON and query replies for scoped_documents, load_profile and historical_operations. Supply plans and bindings to plan_bindings, legacy_plans and registration_tables. Render the first binding error.
 fn snapshot(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -976,36 +979,17 @@ fn snapshot(
         let plans: BTreeMap<String, route_wire::Plan> =
             serde_json::from_value(fm["execution_plans"].clone())
                 .map_err(|error| error.to_string())?;
-        p.bindings = plans
-            .iter()
-            .map(|(id, p)| (id.clone(), p.operations.clone()))
-            .collect();
+        p.bindings = plan_bindings(&plans);
         plans
     } else {
-        p.bindings
-            .iter()
-            .map(|(id, ops)| {
-                (
-                    id.clone(),
-                    route_wire::Plan {
-                        operations: ops.clone(),
-                        timeout_seconds: p.operation_timeout_seconds,
-                        output_limit_bytes: p.operation_output_limit_bytes,
-                        operation_bounds: BTreeMap::new(),
-                    },
-                )
-            })
-            .collect()
+        legacy_plans(
+            &p.bindings,
+            p.operation_timeout_seconds,
+            p.operation_output_limit_bytes,
+        )
     };
-    let mut execute = BTreeMap::new();
-    let mut test_owners = BTreeMap::new();
-    for (test, bindings) in registered_tests {
-        let Some(binding) = sole_binding(bindings) else {
-            return Err(format!("E_TEST_BINDING: duplicate test identity {test}"));
-        };
-        test_owners.insert(test.clone(), binding.owner);
-        execute.insert(test, binding.operation);
-    }
+    let (test_owners, execute) = registration_tables(registered_tests)
+        .map_err(|test| format!("E_TEST_BINDING: duplicate test identity {test}"))?;
     let owners = owner_registry(strings(&pr["owners"])?.into_iter().collect())?;
     let (projects, owner_nodes, ops, mut nodes) = read_operations(
         root,
@@ -2930,11 +2914,177 @@ pub fn owner_namespace(v2:bool, collection:&str) -> (prefix:&'static str)
     if v2 && collection == "scripts" { "script" } else { "project" }
 }
 
-pub fn sole_binding<T>(mut rows:Vec<T>) -> (out:Option<T>)
-    ensures out == if rows.len() == 1 { Some(rows@[0]) } else { None },
+type OperationList = RepairTable<Vec<String>>;
+type SnapshotPlans = RepairTable<route_wire::Plan>;
+type Identities = RepairTable<String>;
+
+pub(crate) open spec fn bound_ops(rows:Seq<(&String,&route_wire::Plan)>)
+    -> Map<Seq<char>,Seq<Seq<char>>>
+    decreases rows.len(),
+{
+    if rows.len()==0 {Map::empty()} else {
+        let (key,plan)=rows.last();
+        bound_ops(rows.drop_last()).insert(key@,plan.operations.deep_view())
+    }
+}
+
+fn plan_bindings(plans:&SnapshotPlans)->(out:OperationList)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(plans),
+    ensures vstd::std_specs::btree::btree_map_inv(&out),
+        exists|rows:Seq<(&String,&route_wire::Plan)>| rows.unref().to_set()==plans@.kv_pairs() &&
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&route_wire::Plan)| *p.0)) &&
+            out.deep_view()==bound_ops(rows),
+{
+    let mut out=OperationList::new();
+    proof { vstd::std_specs::btree::lemma_btree_map_deepview_dom(out); }
+    assert(out.deep_view() =~= Map::empty());
+    let mut iter=plans.iter();
+    let ghost rows=iter.remaining();
+    for i in 0..plans.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(&out),
+            rows.len()==plans.len(),rows.unref().to_set()==plans@.kv_pairs(),
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&route_wire::Plan)| *p.0)),
+            iter.remaining()==rows.skip(i as int),out.deep_view()==bound_ops(rows.take(i as int)),
+    {
+        let (id,plan)=iter.next().unwrap();
+        out.insert(id.clone(),plan.operations.clone());
+        assert(rows.take(i+1).last()==rows[i as int]);
+        assert(rows.take(i+1).drop_last() =~= rows.take(i as int));
+        assert(iter.remaining() =~= rows.skip(i+1));
+    }
+    assert(rows.take(rows.len() as int) =~= rows);
+    assert(out.deep_view()==bound_ops(rows));
+    out
+}
+
+pub(crate) open spec fn scoped_plans(rows:Seq<(&String,&Vec<String>)>, timeout:u64, limit:usize)
+    -> Map<Seq<char>,route_wire::PlanView>
+    decreases rows.len(),
+{
+    if rows.len()==0 {Map::empty()} else {
+        let (key,ops)=rows.last();
+        scoped_plans(rows.drop_last(),timeout,limit).insert(key@,(ops.deep_view(),timeout,limit,Map::empty()))
+    }
+}
+
+fn legacy_plans(bindings:&OperationList,timeout:u64,limit:usize)->(out:SnapshotPlans)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(bindings),
+    ensures vstd::std_specs::btree::btree_map_inv(&out),
+        exists|rows:Seq<(&String,&Vec<String>)>| rows.unref().to_set()==bindings@.kv_pairs() &&
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&Vec<String>)| *p.0)) &&
+            out.deep_view()==scoped_plans(rows,timeout,limit),
+{
+    let mut out=SnapshotPlans::new();
+    proof { vstd::std_specs::btree::lemma_btree_map_deepview_dom(out); }
+    assert(out.deep_view() =~= Map::empty());
+    let mut iter=bindings.iter();
+    let ghost rows=iter.remaining();
+    for i in 0..bindings.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(&out),
+            rows.len()==bindings.len(),rows.unref().to_set()==bindings@.kv_pairs(),
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&Vec<String>)| *p.0)),
+            iter.remaining()==rows.skip(i as int),out.deep_view()==scoped_plans(rows.take(i as int),timeout,limit),
+    {
+        let (id,ops)=iter.next().unwrap();
+        out.insert(id.clone(),route_wire::Plan{
+            operations:ops.clone(),timeout_seconds:timeout,output_limit_bytes:limit,
+            operation_bounds:RepairTable::new(),
+        });
+        assert(rows.take(i+1).last()==rows[i as int]);
+        assert(rows.take(i+1).drop_last() =~= rows.take(i as int));
+        assert(iter.remaining() =~= rows.skip(i+1));
+    }
+    assert(rows.take(rows.len() as int) =~= rows);
+    assert(out.deep_view()==scoped_plans(rows,timeout,limit));
+    out
+}
+
+pub(crate) open spec fn indexed_bindings(rows:Seq<(&String,&Vec<TestBinding>)>)
+    -> Result<(Map<Seq<char>,Seq<char>>,Map<Seq<char>,Seq<char>>),Seq<char>>
+    decreases rows.len(),
+{
+    if rows.len()==0 { Ok((Map::empty(),Map::empty())) }
+    else {
+        match indexed_bindings(rows.drop_last()) {
+            Err(name)=>Err(name),
+            Ok((owners,execute))=>{
+                let (key,entries)=rows.last();
+                if entries.len()!=1 {Err(key@)} else {
+                    let entry=entries@[0];
+                    Ok((owners.insert(key@,entry.owner@),execute.insert(key@,entry.operation@)))
+                }
+            },
+        }
+    }
+}
+
+/// A later registration cannot replace an earlier binding error.
+proof fn binding_failure(rows:Seq<(&String,&Vec<TestBinding>)>,n:int,key:Seq<char>)
+    requires 0<=n<=rows.len(),indexed_bindings(rows.take(n))==Err(key),
+    ensures indexed_bindings(rows)==Err(key),
+    decreases rows.len()-n,
+{
+    if n==rows.len() {
+        assert(rows.take(n) =~= rows);
+    } else {
+        assert(rows.drop_last().take(n) =~= rows.take(n));
+        binding_failure(rows.drop_last(),n,key);
+    }
+}
+
+fn registration_tables(tests:TestBindings)
+    ->(out:Result<(Identities,Identities),String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(&tests),
+    ensures exists|rows:Seq<(&String,&Vec<TestBinding>)>| rows.unref().to_set()==tests@.kv_pairs() &&
+        vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&Vec<TestBinding>)| *p.0)) &&
+        indexed_bindings(rows)==match out {
+            Err(key)=>Err(key@),
+            Ok((owners,execute))=>Ok((owners.deep_view(),execute.deep_view())),
+        },
+{
+    let mut owners=Identities::new();
+    let mut execute=Identities::new();
+    proof { vstd::std_specs::btree::lemma_btree_map_deepview_dom(owners); }
+    assert(owners.deep_view() =~= Map::empty());
+    proof { vstd::std_specs::btree::lemma_btree_map_deepview_dom(execute); }
+    assert(execute.deep_view() =~= Map::empty());
+    let n=tests.len();
+    let mut iter=tests.iter();
+    let ghost rows=iter.remaining();
+    for i in 0..n
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(&owners),vstd::std_specs::btree::btree_map_inv(&execute),
+            n==rows.len(), rows.unref().to_set()==tests@.kv_pairs(),
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&Vec<TestBinding>)| *p.0)),
+            iter.remaining()==rows.skip(i as int),
+            indexed_bindings(rows.take(i as int))==Ok((owners.deep_view(),execute.deep_view())),
+    {
+        let (test,bindings)=iter.next().unwrap();
+        assert(rows.take(i+1).last()==rows[i as int]);
+        assert(rows.take(i+1).drop_last() =~= rows.take(i as int));
+        let Some(binding)=sole_binding(bindings) else {
+            assert(indexed_bindings(rows.take(i+1))==Err(test@));
+            proof { binding_failure(rows,i+1,test@); }
+            return Err(test.clone());
+        };
+        owners.insert(test.clone(),binding.owner.clone());
+        execute.insert(test.clone(),binding.operation.clone());
+        assert(iter.remaining() =~= rows.skip(i+1));
+    }
+    assert(rows.take(rows.len() as int) =~= rows);
+    Ok((owners,execute))
+}
+
+pub fn sole_binding<T>(rows:&[T]) -> (out:Option<&T>)
+    ensures out == if rows.len() == 1 { Some(&rows@[0]) } else { None },
 {
     if rows.len() != 1 { return None; }
-    rows.pop()
+    Some(&rows[0])
 }
 
 /// Before retirement these are the transition obligations. Afterwards any
