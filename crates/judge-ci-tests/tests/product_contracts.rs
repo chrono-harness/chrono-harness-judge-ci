@@ -237,14 +237,25 @@ mod publication {
             fixture["global"] = json!(global);
             fs::write(self.root.join("fixture"), fixture.to_string()).unwrap();
             fs::write(self.root.join("calls"), []).unwrap();
-            let mut child = Command::new(HOST)
+            let mut command = Command::new(HOST);
+            command
                 .args(args)
                 .current_dir(&self.root)
                 .env_clear()
-                .env("PATH", self.root.join(".chrono-harness/bin"))
+                .env("PATH", self.root.join(".chrono-harness/bin"));
+            if fault == "cli-carrier" {
+                command.env("CHRONO_PROCESS_FDS", "7,11");
+            }
+            let stderr = if matches!(fault, "trace-closed" | "denied-closed") {
+                // A read-only descriptor gives the actual Unix stderr writer EBADF.
+                Stdio::from(fs::File::open(self.root.join("profile")).unwrap())
+            } else {
+                Stdio::piped()
+            };
+            let mut child = command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
+                .stderr(stderr)
                 .spawn()
                 .unwrap();
             child.stdin.take().unwrap().write_all(input).unwrap();
@@ -1654,8 +1665,12 @@ mod publication {
             );
             assert_eq!(calls, ["cli-events-v1"]);
         }
+        let (out, calls) = f.cli("denied-closed", 2);
+        assert!(out.stdout.is_empty());
+        assert_eq!(calls, ["cli-events-v1"]);
         for (fault, code, expected) in [
             ("", 0, "passed"),
+            ("cli-carrier", 0, "passed"),
             ("post", 1, "failed"),
             ("cli-exit", 2, "passed"),
         ] {
@@ -1663,6 +1678,10 @@ mod publication {
             let response: Value = serde_json::from_slice(&out.stdout).unwrap();
             assert_eq!(response["status"], expected, "{response}");
             assert!(count(&calls, "cli-event") > 0);
+            assert_eq!(
+                count(&calls, "cli-carrier"),
+                usize::from(fault == "cli-carrier")
+            );
             assert_eq!(
                 calls.last().unwrap(),
                 if code == 1 {
@@ -1678,6 +1697,38 @@ mod publication {
                 );
             }
         }
+        f.finish();
+    }
+
+    #[test]
+    fn cli_trace_reports_native_stderr_acknowledgments_and_preserves_results() {
+        let mut f = Fixture::new("trace-sink");
+        f.policy("execution_diagnostics", json!("chrono-log-stderr/v1"));
+        std::os::unix::fs::symlink(HOST, f.root.join(".chrono-harness/bin/chrono-diagnostics"))
+            .unwrap();
+        let input = serde_json::to_vec(&f.request).unwrap();
+        let (open, calls) = f.launch(&[], &input, false, "trace-write");
+        assert_eq!(open.status.code(), Some(0), "{open:?} {calls:?}");
+        assert_eq!(open.stderr, b"trace record\n");
+        assert_eq!(count(&calls, "write-ok"), 1);
+        assert_eq!(count(&calls, "flush-ok"), 1);
+        assert_eq!(count(&calls, "trace-finished"), 1);
+        let passed: Value = serde_json::from_slice(&open.stdout).unwrap();
+        assert_eq!(passed["status"], "passed");
+        let (closed, calls) = f.launch(&[], &input, false, "trace-closed");
+        assert_eq!(closed.status.code(), Some(1), "{closed:?} {calls:?}");
+        assert_eq!(count(&calls, "write-refused"), 1);
+        assert_eq!(count(&calls, "trace-finished"), 0);
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        let failed: Value = serde_json::from_slice(&closed.stdout).unwrap();
+        assert_eq!(failed["status"], "failed");
+        let errors = failed["evidence"]["diagnostic_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["error"]["native_code"], 9);
+        let (last, prior) = failed["results"].as_array().unwrap().split_last().unwrap();
+        assert_eq!(last["id"], "ci.execution-diagnostics");
+        assert_eq!(last["status"], "failed");
+        assert_eq!(prior, passed["results"].as_array().unwrap());
         f.finish();
     }
 

@@ -161,7 +161,7 @@ pub mod diagnostic_status {
     #[doc(hidden)]
     pub use crate::diagnostic_session::session;
     pub use crate::diagnostic_session::{
-        Reply, Setup, diagnostic_exit, logging_enabled, setup, terminal_matches,
+        Reply, Setup, diagnostic_exit, finish, logging_enabled, setup, terminal_matches,
     };
 }
 #[cfg(verus_keep_ghost)]

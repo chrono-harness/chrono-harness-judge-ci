@@ -128,7 +128,23 @@ fn mock() {
     let fixture = read("fixture");
     let fault = fixture["fault"].as_str().unwrap();
     let operation = match args.as_slice() {
+        [carrier, program, op, dir, id, subcommand, pid]
+            if carrier == "exec-with-descriptors-v1" && op == "cli-events-v1" =>
+        {
+            assert_eq!(fault, "cli-carrier");
+            assert_eq!(env::var("CHRONO_PROCESS_FDS").unwrap(), "7,11");
+            assert_eq!(
+                Path::new(program),
+                root.join(".chrono-harness/bin/chrono-diagnostics")
+            );
+            assert_eq!(Path::new(dir), root);
+            assert_eq!(id, "chrono-judge-ci");
+            assert!(subcommand.is_empty() && pid.parse::<u32>().unwrap() > 0);
+            log("cli-carrier");
+            return cli_events(fault);
+        }
         [op, dir, id, subcommand, pid] if op == "cli-events-v1" => {
+            assert_ne!(fault, "cli-carrier");
             assert_eq!(Path::new(dir), root);
             assert_eq!(id, "chrono-judge-ci");
             assert!(subcommand.is_empty() && pid.parse::<u32>().unwrap() > 0);
@@ -276,7 +292,7 @@ fn cli_events(fault: &str) {
             println!("{{");
             return;
         }
-        "denied" => {
+        "denied" | "denied-closed" => {
             println!("{}", json!({"ready":false}));
             return;
         }
@@ -312,7 +328,9 @@ fn trace_events(fault: &str) {
     }
     println!("{}", json!("ready"));
     io::stdout().flush().unwrap();
-    for line in io::stdin().lock().lines() {
+    let mut lines = io::stdin().lock().lines();
+    let mut probe = matches!(fault, "trace-write" | "trace-closed");
+    while let Some(line) = lines.next() {
         let row: Value = serde_json::from_str(&line.unwrap()).unwrap();
         if row == "finish" {
             log("trace-finished");
@@ -328,6 +346,29 @@ fn trace_events(fault: &str) {
         }
         assert!(row.get("event").is_some());
         log("trace-event");
+        if probe {
+            probe = false;
+            for request in [json!({"write":"trace record\n"}), json!("flush")] {
+                println!("{request}");
+                io::stdout().flush().unwrap();
+                let ack: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                if fault == "trace-closed" {
+                    assert!(request.get("write").is_some());
+                    assert_eq!(ack["error"]["native_code"], 9);
+                    assert_eq!(ack["error"]["custom_source"], false);
+                    log("write-refused");
+                    println!("{}", json!({"finished":[ack]}));
+                    io::stdout().flush().unwrap();
+                    std::process::exit(2);
+                }
+                assert_eq!(ack, "ok");
+                log(if request == "flush" {
+                    "flush-ok"
+                } else {
+                    "write-ok"
+                });
+            }
+        }
         println!("{}", json!("accepted"));
         io::stdout().flush().unwrap();
     }
