@@ -2680,6 +2680,64 @@ mod publication {
     }
 
     #[test]
+    fn collection_checks_runner_before_validation_and_always_closes_git() {
+        let f = Fixture::new("coordinate-close");
+        let scope = json!({"kind":"collect","manifest":MANIFEST});
+        let mut observed = Vec::new();
+        let mut expected = Vec::new();
+        for input in [
+            json!({"entry":"prepared","request":{"schema":"prepared","request_sha256":"digest",
+                "source":"check","profile":"profile","base":f.data["base"],"candidate":f.data["head"],
+                "scope":scope,"initial":false,"evidence":{},"originals":[],
+                "context":{"path":"ctx","raw":[],"sha256":"a","semantic_digest":"b"}}}),
+            json!({"entry":"query","request":{"operation":"full-collect","profile":"profile",
+                "base":f.data["base"],"candidate":f.data["head"],"scope":scope,"context":"ctx"}}),
+        ] {
+            let mismatch = "E_EXECUTABLE_BINDING: registered collection runner differs";
+            for (fault, reason) in [
+                ("runner-missing", "registered runner path"),
+                ("runner-relative", "invalid relative path: \"../runner\""),
+                ("runner-moved", mismatch),
+                ("runner-changed", mismatch),
+                ("runner-refused", "collection validation refused"),
+                ("coordinates-only", "missing field `request_id`"),
+                (
+                    "coordinates-exit",
+                    "chrono-harness git-facts-v1 exit status: 9",
+                ),
+                (
+                    "coordinates-trailing",
+                    "E_PROTOCOL: trailing Git facts reply",
+                ),
+            ] {
+                let (output, calls) =
+                    f.launch(&["drive"], input.to_string().as_bytes(), false, fault);
+                assert_eq!(output.status.code(), Some(0), "{output:?} {calls:?}");
+                assert!(output.stderr.is_empty(), "{output:?}");
+                for op in ["git-facts-v1", "prepared-collection"] {
+                    assert_eq!(count(&calls, op), 1, "{fault} {calls:?}");
+                }
+                assert_eq!(
+                    count(&calls, "coordinates-eof"),
+                    usize::from(fault.starts_with("coordinates-"))
+                );
+                assert_eq!(
+                    count(&calls, "validate-request"),
+                    usize::from(fault == "runner-refused"),
+                    "{calls:?}"
+                );
+                for op in ["provide-originals", "source-plan-v1", "impact-views-v1"] {
+                    assert_eq!(count(&calls, op), 0, "{fault} {calls:?}");
+                }
+                observed.push(serde_json::from_slice::<Value>(&output.stdout).unwrap());
+                expected.push(json!({"Err":reason}));
+            }
+        }
+        assert_eq!(observed, expected);
+        f.finish();
+    }
+
+    #[test]
     fn requirements_bind_both_endpoints_and_request_only_the_migration_original() {
         let mut f = Fixture::new("requirements");
         let binding = json!({"environment":{"inherited":{}},"processes_extra":null,
