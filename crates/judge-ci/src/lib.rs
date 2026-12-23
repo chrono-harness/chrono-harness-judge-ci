@@ -2177,7 +2177,7 @@ struct RegistrationInputs {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 0d034f25d3b908b79c37535059301f8a541476c81656aae305f81053ffbac1ef Supply identities to registration_route. Serialize scoped_invocation and transition_mode with the same inventory mode. Check retirement_binding before replacement.
+// verus-boundary ab27b72b8a0402c3dfca6e776c0fbae37a548c44ab435e17af44a9724f64d29f Supply identities to registration_route. Serialize scoped_invocation and transition_mode with the same inventory mode. Project the ordered reply through retire_tests and serialize the admitted rows.
 fn registration_inputs(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2282,18 +2282,20 @@ fn registration_inputs(
                 "documents":[a,b],"mode":mode,"git":git,"retired":retired}),
             )?;
             let data = transition.checked(evidence, base, &req.candidate, &binding, offset)?;
-            retirement_binding(same_paths(
-                &data.retirements.keys().collect::<Vec<_>>(),
+            let rows = retire_tests(
+                selected,
                 &retired.iter().collect::<Vec<_>>(),
-            ))?;
+                data.retirements
+                    .into_iter()
+                    .map(|(test, row)| (test, row.replacement, row.context))
+                    .collect(),
+            )?;
             declarations = data.tools;
             reused = data.reused;
             conversion = data.conversion;
-            for (test, retirement) in data.retirements {
-                let replacement = retirement.replacement;
-                retirement_context[&test] = retirement.context;
-                removed.insert(test.clone(), replacement.clone());
-                apply_retirement(selected, &test, replacement);
+            for (test, replacement, context) in rows {
+                retirement_context[&test] = context;
+                removed.insert(test, replacement);
             }
         }
     }
@@ -2310,7 +2312,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 953f251f95906a4ee933525cc624728485174e88c14f7da88064aa69418e8879 Read Git snapshots and supply commands to assign_endpoints. Pass the observed repair set to ci_impact and the registered endpoint to consumption, registration and source planning.
+// verus-boundary 27d544f46b50fc40159da7f5e94b1a5923e8476bb26ab966957325be61d8b160 Read Git snapshots and supply commands to assign_endpoints. Pass the observed repair set to ci_impact and the registered endpoint to consumption, registration and source planning.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2491,10 +2493,7 @@ fn inventory_profile<I: Write, O: Read, C>(
             )
         },
     )?;
-    let blocked: Vec<_> = missing_plans(&selected.iter().collect::<Vec<_>>(), &new.plans)
-        .into_iter()
-        .map(|test| format!("affected binding removed: {test}"))
-        .collect();
+    let blocked = blocked_plans(&selected.iter().collect::<Vec<_>>(), &new.plans);
     let methods: BTreeMap<_, _> = new
         .operations
         .iter()
@@ -3524,6 +3523,87 @@ pub fn retirement_binding(same_keys: bool) -> (admitted: Result<(), &'static str
         else { Err("E_PLAN_BINDING: registration returned different retired tests") },
 {
     if same_keys { Ok(()) } else { Err("E_PLAN_BINDING: registration returned different retired tests") }
+}
+
+type Retirement<T> = (String, Option<String>, T);
+
+spec fn retirement_keys<'a,T>(rows:Seq<Retirement<T>>) -> Seq<&'a String> {
+    rows.map_values(|row:Retirement<T>| &row.0)
+}
+
+spec fn after_retirements<T>(before:Set<Seq<char>>, rows:Seq<Retirement<T>>) -> Set<Seq<char>>
+    decreases rows.len(),
+{
+    if rows.len()==0 { before } else {
+        let remaining=after_retirements(before,rows.drop_last()).remove(rows.last().0@);
+        match rows.last().1 { None=>remaining, Some(next)=>remaining.insert(next@) }
+    }
+}
+
+/// Check every key before changing the selection. Keep each original context
+/// even when several tests share one replacement.
+fn retire_tests<T>(selected:&mut std::collections::BTreeSet<String>, expected:&[&String],
+    rows:Vec<Retirement<T>>) -> (out:Result<Vec<Retirement<T>>,&'static str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(selected)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(selected)),
+        if aligned(retirement_keys(rows@),expected@) {
+            out == Ok(rows) && final(selected).deep_view() == after_retirements(old(selected).deep_view(),rows@)
+        } else {
+            out == Err("E_PLAN_BINDING: registration returned different retired tests")
+                && *final(selected) == *old(selected)
+        },
+{
+    let mut keys=Vec::with_capacity(rows.len());
+    for i in 0..rows.len()
+        invariant keys@ == retirement_keys(rows@).take(i as int),
+    {
+        keys.push(&rows[i].0);
+        assert(keys@ =~= retirement_keys(rows@).take(i+1));
+    }
+    assert(keys@ =~= retirement_keys(rows@));
+    retirement_binding(same_paths(&keys,expected))?;
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(selected),
+            selected.deep_view() == after_retirements(old(selected).deep_view(),rows@.take(i as int)),
+    {
+        let row=&rows[i];
+        let replacement=match &row.1 { None=>None, Some(next)=>Some(next.clone()) };
+        apply_retirement(selected,&row.0,replacement);
+        assert(rows@.take(i+1).drop_last() =~= rows@.take(i as int));
+        assert(rows@.take(i+1).last() == rows@[i as int]);
+    }
+    assert(rows@.take(rows.len() as int) =~= rows@);
+    Ok(rows)
+}
+
+/// One diagnostic per missing plan, in the order of the final selection.
+fn blocked_plans<V>(selected:&[&String], plans:&std::collections::BTreeMap<String,V>)
+    -> (out:Vec<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(plans),
+    ensures out.deep_view() == selected@.filter(|test:&String| !plan_exists(plans,test))
+        .map_values(|test:&String| "affected binding removed: "@ + test@),
+{
+    let missing=missing_plans(selected,plans);
+    let mut out=Vec::with_capacity(missing.len());
+    let ghost reasons=missing@.map_values(|test:&String| "affected binding removed: "@ + test@);
+    for i in 0..missing.len()
+        invariant reasons==missing@.map_values(|test:&String| "affected binding removed: "@ + test@),
+            out.deep_view()==reasons.take(i as int),
+    {
+        let mut reason="affected binding removed: ".to_string();
+        reason.push_str(missing[i].as_str());
+        assert(reason@ == reasons[i as int]);
+        let ghost prior=out.deep_view();
+        assert(reasons.take(i+1) =~= prior.push(reason@));
+        out.push(reason);
+        assert(out.deep_view() =~= prior.push(reason@));
+        assert(out.deep_view() =~= reasons.take(i+1));
+    }
+    assert(out.deep_view() =~= reasons);
+    out
 }
 
 /// Presence, even of an empty or null declaration, requires the query.
