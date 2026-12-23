@@ -589,6 +589,82 @@ fn node_only_inputs_and_endpoint_specific_owners_reach_startup_evidence() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn historical_profile_operations_visit_all_owners_and_only_this_consumer() {
+    let mut old = host();
+    let new = host();
+    let selected = ".chrono-harness/ci/old.json";
+    let ignored = ".chrono-harness/ci/other.json";
+    let startup = old.documents.get_mut(STARTUP).unwrap();
+    startup["consumers"]["unit_runner"] = json!([false, "absent", "old"]);
+    startup["consumers"]["unit_other"] = json!(["other"]);
+    startup["profiles"]["old"] = json!({"config":selected});
+    startup["profiles"]["other"] = json!({"config":ignored});
+    old.documents.insert(
+        selected.into(),
+        json!({"operations":[null,"absent","a.first","z.last"]}),
+    );
+    old.documents
+        .insert(ignored.into(), json!({"operations":["unused"]}));
+    let mut row = method(&mut old, "build.runner").clone();
+    let methods = old.startup.as_mut().unwrap().methods.as_mut().unwrap();
+    row.owner = "project:first".into();
+    methods.insert("a.first".into(), vec![row.clone()]);
+    row.owner = "project:unused".into();
+    methods.insert("unused".into(), vec![row.clone()]);
+    row.owner = "project:last".into();
+    let mut other = row.clone();
+    other.owner = "project:earlier".into();
+    methods.insert("z.last".into(), vec![other, row]);
+    let run = |node: &str| {
+        consumption::validate_delta(Some(&old), &new, &BTreeSet::new(), &paths(&[node])).unwrap()
+    };
+    for node in [
+        "project:first",
+        "project:earlier",
+        "project:last",
+        &format!("file:{selected}"),
+    ] {
+        assert_eq!(
+            run(node).required_tests,
+            paths(&["test:host-bootstrap-native-tests"]),
+            "{node}"
+        );
+    }
+    for node in ["project:unused", &format!("file:{ignored}")] {
+        assert_eq!(run(node).historical, paths(&["runner-startup"]), "{node}");
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn startup_declarations_precede_path_hits_and_bad_check_paths_precede_preparation() {
+    let mut old = host();
+    let mut new = host();
+    let run = |old: &Endpoint, new: &Endpoint| {
+        consumption::validate_delta(Some(old), new, &paths(&[CORE]), &BTreeSet::new()).unwrap_err()
+    };
+    new.documents.remove(PREPARATION);
+    old.startup.as_mut().unwrap().methods = Err("base methods".into());
+    assert_eq!(run(&old, &new), "base methods");
+    old.startup = None;
+    assert_eq!(run(&old, &new), "missing startup execution declarations");
+    let old = host();
+    for invalid in [json!(""), json!(12), Value::Null] {
+        new.documents.get_mut(UNITS).unwrap()["collection"]["check_config"] = invalid;
+        assert_eq!(
+            run(&old, &new),
+            "E_CONSUMPTION: runner-startup: expected nonempty string"
+        );
+    }
+    new.startup = None;
+    assert_eq!(
+        run(&old, &new),
+        "E_CONSUMPTION: runner-startup: missing startup execution declarations"
+    );
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn ordered_startup_chains_share_one_required_test_and_stop_on_the_first_error() {
     let mut old = host();
     let mut new = host();
@@ -626,6 +702,13 @@ fn ordered_startup_chains_share_one_required_test_and_stop_on_the_first_error() 
     a["caller"] = unchanged["caller"].clone();
     new.adoption.as_mut().unwrap()["shared_startup"] = json!([z, unchanged, a]);
     assert_eq!(run(&old, &new).unwrap_err(), "base methods unavailable");
+    // The two contracts are decoded before lookups, base first.
+    old.adoption.as_mut().unwrap()["shared_startup"][0]["consumer"] = json!("");
+    new.adoption.as_mut().unwrap()["schema"] = json!("unsupported");
+    assert_eq!(
+        run(&old, &new).unwrap_err(),
+        "E_CONSUMPTION_SCHEMA: empty identity"
+    );
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -988,6 +1071,31 @@ fn scoped_contract_precedes_configuration_and_keeps_first_read_errors() {
         )
     };
     let original = source.endpoint.documents[CHECK].clone();
+    let no_declarations = |s: &Source| {
+        consumption::check_scoped(
+            s,
+            None,
+            "candidate",
+            |_| None,
+            None,
+            CHECK,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .unwrap_err()
+    };
+    let check_doc = source.endpoint.documents.get_mut(CHECK).unwrap();
+    check_doc["schema"] = json!("bad");
+    check_doc["policy"]["causal_consumption"] = Value::Null;
+    assert_eq!(
+        no_declarations(&source),
+        "E_CONSUMPTION_SCHEMA: scoped v3 profile required"
+    );
+    source.endpoint.documents.get_mut(CHECK).unwrap()["schema"] = original["schema"].clone();
+    assert_eq!(
+        no_declarations(&source),
+        "missing scoped declarations at candidate"
+    );
     source
         .endpoint
         .documents
@@ -1136,11 +1244,17 @@ fn scoped_adapter_reads_only_the_requested_endpoints_and_preserves_failures() {
             Ok(self.read_json(commit, path).is_ok())
         }
         fn configuration(&self, commit: &str, path: &str) -> Result<(String, Value), String> {
-            Ok((path.to_owned(), self.read_json(commit, path)?))
+            Ok((
+                format!(".chrono-harness/effective-{commit}.json"),
+                self.read_json(commit, path)?,
+            ))
         }
     }
-    let base: BTreeMap<String, Value> =
+    let mut base: BTreeMap<String, Value> =
         serde_json::from_str(include_str!("fixtures/startup.json")).unwrap();
+    // Keep the requested profile distinct from the chain's own check path.
+    let profile = ".chrono-harness/other-profile.json";
+    base.insert(profile.to_owned(), base[CHECK].clone());
     let mut candidate = base.clone();
     candidate.get_mut(CORE).unwrap()["install"][0]["source"] = json!("wrong/producer");
     let startup = serde_json::from_value(base["startup_execution"].clone()).unwrap();
@@ -1162,7 +1276,7 @@ fn scoped_adapter_reads_only_the_requested_endpoints_and_preserves_failures() {
                 _ => None,
             },
             Some(POLICY),
-            CHECK,
+            profile,
             changed,
             &BTreeSet::new(),
         )
@@ -1174,6 +1288,18 @@ fn scoped_adapter_reads_only_the_requested_endpoints_and_preserves_failures() {
             .contains("test:host-bootstrap-native-tests")
     );
     let error = check("candidate", &paths(&[CORE])).unwrap_err();
+    for path in [
+        POLICY,
+        profile,
+        ".chrono-harness/effective-base.json",
+        ".chrono-harness/effective-candidate.json",
+    ] {
+        assert_eq!(
+            check("candidate", &paths(&[path])).unwrap_err(),
+            error,
+            "{path}"
+        );
+    }
     assert!(
         error.contains("wrong/producer") && error.contains("declared producer claim"),
         "{error}"
