@@ -2650,7 +2650,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ab3a583927093fd6083ecee7318507927791513ed8037c5ef7bf37b51c442f39 Load inventory with both checks enabled. Feed evaluation, admitted_plan and execute_and_replay, then append_replacements before post_snapshot and response_status.
+// verus-boundary 83b1bdd5f14b245496fa0d0e34a7f8e03ccb7eb315266f29dae8e46ce145c09f Load inventory with both checks enabled. Feed evaluation, admitted_plan and execute_and_replay, then append_replacements before post_snapshot and response_status.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2711,7 +2711,11 @@ fn evaluate(
                 &declarations,
                 &environment_policy,
             )?;
-            clean(reader, root, &req.candidate, &p, HOST.index)?;
+            verified_collection::collection_check(
+                &mut response.results,
+                clean(reader, root, &req.candidate, &p, HOST.index),
+                verified_collection::CollectionCheck::Snapshot,
+            )?;
             response.evidence["changed_paths"] = object!(paths);
             response.evidence["selection_explanation"] = selection_explanation;
             response.evidence["removed"] = object!(removed);
