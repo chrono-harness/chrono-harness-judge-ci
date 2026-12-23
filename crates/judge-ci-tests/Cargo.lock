@@ -64,6 +64,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chrono-judge-ci",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml_ng",

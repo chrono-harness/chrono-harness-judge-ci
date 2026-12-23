@@ -1997,6 +1997,18 @@ mod publication {
         f.finish();
     }
 
+    fn assert_compact_cleanup(calls: &[String]) {
+        let events: Vec<_> = calls
+            .iter()
+            .map(String::as_str)
+            .filter(|line| line.starts_with("compact-") && *line != "compact-process")
+            .collect();
+        assert_eq!(
+            events,
+            ["compact-eof", "compact-tail-written", "compact-reaped"]
+        );
+    }
+
     #[test]
     fn publication_includes_blocked_receipts_and_preserves_provider_order() {
         let f = Fixture::new("blocked-receipts");
@@ -2026,6 +2038,7 @@ mod publication {
         assert_eq!(failed["results"][0]["cause"], "blocked compact refused");
         assert_eq!(count(&calls, "compact-process"), 2);
         assert_eq!(failed["evidence"]["executed"], json!([]));
+        assert_compact_cleanup(&calls);
         f.finish();
     }
 
@@ -2056,6 +2069,11 @@ mod publication {
             assert_eq!(count(&calls, "execute-plan-v1"), projects);
             assert_eq!(count(&calls, "bind-operation-output"), binds);
             assert_eq!(result["evidence"]["executed"], json!([]));
+            if fault == "compact" {
+                assert_eq!(result["results"][0]["cause"], expected);
+                assert_eq!(count(&calls, "compact-process"), 1);
+                assert_compact_cleanup(&calls);
+            }
         }
         let (blocked, calls) = f.judge(&f.request, "blocked");
         assert_eq!(blocked["status"], "failed", "{blocked}");
