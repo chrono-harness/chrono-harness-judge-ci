@@ -141,7 +141,14 @@ jobs:
         uses: actions/upload-artifact@v7.0.2
         with:
           name: landed-check-${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
-          path: ${{ steps.landing.outputs.paths || 'host/.chrono-harness/state/collection/' }}
+          # Full reports list the ledger. Its plan and per-operation originals are siblings.
+          path: |
+            ${{ steps.landing.outputs.paths || 'host/.chrono-harness/state/collection/' }}
+            host/.chrono-harness/state/run-*.json.operations-*/plan.json
+            host/.chrono-harness/state/run-*.json.operations-*.operation-*/result.json
+            host/.chrono-harness/state/run-*.json.operations-*.operation-*/launch.json
+            host/.chrono-harness/state/run-*.json.operations-*.operation-*/stdout
+            host/.chrono-harness/state/run-*.json.operations-*.operation-*/stderr
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
