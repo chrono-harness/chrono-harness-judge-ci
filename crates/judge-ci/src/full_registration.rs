@@ -138,6 +138,41 @@ use crate::verified_collection::verified_text::equal_text;
 use vstd::prelude::*;
 
 verus! {
+/// Locate only a declared runner whose relative path and nonempty parent were admitted.
+pub(crate) fn registered_runner<'a,R,V,P,C>(
+    location:Option<(&'a str,Option<&'a str>)>, validate:V, check_parent:P, resolve:C,
+) -> (out:Result<R,String>)
+    where V:FnOnce(&'a str)->Result<(),String>, P:FnOnce(&'a str)->Result<(),String>,
+          C:FnOnce(&'a str)->Result<R,String>,
+    requires
+        forall|path:&'a str,dir:Option<&'a str>| location == Some((path,dir)) ==>
+            validate.requires((path,)) && resolve.requires((path,)),
+        forall|path:&'a str,dir:&'a str| location == Some((path,Some(dir))) && dir@.len() > 0 ==>
+            check_parent.requires((dir,)),
+    ensures match location {
+        None => out matches Err(e) && e@ == "registered runner path"@,
+        Some((path,dir)) =>
+            (exists|e:String| #[trigger] validate.ensures((path,),Err(e)) && out == Err(e)) ||
+            (validate.ensures((path,),Ok(())) && match dir {
+                Some(parent) if parent@.len() > 0 =>
+                    (exists|e:String| #[trigger] check_parent.ensures((parent,),Err(e)) && out == Err(e)) ||
+                    (check_parent.ensures((parent,),Ok(())) && resolve.ensures((path,),out)),
+                _ => resolve.ensures((path,),out),
+            }),
+    },
+{
+    let Some((path,dir)) = location else {
+        return Err("registered runner path".to_string());
+    };
+    validate(path)?;
+    if let Some(parent) = dir {
+        if !parent.is_empty() {
+            check_parent(parent)?;
+        }
+    }
+    resolve(path)
+}
+
 /// The authenticated transition supplies the endpoint for FILEMAP and unit lookup.
 /// Do not ask about units until the global selection has succeeded.
 pub(crate) fn scheduling_inputs<P,I,S,B,F,G,U>(

@@ -13,6 +13,29 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn only_validated_locations_resolve_the_registered_path(original:String) {
+    use policy::registration_reply::registered_runner;
+    proof { reveal_strlit("link"); reveal_strlit(""); }
+    let missing = registered_runner(None,
+        |_:&str| -> Result<(),String> requires false, {Ok(())},
+        |_:&str| -> Result<(),String> requires false, {Ok(())},
+        |_:&str| -> Result<u8,String> requires false, {Ok(0)});
+    assert(missing matches Err(e) && e@ == "registered runner path"@);
+    let blocked = registered_runner(Some(("link/tool",Some("link"))),
+        |s:&str| -> (r:Result<(),String>) requires s@ == "link/tool"@,
+            ensures r == Ok::<(),String>(()), {Ok(())},
+        |s:&str| -> (r:Result<(),String>) requires s@ == "link"@,
+            ensures r == Err::<(),String>(original), {Err(original.clone())},
+        |_:&str| -> Result<u8,String> {Ok(0)});
+    assert(blocked == Err::<u8,String>(original));
+    let leaf = registered_runner(Some(("tool",Some(""))),
+        |_:&str| -> (r:Result<(),String>) ensures r == Ok::<(),String>(()), {Ok(())},
+        |_:&str| -> Result<(),String> requires false, {Ok(())},
+        |s:&str| -> (r:Result<u8,String>) requires s@ == "tool"@,
+            ensures r == Ok::<u8,String>(4u8), {Ok(4)});
+    assert(leaf == Ok::<u8,String>(4u8));
+}
+
 fn scheduling_refusals_keep_the_first_error(error:String) {
     use policy::registration_reply::{scheduling_inputs,scheduling_result};
     let rejected = scheduling_inputs(Err::<u8,String>(error.clone()),
