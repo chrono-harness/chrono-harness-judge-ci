@@ -78,7 +78,14 @@ fn drive(root: &Path, input: Value) -> Result<Value, String> {
         "judge" => {
             let request: Request = serde_json::from_value(input["request"].clone()).unwrap();
             assert_eq!(request.host_root, root);
-            Ok(json!(chrono_judge_ci::judge(&request)))
+            let response = chrono_judge_ci::judge(&request);
+            if matches!(
+                read("fixture")["fault"].as_str(),
+                Some("compact" | "reply-late-fault")
+            ) {
+                check_compact_child();
+            }
+            Ok(json!(response))
         }
         "prepared" => {
             let prepared = serde_json::from_value(input["request"].clone()).unwrap();
@@ -95,6 +102,55 @@ fn drive(root: &Path, input: Value) -> Result<Value, String> {
         }
         _ => panic!("unknown test entry"),
     }
+}
+
+// Only this driver owns the compact child. Check before replying, while an
+// unreaped child is still observable even if it has closed every descriptor.
+#[cfg(not(verus_keep_ghost))]
+fn check_compact_child() {
+    use rustix::process::{Pid, WaitOptions, waitpid};
+    let (parent, child): (u32, i32) =
+        serde_json::from_slice(&fs::read("compact.pid").unwrap()).unwrap();
+    assert_eq!(parent, std::process::id());
+    let pid = Pid::from_raw(child).unwrap();
+    match waitpid(Some(pid), WaitOptions::NOHANG) {
+        Err(rustix::io::Errno::CHILD) => log("compact-reaped"),
+        Ok(None) => {
+            let status = waitpid(Some(pid), WaitOptions::empty());
+            panic!("compact child still running at return: {status:?}");
+        }
+        other => panic!("compact child not reaped at return: {other:?}"),
+    }
+}
+
+// A missing shutdown or drain must fail the fixture instead of hanging the
+// parent's wait. Only emit the tail after EOF, outside the JSON reply buffer.
+#[cfg(not(verus_keep_ghost))]
+fn finish_failed_compact(input: &mut impl Read) -> ! {
+    use std::{os::fd::AsFd, sync::mpsc, thread, time::Duration};
+    thread::scope(|scope| {
+        let (done, completion) = mpsc::channel();
+        scope.spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                completion.recv_timeout(Duration::from_secs(7))
+            {
+                log("compact-timeout");
+                std::process::exit(8);
+            }
+        });
+        assert_eq!(input.read(&mut [0]).unwrap(), 0);
+        log("compact-eof");
+        // Keep the stdout lock free even when the pipe is full at timeout.
+        let mut output = fs::File::from(io::stdout().as_fd().try_clone_to_owned().unwrap());
+        let tail = 2 * 1024 * 1024;
+        assert_eq!(
+            io::copy(&mut io::repeat(b'x').take(tail), &mut output).unwrap(),
+            tail
+        );
+        log("compact-tail-written");
+        done.send(()).unwrap();
+    });
+    std::process::exit(9);
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -189,7 +245,7 @@ fn mock() {
             let mut checkouts = 0;
             let mut late_exit = false;
             let mut seen = std::collections::BTreeSet::new();
-            for line in input.lines() {
+            for line in input.by_ref().lines() {
                 let frame: Value = serde_json::from_str(&line.unwrap()).unwrap();
                 let op = ["op", "operation", "mode"]
                     .iter()
@@ -202,6 +258,17 @@ fn mock() {
                 let repeated = !fixture["startup"].is_null()
                     && !seen.insert((op.to_owned(), frame.to_string()));
                 let result = session(&fixture, op, &frame, checkouts, repeated);
+                let refused = operation == "retained-artifacts-v1"
+                    && op == "compact-process"
+                    && result.is_err();
+                if refused {
+                    let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get();
+                    fs::write(
+                        "compact.pid",
+                        json!([parent, std::process::id()]).to_string(),
+                    )
+                    .unwrap();
+                }
                 if operation == "retained-artifacts-v1" {
                     late_exit |= matches!(
                         (op, fault),
@@ -211,6 +278,9 @@ fn mock() {
                 }
                 println!("{}", json!(result));
                 io::stdout().flush().unwrap();
+                if refused {
+                    finish_failed_compact(&mut input);
+                }
             }
             if late_exit {
                 log("storage-eof-exit-9");
