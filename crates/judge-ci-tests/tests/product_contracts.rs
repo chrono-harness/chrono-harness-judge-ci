@@ -515,6 +515,50 @@ mod publication {
     }
 
     #[test]
+    fn unselected_bindings_follow_executed_rows_in_binding_order() {
+        let mut f = Fixture::new("outside");
+        let mut units = f.data["documents"]["config"]["execution_units"]["units"].clone();
+        for name in ["test:gamma", "test:alpha", "test:beta"] {
+            let plans = &mut f.data["documents"]["map"]["execution_plans"];
+            plans[name] = plans["test:app"].clone();
+            units["ci"]["tests"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(name));
+        }
+        f.data["documents"]["config"]["execution_units"]["units"] = units.clone();
+        f.policy("units", units);
+        let (unit, calls) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{calls:?} {unit}");
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
+        let e = &unit["evidence"];
+        assert_eq!(e["mode"], "delta");
+        assert_eq!(e["selected"], json!(["test:app"]));
+        assert_eq!(e["operations"], json!(["build", "check"]));
+        assert_eq!(e["execution_evidence_schema"], "chrono-ci-executions/v2");
+        assert_eq!(
+            e["not_required"],
+            json!(["test:alpha", "test:beta", "test:gamma"])
+        );
+        let rows = unit["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0]["id"], "ci.inventory");
+        for (row, name) in rows[3..]
+            .iter()
+            .zip(["test:alpha", "test:beta", "test:gamma"])
+        {
+            assert_eq!(
+                row,
+                &json!({"id":name,"status":"not-required","cause":"outside explicit DELTA execution closure","exit_code":null})
+            );
+        }
+        let (aggregate, calls) = f.collect(&unit, "");
+        assert_eq!(aggregate["status"], "passed", "{calls:?} {aggregate}");
+        assert_eq!(count(&calls, "expand-record"), 2);
+        f.finish();
+    }
+
+    #[test]
     fn retired_tests_append_only_selected_replacement_failures_in_order() {
         let mut f = Fixture::new("retired");
         let mut map = f.data["documents"]["map"].clone();
@@ -570,6 +614,21 @@ mod publication {
                 }
             }
             if fault == "retired-unplanned" {
+                let e = &local["evidence"];
+                assert_eq!(e["mode"], "delta");
+                assert_eq!(e["execution_evidence_schema"], "chrono-ci-executions/v2");
+                assert_eq!(e["operations"], json!([]));
+                assert_eq!(e["executed"], json!([]));
+                assert_eq!(e.get("plan"), Some(&Value::Null));
+                assert_eq!(e.get("operation_state"), Some(&Value::Null));
+                assert_eq!(
+                    local["results"],
+                    json!([
+                        {"id":"ci.inventory","status":"passed","cause":"fixed candidate and registered endpoint inventory validated","exit_code":null},
+                        {"id":"ci.blocked.1","status":"blocked","cause":"affected binding removed: test:x","exit_code":null},
+                        {"id":"ci.blocked.2","status":"blocked","cause":"affected binding removed: test:z","exit_code":null}
+                    ])
+                );
                 assert_eq!(
                     local["evidence"]["blocked"],
                     json!([
