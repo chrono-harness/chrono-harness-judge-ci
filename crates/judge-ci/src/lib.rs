@@ -1138,7 +1138,7 @@ fn changed<T: PartialEq>(a: &BTreeMap<String, T>, b: &BTreeMap<String, T>) -> BT
 /// Existing declarations and file contents remain historical data; missing rows
 /// are not invented for the base. Their new candidate edges enter ordinary DELTA.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7be81916bb71a493f873be029402d67ba61fc9162307866ee57888e1865dc446 Index and compare JSON rows, resolve sibling paths and Git modes for missing_plans, repair_file_allowed, first_invalid_path and check_repair.
+// verus-boundary 8e563fb3b3d407caff20c9b66858271f6eba50c1404a97f92e16efc663cbaa64 Supply JSON path and equality observations, Path parent and leaf, and Git entries to repair_index, repair_sibling, admit_gaps and check_repair.
 pub fn forward_file_registration(
     base: &str,
     filemap_path: &str,
@@ -1147,111 +1147,101 @@ pub fn forward_file_registration(
     candidate_tree: &BTreeMap<String, (String, String)>,
     candidate: &Value,
 ) -> Result<BTreeSet<String>, String> {
-    let rows = |document: &Value| -> Result<BTreeMap<String, Value>, String> {
-        let mut rows = BTreeMap::new();
-        for row in array(document, "files")? {
-            let path = text(row, "path")?;
-            if !first_declaration(&mut rows, path.to_owned(), row.clone()) {
-                return Err(format!("duplicate FILEMAP path {path}"));
-            }
-        }
-        Ok(rows)
+    let issue = |issue: RowIssue<'_>| match issue {
+        RowIssue::Field(e) => e,
+        RowIssue::Duplicate(path) => format!("duplicate FILEMAP path {path}"),
     };
-    let before_rows = rows(before)?;
-    let paths = before_tree.keys().collect::<Vec<_>>();
+    let before_rows = repair_index(array(before, "files")?, |r| text(r, "path")).map_err(issue)?;
+    let paths = repair_keys(before_tree);
     let absent = missing_plans(&paths, &before_rows);
-    let missing: BTreeSet<_> = absent.iter().copied().cloned().collect();
-    let Some(first) = missing.first() else {
-        return Ok(missing);
-    };
-    let reject = |reason| {
-        format!(
-            "unregistered tracked path at {base}: {first}; forward registration denied: {reason}"
-        )
-    };
-    let candidate_rows = rows(candidate)?;
-    let candidate_paths = candidate_tree.keys().collect::<Vec<_>>();
-    let parent = Path::new(filemap_path).parent().unwrap_or(Path::new(""));
-    let file_allowed = |path: &String| {
-        let (mode, oid) = &before_tree[path];
-        let (new_mode, new_oid) = &candidate_tree[path];
-        let path_ref = Path::new(path);
-        let sibling = path_ref.parent() == Some(parent)
-            && path_ref
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("filemap.") && name.ends_with(".json"));
-        repair_file_allowed(mode, new_mode, oid, new_oid, path, filemap_path, sibling)
-    };
-    let metadata = |document: &Value| {
-        let mut result = document.clone();
-        if let Some(fields) = result.as_object_mut() {
-            fields.remove("files");
-        }
-        result
-    };
-    check_repair(
-        &paths,
-        &candidate_paths,
-        &absent,
-        file_allowed,
-        |path| regular_blob_mode(&before_tree[path].0),
-        || {
-            first_invalid_path(&before_rows.keys().collect::<Vec<_>>(), |p| {
-                candidate_rows.get(p) == Some(&before_rows[p])
-            })
-            .is_none()
-        },
-        || {
-            let registered = candidate_rows.keys().collect::<Vec<_>>();
-            let added = missing_plans(&registered, &before_rows);
-            repair_complete(
-                same_paths(&added, &absent),
-                same_paths(&registered, &candidate_paths),
+    admit_gaps(&absent, |first| {
+        let reject = |reason| {
+            format!(
+                "unregistered tracked path at {base}: {first}; forward registration denied: {reason}"
             )
-        },
-        || metadata(before) == metadata(candidate),
-    )
-    .map_err(reject)?;
-    Ok(missing)
+        };
+        let candidate_rows =
+            repair_index(array(candidate, "files")?, |r| text(r, "path")).map_err(issue)?;
+        let candidate_paths = repair_keys(candidate_tree);
+        let parent = Path::new(filemap_path).parent().unwrap_or(Path::new(""));
+        let file_allowed = |path: &String| {
+            let (mode, oid) = &before_tree[path];
+            let (new_mode, new_oid) = &candidate_tree[path];
+            let path_ref = Path::new(path);
+            let sibling = repair_sibling(
+                path_ref.parent() == Some(parent),
+                path_ref.file_name().and_then(|name| name.to_str()),
+            );
+            repair_file_allowed(mode, new_mode, oid, new_oid, path, filemap_path, sibling)
+        };
+        let metadata = |document: &Value| {
+            let mut result = document.clone();
+            if let Some(fields) = result.as_object_mut() {
+                fields.remove("files");
+            }
+            result
+        };
+        check_repair(
+            &paths,
+            &candidate_paths,
+            &absent,
+            file_allowed,
+            |path| regular_blob_mode(&before_tree[path].0),
+            || {
+                first_invalid_path(&repair_keys(&before_rows), |p| {
+                    candidate_rows.get(p) == Some(&before_rows[p])
+                })
+                .is_none()
+            },
+            || {
+                let registered = repair_keys(&candidate_rows);
+                let added = missing_plans(&registered, &before_rows);
+                repair_complete(
+                    same_paths(&added, &absent),
+                    same_paths(&registered, &candidate_paths),
+                )
+            },
+            || metadata(before) == metadata(candidate),
+        )
+        .map_err(reject)
+    })
 }
 /// Check the actual document before projections consume reservations or expand configuration edges.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary c8bde24708d7dbaef2c13e32dd228a38b2715beda72cc3461965b009e697da17 Decode file arrays and supply raw JSON comparisons and key projections to registration_conflict, first_invalid_path and first_extra.
+// verus-boundary c76946d9a287a27f36d95678140bf7325a9dfecf1b9de0e2ce1f105dc56a919d Project JSON object, files type and path for raw_file_rows and repair_index. Supply layout and row equality to registration_conflict and first_invalid_path.
 pub fn registration_document_additions(
     mut before: Value,
     mut candidate: Value,
     missing: &BTreeSet<String>,
 ) -> Result<(), String> {
-    let files = |doc: &mut Value| -> Result<BTreeMap<String, Value>, String> {
-        let values = doc
+    let files = |doc: &mut Value| {
+        let object = doc.is_object();
+        let field = doc
             .as_object_mut()
-            .ok_or("expected FILEMAP document")?
-            .remove("files")
-            .unwrap_or_else(|| Value::Array(vec![]));
-        let Value::Array(rows) = values else {
-            return Err("expected FILEMAP files array".into());
-        };
-        let mut by_path = BTreeMap::new();
-        for row in rows {
-            let path = text(&row, "path")?.to_owned();
-            if !first_declaration(&mut by_path, path, row) {
-                return Err("duplicate file row".into());
-            }
-        }
-        Ok(by_path)
+            .and_then(|m| m.remove("files"))
+            .map(|v| match v {
+                Value::Array(rows) => Ok(rows),
+                _ => Err(()),
+            });
+        raw_file_rows(object, field)
     };
-    let old_rows = files(&mut before)?;
-    let new_rows = files(&mut candidate)?;
+    let issue = |issue: RowIssue<'_>| match issue {
+        RowIssue::Field(e) => e,
+        RowIssue::Duplicate(_) => "duplicate file row".to_owned(),
+    };
+    let old_files = files(&mut before)?;
+    let old_rows = repair_index(&old_files, |r| text(r, "path")).map_err(issue)?;
+    let new_files = files(&mut candidate)?;
+    let new_rows = repair_index(&new_files, |r| text(r, "path")).map_err(issue)?;
     let conflict = registration_conflict(
         before == candidate,
         || {
-            first_invalid_path(&old_rows.keys().collect::<Vec<_>>(), |p| {
+            first_invalid_path(&repair_keys(&old_rows), |p| {
                 new_rows.get(p) == Some(&old_rows[p])
             })
         },
         || {
-            let added = missing_plans(&new_rows.keys().collect::<Vec<_>>(), &old_rows);
+            let added = missing_plans(&repair_keys(&new_rows), &old_rows);
             first_extra(&added, missing)
         },
     );
@@ -2078,7 +2068,7 @@ fn previous_snapshot(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 326fcdeda23e44f53dc5d5962015f3338347e2685e67c784964b45ad2bd76218 Supply fixed endpoint counts to repair_target and read raw documents for validate_repair and registration_document_additions before comparing projects and units.
+// verus-boundary 1f19d043ffb4b1ef12858d74c734851d422b29cc801ce6c865d8ef999ed2472f Bind snapshot counts and trees to repair_target and resolve_repair. Supply pinned Reader blobs, JSON validation and registry and unit equality to validate_repair.
 fn repaired_inventory(
     req: &Request,
     reader: &Connected<impl Write, impl Read, impl Sized>,
@@ -2089,45 +2079,44 @@ fn repaired_inventory(
 ) -> Result<BTreeSet<String>, String> {
     let root = &req.host_root;
     let previous = repair_target(old.map(|s| (s, s.files.len(), s.tree.len())), base)?;
-    let repaired_files = if let Some((old, previous)) = previous {
-        let repaired = forward_file_registration(
-            previous,
-            &p.filemap,
-            &old.tree,
-            &old.filemap,
-            &new.tree,
-            &new.filemap,
-        )?;
-        let paths: Vec<_> = if repaired.is_empty() {
-            Vec::new()
-        } else {
-            changed(&old.tree, &new.tree).into_iter().collect()
-        };
-        if !validate_repair(
-            repaired.len(),
-            &paths,
-            |path| json(&at(reader, root, previous, path)?),
-            |path| json(&at(reader, root, &req.candidate, path)?),
-            |path, before, candidate| {
-                registration_document_additions(before, candidate, &repaired).map_err(|reason| {
-                    format!("forward registration denied at {previous} in {path}: {reason}")
-                })
-            },
-            || old.registry == new.registry,
-            || old.policy.units == new.policy.units,
-        )? {
-            return Err(format!(
-                "unregistered tracked path at {}: {}; forward registration denied: projects or CI unit declarations changed",
+    resolve_repair(
+        previous.map(|(s, base)| ((&s.tree, s), base)),
+        (&new.tree, new),
+        |(before, old), (after, new), previous| {
+            forward_file_registration(
                 previous,
-                repaired.first().ok_or("missing repaired path")?
-            ));
-        }
-        repaired
-    } else {
-        BTreeSet::new()
-    };
-
-    Ok(repaired_files)
+                &p.filemap,
+                before,
+                &old.filemap,
+                after,
+                &new.filemap,
+            )
+        },
+        |old, new, previous, repaired, paths| {
+            validate_repair(
+                repaired.len(),
+                paths,
+                |path| json(&at(reader, root, previous, path)?),
+                |path| json(&at(reader, root, &req.candidate, path)?),
+                |path, before, candidate| {
+                    registration_document_additions(before, candidate, repaired).map_err(|reason| {
+                        format!("forward registration denied at {previous} in {path}: {reason}")
+                    })
+                },
+                || old.registry == new.registry,
+                || old.policy.units == new.policy.units,
+            )
+        },
+    )
+    .map_err(|issue| match issue {
+        RepairFailure::Check(e) => e,
+        RepairFailure::Declarations(previous, repaired) => match repaired.first() {
+            Some(first) => format!(
+                "unregistered tracked path at {previous}: {first}; forward registration denied: projects or CI unit declarations changed"
+            ),
+            None => "missing repaired path".to_owned(),
+        },
+    })
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2878,6 +2867,8 @@ pub use super::verified_text::{artifact_match, artifact_matches};
 #[cfg(not(verus_keep_ghost))]
 pub use crate::verified_collection::verified_text::artifact_matches;
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
@@ -4365,6 +4356,288 @@ pub fn file_seed(path: &str) -> (seed: String)
     let mut seed = "file:".to_string();
     seed.push_str(path);
     seed
+}
+
+type RepairTable<T> = std::collections::BTreeMap<String,T>;
+type RepairPaths = std::collections::BTreeSet<String>;
+
+enum RowIssue<'a> { Field(String), Duplicate(&'a str) }
+
+spec fn row_table<'a,T>(rows:Seq<T>,keys:Seq<String>) -> Map<String,&'a T>
+    recommends keys.len() <= rows.len(),
+    decreases keys.len(),
+{
+    if keys.len()==0 {Map::empty()}
+    else {row_table(rows,keys.drop_last()).insert(keys.last(),&rows[keys.len()-1])}
+}
+
+#[verifier::prophetic]
+spec fn rows_admitted<'a,T:'a,P:Fn(&'a T)->Result<&'a str,String>>(
+    rows:Seq<T>,paths:Seq<String>,path:P)->bool
+    decreases paths.len(),
+{
+    if paths.len()==0 {true} else {
+        let i=paths.len()-1;
+        paths.len()<=rows.len() && rows_admitted(rows,paths.drop_last(),path) &&
+            (exists|p:&'a str| #[trigger] path.ensures((&rows[i],),Ok(p)) && p@==paths.last()@) &&
+            forall|j:int| 0<=j<i ==> (#[trigger] paths[j])@ != paths.last()@
+    }
+}
+
+/// Both document forms index the same rows in declaration order. Borrow
+/// the JSON values and stop at the first missing field or repeated path.
+fn repair_index<'a,T,P:Fn(&'a T)->Result<&'a str,String>>(rows:&'a [T],path:P)
+    -> (out:Result<RepairTable<&'a T>,RowIssue<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        forall|row:&'a T| path.requires((row,)),
+    ensures exists|keys:Seq<String>| #[trigger] rows_admitted(rows@,keys,path) &&
+        match out {
+            Ok(table)=>keys.len()==rows.len() && table@==row_table(rows@,keys),
+            Err(issue)=>keys.len()<rows.len() && match issue {
+                RowIssue::Field(e)=>path.ensures((&rows@[keys.len() as int],),Err(e)),
+                RowIssue::Duplicate(p)=>path.ensures((&rows@[keys.len() as int],),Ok(p)) &&
+                    exists|j:int| 0<=j<keys.len() && (#[trigger] keys[j])@==p@,
+            },
+        },
+{
+    let mut table=RepairTable::new();
+    let ghost mut keys:Seq<String>=Seq::empty();
+    assert(rows_admitted(rows@,keys,path));
+    for i in 0..rows.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(&table),
+            forall|row:&'a T| path.requires((row,)),
+            keys.len()==i,rows_admitted(rows@,keys,path),table@==row_table(rows@,keys),
+            forall|k:String| #[trigger] table@.contains_key(k) <==>
+                exists|j:int| 0<=j<i && (#[trigger] keys[j])==k,
+    {
+        let row=&rows[i];
+        let p=match path(row) {
+            Ok(p)=>p,Err(e)=>return Err(RowIssue::Field(e)),
+        };
+        let name=p.to_string();
+        let ghost prior=table;
+        if !first_declaration(&mut table,name,row) {
+            proof {
+                let k=choose|k:String| prior@.contains_key(k) && k@==name@;
+                let j=choose|j:int| 0<=j<i && keys[j]==k;
+                assert(keys[j]@==p@);
+            }
+            return Err(RowIssue::Duplicate(p));
+        }
+        proof {
+            assert forall|j:int| 0<=j<i implies (#[trigger] keys[j])@ != p@ by {
+                assert(prior@.contains_key(keys[j]));
+            }
+            let previous=keys;
+            keys=keys.push(name);
+            assert(keys.drop_last() =~= previous);
+            assert(keys.last()==name);
+            assert(path.ensures((&rows@[keys.len()-1],),Ok(p)));
+            assert forall|j:int| 0<=j<keys.len()-1 implies
+                (#[trigger] keys[j])@ != keys.last()@ by {
+                assert(previous[j]==keys[j]);
+            }
+            assert(rows_admitted(rows@,keys,path));
+        }
+    }
+    Ok(table)
+}
+
+/// Only a filemap.*.json leaf in the root's own directory can change
+/// without matching the root path. The two delimiters may overlap.
+fn repair_sibling(same_parent:bool,leaf:Option<&str>)->(ok:bool)
+    ensures ok == (same_parent && (leaf matches Some(name) &&
+        edge_namespace(name.spec_bytes(),b"filemap."@) &&
+        name.spec_bytes().len()>=5 &&
+        name.spec_bytes().skip(name.spec_bytes().len()-5) == b".json"@)),
+{
+    if !same_parent {return false;}
+    let Some(name)=leaf else {return false;};
+    let bytes=name.as_bytes();
+    if !has_namespace(bytes,b"filemap.") {return false;}
+    let end=bytes.len();
+    let suffix=b".json";
+    let offset=end-5;
+    for i in 0..5
+        invariant end==bytes.len(),end>=5,offset==end-5,
+            leaf==Some(name),bytes@==name.spec_bytes(),suffix@==b".json"@,
+            forall|j:int| 0<=j<i ==> bytes@[offset+j]==suffix@[j],
+    {
+        if bytes[offset+i]!=suffix[i] {
+            assert(bytes@.skip(offset as int)[i as int]==bytes@[offset+i]);
+            assert(bytes@.skip(offset as int)!=suffix@);
+            return false;
+        }
+    }
+    assert(bytes@.skip(offset as int) =~= suffix@);
+    true
+}
+
+fn repair_keys<T>(table:&RepairTable<T>)->(out:Vec<&String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::std_specs::btree::btree_map_inv(table),
+    ensures out.len()==table.len(),out@.unref().to_set()==table@.dom(),
+        vstd::std_specs::btree::increasing_seq(out@),
+{
+    let mut iter=table.keys();
+    let ghost keys=iter.remaining();
+    let mut out=Vec::with_capacity(table.len());
+    while out.len()<table.len()
+        invariant out.len()<=keys.len()==table.len(),keys.unref().to_set()==table@.dom(),
+            vstd::std_specs::btree::increasing_seq(keys),
+            out@==keys.take(out.len() as int),iter.remaining()==keys.skip(out.len() as int),
+        decreases table.len()-out.len(),
+    {
+        let key=iter.next().unwrap();
+        out.push(key);
+        assert(out@ =~= keys.take(out.len() as int));
+        assert(iter.remaining() =~= keys.skip(out.len() as int));
+    }
+    assert(out@ =~= keys);
+    out
+}
+
+/// The root projection always has a files array. In a raw shard only
+/// omission may stand for an empty array. A present null is malformed.
+fn raw_file_rows<T>(object:bool,field:Option<Result<Vec<T>,()>>)
+    -> (out:Result<Vec<T>,&'static str>)
+    ensures if !object {out==Err("expected FILEMAP document")}
+        else {match field {
+            None=>out matches Ok(rows) && rows.len()==0,
+            Some(Err(_))=>out==Err("expected FILEMAP files array"),
+            Some(Ok(rows))=>out==Ok(rows),
+        }},
+{
+    if !object {return Err("expected FILEMAP document");}
+    match field {
+        None=>Ok(Vec::new()),
+        Some(Err(_))=>Err("expected FILEMAP files array"),
+        Some(Ok(rows))=>Ok(rows),
+    }
+}
+
+/// missing_plans filters the ordered tree keys. The first remaining path
+/// supplies the diagnostic. Only a complete repair may expose the set.
+fn admit_gaps<'a,F:FnOnce(&'a String)->Result<(),String>>(absent:&[&'a String],validate:F)
+    -> (out:Result<RepairPaths,String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        absent.len()>0 ==> validate.requires((absent@[0],)),
+    ensures match out {
+        Err(e)=>absent.len()>0 && validate.ensures((absent@[0],),Err(e)),
+        Ok(paths)=>vstd::std_specs::btree::btree_set_inv(&paths) &&
+            (absent.len()==0 || validate.ensures((absent@[0],),Ok(()))) &&
+            forall|name:Seq<char>| #[trigger] paths.deep_view().contains(name) <==>
+                exists|j:int| 0<=j<absent.len() && (#[trigger] absent@[j])@==name,
+    },
+{
+    if absent.len()>0 {validate(absent[0])?;}
+    let mut paths=RepairPaths::new();
+    for i in 0..absent.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_set_inv(&paths),
+            absent.len()==0 || validate.ensures((absent@[0],),Ok(())),
+            forall|name:Seq<char>| #[trigger] paths.deep_view().contains(name) <==>
+                exists|j:int| 0<=j<i && (#[trigger] absent@[j])@==name,
+    {
+        paths.insert(absent[i].clone());
+    }
+    Ok(paths)
+}
+
+enum RepairFailure<'a> { Check(String), Declarations(&'a str,RepairPaths) }
+
+type RepairSide<'a,S> = (&'a InventoryTree,&'a S);
+
+spec fn document_changed(before:&InventoryTree,after:&InventoryTree,k:&String)->bool {
+    before.deep_view().contains_key(k@) &&
+        !after.deep_view().contains_pair(k@,before.deep_view()[k@])
+}
+
+spec fn repair_list(before:&InventoryTree,after:&InventoryTree,keys:Seq<&String>,docs:Seq<String>)->bool {
+    keys.unref().to_set()==before@.dom() && vstd::std_specs::btree::increasing_seq(keys) &&
+        docs.map_values(|p:String|p@)==keys.filter(|p:&String|document_changed(before,after,p))
+            .map_values(|p:&String|p@)
+}
+
+/// check_repair has already rejected additions and removals. Scan the
+/// historical keys once in order, looking up both mode and OID at each end.
+fn repair_documents(before:&InventoryTree,after:&InventoryTree)->(out:Vec<String>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(before),vstd::std_specs::btree::btree_map_inv(after),
+    ensures exists|keys:Seq<&String>| #[trigger] repair_list(before,after,keys,out@),
+{
+    let keys=repair_keys(before);
+    let ghost keep=|p:&String| document_changed(before,after,p);
+    let mut out:Vec<String>=Vec::new();
+    for i in 0..keys.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(before),vstd::std_specs::btree::btree_map_inv(after),
+            keep==(|p:&String|document_changed(before,after,p)),
+            out@.map_values(|p:String|p@)==keys@.take(i as int).filter(keep).map_values(|p:&String|p@),
+    {
+        let key=keys[i];
+        let different=match (before.get(key),after.get(key)) {
+            (Some((m,x)),Some((n,y)))=>m.as_str()!=n.as_str() || x.as_str()!=y.as_str(),
+            (Some(_),None)=>true,
+            _=>false,
+        };
+        proof {
+            assert(different==keep(key));
+            assert(keys@.take(i+1) =~= keys@.take(i as int).push(key));
+            keys@.take(i as int).lemma_filter_push(key,keep);
+        }
+        if different {
+            let ghost prior=out@.map_values(|p:String|p@);
+            out.push(key.clone());
+            assert(out@.map_values(|p:String|p@) =~= prior.push(key@));
+            assert(keys@.take(i+1).filter(keep).map_values(|p:&String|p@) =~= prior.push(key@));
+        }
+        assert(out@.map_values(|p:String|p@) =~= keys@.take(i+1).filter(keep).map_values(|p:&String|p@));
+    }
+    assert(keys@.take(keys.len() as int) =~= keys@);
+    assert(repair_list(before,after,keys@,out@));
+    out
+}
+
+/// Keep projection, change detection and raw reads tied to the same pair
+/// of endpoints. With no omissions there is no raw document inspection.
+fn resolve_repair<'a,S,P:FnOnce(RepairSide<'a,S>,RepairSide<'a,S>,&'a str)->Result<RepairPaths,String>,
+    C:FnOnce(&'a S,&'a S,&'a str,&RepairPaths,&[String])->Result<bool,String>>(
+    target:Option<(RepairSide<'a,S>,&'a str)>,candidate:RepairSide<'a,S>,project:P,check:C)
+    -> (out:Result<RepairPaths,RepairFailure<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(candidate.0),
+        forall|s:RepairSide<'a,S>,b:&'a str| target==Some((s,b)) ==>
+            project.requires((s,candidate,b)) && vstd::std_specs::btree::btree_map_inv(s.0),
+        forall|s:RepairSide<'a,S>,b:&'a str,p:RepairPaths| target==Some((s,b)) &&
+            #[trigger] project.ensures((s,candidate,b),Ok(p)) ==> vstd::std_specs::btree::btree_set_inv(&p),
+        forall|s:RepairSide<'a,S>,b:&'a str,p:&RepairPaths,d:&[String]| target==Some((s,b)) ==>
+            check.requires((s.1,candidate.1,b,p,d)),
+    ensures match target {
+        None=>(out matches Ok(paths) && paths@.len()==0),
+        Some((s,b))=>(out matches Err(RepairFailure::Check(e)) && project.ensures((s,candidate,b),Err(e))) ||
+            exists|paths:RepairPaths| #[trigger] project.ensures((s,candidate,b),Ok(paths)) &&
+            if paths@.len()==0 {out==Ok(paths)} else {
+                exists|keys:Seq<&String>,slice:&[String]| #[trigger] repair_list(s.0,candidate.0,keys,slice@) && match out {
+                    Ok(result)=>result==paths && check.ensures((s.1,candidate.1,b,&paths,slice),Ok(true)),
+                    Err(RepairFailure::Declarations(oid,gaps))=>oid==b && gaps==paths &&
+                        check.ensures((s.1,candidate.1,b,&paths,slice),Ok(false)),
+                    Err(RepairFailure::Check(e))=>check.ensures((s.1,candidate.1,b,&paths,slice),Err(e)),
+                }
+            },
+    },
+{
+    let Some((s,b))=target else {return Ok(RepairPaths::new());};
+    let paths=match project(s,candidate,b) {
+        Ok(values)=>values,Err(e)=>return Err(RepairFailure::Check(e)),
+    };
+    if paths.is_empty() {return Ok(paths);}
+    let docs=repair_documents(s.0,candidate.0);
+    match check(s.1,candidate.1,b,&paths,&docs) {
+        Ok(true)=>Ok(paths),
+        Ok(false)=>Err(RepairFailure::Declarations(b,paths)),
+        Err(e)=>Err(RepairFailure::Check(e)),
+    }
 }
 
 /// read_file_rows already rejects duplicate and absent registered paths.
