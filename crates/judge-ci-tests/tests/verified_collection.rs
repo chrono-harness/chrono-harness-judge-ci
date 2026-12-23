@@ -13,6 +13,50 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+fn blocked_rows_bind_both_ordinals_and_causes(a:String,b:String) {
+    let causes=vec![a,b];
+    let rows=policy::inventory_rows(&causes,|n:usize| -> (s:String)
+        requires n > 0,
+        ensures s@ == if n == 1 { "one"@ } else if n == 2 { "two"@ } else { "unexpected"@ },
+        {if n == 1 {"one".to_string()} else if n == 2 {"two".to_string()} else {"unexpected".to_string()}});
+    assert(rows.len() == 3 && rows[0].status == Status::Passed);
+    assert(rows[1].id@ == "one"@ && rows[1].cause@ == a@);
+    assert(rows[2].id@ == "two"@ && rows[2].cause@ == b@);
+    assert(rows[1].status == Status::Blocked && rows[2].status == Status::Blocked);
+    assert(policy::report_failure(rows@));
+    let status=policy::response_status(&rows);
+    assert(status == Status::Failed);
+}
+
+fn outside_rows_survive_the_post_snapshot_check() {
+    let empty:Vec<String> = Vec::new();
+    let mut rows=policy::inventory_rows(&empty,|_:usize|->String {"unused".to_string()});
+    assert(rows.len()==1 && rows[0].id@ == "ci.inventory"@);
+    let names=vec!["test:c","test:a"];
+    policy::append_not_required(&mut rows,&names);
+    assert(rows.len()==3 && rows[0].status==Status::Passed);
+    assert(rows[1].id@ == "test:c"@ && rows[2].id@ == "test:a"@);
+    assert(rows[1].status==Status::NotRequired && rows[2].status==Status::NotRequired);
+    assert(!policy::report_failure(rows@)) by {
+        assert forall|i:int| 0 <= i < rows.len() implies
+            (#[trigger] rows[i]).status != Status::Failed && rows[i].status != Status::Blocked by {
+            assert(i == 0 || i == 1 || i == 2);
+        }
+    }
+    let pass=policy::response_status(&rows);
+    assert(pass==Status::Passed);
+    policy::post_snapshot(&mut rows, Err("changed".to_string()));
+    assert(rows.len()==4 && rows[1].id@ == "test:c"@ && rows[2].id@ == "test:a"@);
+    assert(rows[3].status==Status::Failed && rows[3].cause@ == "changed"@);
+}
+
+fn execution_schema_matches_scope_and_mode() {
+    let (local,a,s)=policy::execution_labels(true,true,false);
+    assert(local && a@ == "initial-inventory"@ && s@ == "chrono-ci-executions/retained-results-v1"@);
+    let (unit,b,t)=policy::execution_labels(false,true,true);
+    assert(!unit && b@ == "delta"@ && t@ == "chrono-ci-executions/v2"@);
+}
+
 fn collection_rejections_keep_the_original_error(error:String) {
     use policy::registration_reply::{collection_selection,collection_result};
     let denied = collection_selection(Ok((7u8,3u8)),

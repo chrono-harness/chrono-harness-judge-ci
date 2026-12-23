@@ -442,6 +442,87 @@ pub fn coverage_result(mut row: CheckResult, required_proof: bool) -> (result: C
     row
 }
 
+/// Replay and the public response must use the same evidence format.
+pub fn execution_labels(initial: bool, retain: bool, scoped: bool)
+    -> (out: (bool, &'static str, &'static str))
+    ensures out.0 == (retain && !scoped),
+        out.1@ == if initial { "initial-inventory"@ } else { "delta"@ },
+        out.2@ == if out.0 { "chrono-ci-executions/retained-results-v1"@ }
+            else { "chrono-ci-executions/v2"@ },
+{
+    let local = reply_validation::retained_global(retain, scoped);
+    let mode = if initial { "initial-inventory" } else { "delta" };
+    let schema = if local { "chrono-ci-executions/retained-results-v1" }
+        else { "chrono-ci-executions/v2" };
+    (local, mode, schema)
+}
+
+/// The inventory has passed. Number blocked obligations from one, in their
+/// original order. The caller formats the supplied ordinal for the wire.
+pub fn inventory_rows<F:Fn(usize)->String>(blocked: &[String], label: F)
+    -> (rows: Vec<CheckResult>)
+    requires forall|n:usize| n > 0 ==> label.requires((n,)),
+    ensures rows.len() == 1 + blocked.len(),
+        rows[0].id@ == "ci.inventory"@ && rows[0].status == Status::Passed &&
+        rows[0].cause@ == "fixed candidate and registered endpoint inventory validated"@ &&
+        rows[0].exit_code.is_none(),
+        forall|j:int| 1 <= j < rows.len() ==> {
+            let r = #[trigger] rows@[j];
+            r.status == Status::Blocked && r.cause@ == blocked@[j-1]@ &&
+            r.exit_code.is_none() && label.ensures((j as usize,), r.id)
+        },
+{
+    let mut rows = vec![CheckResult {
+        id:"ci.inventory".to_string(), status:Status::Passed,
+        cause:"fixed candidate and registered endpoint inventory validated".to_string(), exit_code:None,
+    }];
+    for i in 0..blocked.len()
+        invariant
+            forall|n:usize| n > 0 ==> label.requires((n,)),
+            rows.len() == 1 + i,
+            rows[0].id@ == "ci.inventory"@ && rows[0].status == Status::Passed &&
+            rows[0].cause@ == "fixed candidate and registered endpoint inventory validated"@ &&
+            rows[0].exit_code.is_none(),
+            forall|j:int| 1 <= j < rows.len() ==> {
+                let r = #[trigger] rows@[j];
+                r.status == Status::Blocked && r.cause@ == blocked@[j-1]@ &&
+                r.exit_code.is_none() && label.ensures((j as usize,), r.id)
+            },
+    {
+        let id = label(rows.len());
+        rows.push(CheckResult {id, status:Status::Blocked, cause:blocked[i].clone(), exit_code:None});
+    }
+    rows
+}
+
+/// Keep every execution or replacement row ahead of the global exclusions.
+pub fn append_not_required(rows: &mut Vec<CheckResult>, names: &[&str])
+    ensures final(rows).len() == old(rows).len() + names.len(),
+        final(rows)@.take(old(rows).len() as int) == old(rows)@,
+        forall|j:int| old(rows).len() <= j < final(rows).len() ==> {
+            let r = #[trigger] final(rows)@[j];
+            r.id@ == names@[j-old(rows).len()]@ && r.status == Status::NotRequired &&
+            r.cause@ == "outside explicit DELTA execution closure"@ && r.exit_code.is_none()
+        },
+{
+    assert(rows@.take(old(rows).len() as int) =~= old(rows)@);
+    for i in 0..names.len()
+        invariant rows.len() == old(rows).len() + i,
+            rows@.take(old(rows).len() as int) == old(rows)@,
+            forall|j:int| old(rows).len() <= j < rows.len() ==> {
+                let r = #[trigger] rows@[j];
+                r.id@ == names@[j-old(rows).len()]@ && r.status == Status::NotRequired &&
+                r.cause@ == "outside explicit DELTA execution closure"@ && r.exit_code.is_none()
+            },
+    {
+        rows.push(CheckResult {
+            id:names[i].to_string(), status:Status::NotRequired,
+            cause:"outside explicit DELTA execution closure".to_string(), exit_code:None,
+        });
+        assert(rows@.take(old(rows).len() as int) =~= old(rows)@);
+    }
+}
+
 pub open spec fn report_failure(rows: Seq<CheckResult>) -> bool {
     exists|i: int| 0 <= i < rows.len()
         && ((#[trigger] rows[i]).status == Status::Failed || rows[i].status == Status::Blocked)

@@ -2691,7 +2691,7 @@ fn execute_plan(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 83b1bdd5f14b245496fa0d0e34a7f8e03ccb7eb315266f29dae8e46ce145c09f Load inventory with both checks enabled. Feed evaluation, admitted_plan and execute_and_replay, then append_replacements before post_snapshot and response_status.
+// verus-boundary ef3339efd12f7292c548dcd7513ac766ab2ef33d6086c3890359b3b260f019ad Feed inventory and evaluation into admitted_plan and execute_and_replay. Encode inventory_rows, replacements, global exclusions, post_snapshot and execution_labels with the retained results.
 fn evaluate(
     req: &Request,
     reader: &mut Reader,
@@ -2790,26 +2790,14 @@ fn evaluate(
         .into_iter()
         .flat_map(|p| p.operations.iter().map(|o| o.method.operation.clone()))
         .collect();
-    let mut results = vec![CheckResult {
-        id: "ci.inventory".into(),
-        status: Status::Passed,
-        cause: "fixed candidate and registered endpoint inventory validated".into(),
-        exit_code: None,
-    }];
+    let mut results = verified_collection::inventory_rows(&blocked, |n| format!("ci.blocked.{n}"));
     let mut executed = vec![];
     let mut operation_state = None;
-    let retained_results = project_execution::retained_global(
+    let (retained_results, mode, schema) = verified_collection::execution_labels(
+        req.initial,
         p.global_execution_evidence.is_some(),
         req.scope.is_some(),
     );
-    for reason in &blocked {
-        results.push(CheckResult {
-            id: format!("ci.blocked.{}", results.len()),
-            status: Status::Blocked,
-            cause: reason.clone(),
-            exit_code: None,
-        })
-    }
     if let Some(plan) = &plan {
         let (state, tests) = execute_and_replay(
             plan,
@@ -2841,14 +2829,7 @@ fn evaluate(
         &new.policy.bindings.keys().collect::<Vec<_>>(),
         &global_selected,
     );
-    for t in &not_required {
-        results.push(CheckResult {
-            id: (*t).to_string(),
-            status: Status::NotRequired,
-            cause: "outside explicit DELTA execution closure".into(),
-            exit_code: None,
-        });
-    }
+    verified_collection::append_not_required(&mut results, &not_required);
     let checked = tracing::info_span!("ci.phase", phase = "post_snapshot").in_scope(|| {
         tracing::info!(
             event_id = "ci.phase_started",
@@ -2862,7 +2843,7 @@ fn evaluate(
         request_id: req.request_id.clone(),
         status: verified_collection::response_status(&results),
         results,
-        evidence: object!({"scope":config.schema,"mode":if req.initial{"initial-inventory"}else{"delta"},"base":req.base,"candidate":req.candidate,"previous_enforcement":previous,"changed_paths":paths,"selection_explanation":selection_explanation,"selected":selected,"operations":operations,"plan":plan,"conversion":conversion,"removed":removed,"retirement_context":retirement_context,"execution_evidence_schema":"chrono-ci-executions/v2","executed":executed,"not_required":not_required,"blocked":blocked,"input_closure":"incomplete: ambient toolchain, SDK, environment and external inputs are not fully enumerated","parity":"unestablished"}),
+        evidence: object!({"scope":config.schema,"mode":mode,"base":req.base,"candidate":req.candidate,"previous_enforcement":previous,"changed_paths":paths,"selection_explanation":selection_explanation,"selected":selected,"operations":operations,"plan":plan,"conversion":conversion,"removed":removed,"retirement_context":retirement_context,"execution_evidence_schema":schema,"executed":executed,"not_required":not_required,"blocked":blocked,"input_closure":"incomplete: ambient toolchain, SDK, environment and external inputs are not fully enumerated","parity":"unestablished"}),
     };
     units::decorate(
         req,
@@ -2872,10 +2853,6 @@ fn evaluate(
         units::required,
     )?;
     response.evidence["operation_state"] = object!(operation_state);
-    if retained_results {
-        response.evidence["execution_evidence_schema"] =
-            object!("chrono-ci-executions/retained-results-v1");
-    }
     Ok(response)
 }
 
