@@ -1514,7 +1514,7 @@ pub fn full_collection_requirements_with_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3878bd85ada55cb475e530ea0b1a41566aeb19f00f605aef42c9240aa99399ba Give session_outcomes the reader before decoding coordinates. Validate the bound runner and selection and send both results to closed_observation.
+// verus-boundary d97f003561583d222456783df9973d39456e7630504d9f85b068e0bd2d631d91 Give session_outcomes the reader. Pass the declared path and its native parent to registered_runner, then bind the executable and validate the request before selecting and closing.
 fn full_collection_at(
     root: &Path,
     profile: &str,
@@ -1540,16 +1540,13 @@ fn full_collection_at(
         let cfg = header["config"].take();
         let declared = cfg["runner"]["path"]
             .as_str()
-            .ok_or("registered runner path")?;
-        relative_path(declared)?;
-        if let Some(parent) = Path::new(declared)
-            .parent()
-            .and_then(Path::to_str)
-            .filter(|s| !s.is_empty())
-        {
-            crate::files::no_symlink_parents(root, parent)?;
-        }
-        let runner = fs::canonicalize(root.join(declared)).map_err(|e| e.to_string())?;
+            .map(|name| (name, Path::new(name).parent().and_then(Path::to_str)));
+        let runner = full_registration::registered_runner(
+            declared,
+            relative_path,
+            |dir| crate::files::no_symlink_parents(root, dir).map(|_| ()),
+            |name| fs::canonicalize(root.join(name)).map_err(|e| e.to_string()),
+        )?;
         let bound = full_registration::collection_runner_binding(
             runner == Path::new(&req.runner.path),
             &req.runner.sha256,

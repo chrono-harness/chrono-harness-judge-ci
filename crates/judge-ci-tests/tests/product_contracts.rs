@@ -2836,6 +2836,12 @@ mod publication {
     #[test]
     fn collection_checks_runner_before_validation_and_always_closes_git() {
         let f = Fixture::new("coordinate-close");
+        let alias = f.root.join("linked-parent");
+        std::os::unix::fs::symlink(".chrono-harness/bin", &alias).unwrap();
+        let parent_error = format!("symlink path is not allowed: {}", alias.display());
+        let unresolved = f.root.join("missing-runner");
+        let missing_error = fs::canonicalize(&unresolved).unwrap_err().to_string();
+
         let scope = json!({"kind":"collect","manifest":MANIFEST});
         let mut observed = Vec::new();
         let mut expected = Vec::new();
@@ -2850,6 +2856,8 @@ mod publication {
             let mismatch = "E_EXECUTABLE_BINDING: registered collection runner differs";
             for (fault, reason) in [
                 ("runner-missing", "registered runner path"),
+                ("runner-linked-parent", parent_error.as_str()),
+                ("runner-unresolved", missing_error.as_str()),
                 ("runner-relative", "invalid relative path: \"../runner\""),
                 ("runner-moved", mismatch),
                 ("runner-changed", mismatch),

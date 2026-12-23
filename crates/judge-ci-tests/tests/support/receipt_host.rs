@@ -630,6 +630,12 @@ fn session(
                     "runner":{"path":runner,"sha256":sha}}});
                 match fault.as_str() {
                     Some("runner-missing") => header["config"]["runner"] = Value::Null,
+                    Some("runner-linked-parent") => {
+                        header["config"]["runner"]["path"] = json!("linked-parent/chrono-harness")
+                    }
+                    Some("runner-unresolved") => {
+                        header["config"]["runner"]["path"] = json!("missing-runner")
+                    }
                     Some("runner-relative") => {
                         header["config"]["runner"]["path"] = json!("../runner")
                     }
@@ -769,7 +775,7 @@ fn session(
             f["after_clean"].clone()
         }
         "observation" => f["facts"].clone(),
-        "validate-request" if fault == "runner-refused" => {
+        "validate-request" if fault == "runner-refused" || fault == "runner-linked-parent" => {
             assert_eq!(q["request"]["request_id"], "full");
             assert_eq!(q["request"]["base"]["commit"], *base);
             assert_eq!(q["request"]["candidate"]["commit"], *head);
