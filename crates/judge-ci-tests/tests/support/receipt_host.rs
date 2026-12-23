@@ -1125,6 +1125,7 @@ fn observe(f: &Value, op: &str, q: &Value) -> Value {
             json!({"previous":f["base"],"candidate":f["head"],"git_facts":f["transition_facts"],"result":{"Ok":result}})
         }
         "source-plan-v1" => {
+            assert_eq!(q["methods"], f["methods"]);
             if let Some(expected) = f.get("expected_affected") {
                 assert_eq!(&q["affected"], expected);
             }

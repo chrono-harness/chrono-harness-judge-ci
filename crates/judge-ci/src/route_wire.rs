@@ -10,12 +10,53 @@ use std::{
     path::PathBuf,
 };
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct OutputContract {
+verus! {
+#[cfg_attr(not(verus_keep_ghost),derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost),serde(deny_unknown_fields))]
+pub struct OutputContract {
     version: String,
     commit: String,
+}
+
+#[cfg(verus_keep_ghost)]
+impl DeepView for OutputContract {
+    type V=(Seq<char>,Seq<char>);
+    closed spec fn deep_view(&self)->Self::V {
+        (self.version@,self.commit@)
+    }
+}
+
+pub(crate) fn contract_copy(source:&Option<OutputContract>)->(out:Option<OutputContract>)
+    ensures out.deep_view()==source.deep_view(),
+{
+    match source {
+        None=>None,
+        Some(c)=>Some(OutputContract {version:c.version.clone(),commit:c.commit.clone()}),
+    }
+}
+
+/// The installed registration and routes commands validate these public declarations.
+#[cfg_attr(not(verus_keep_ghost),derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize))]
+#[cfg_attr(not(verus_keep_ghost),serde(deny_unknown_fields))]
+pub struct Method {
+    pub owner: String,
+    pub operation: String,
+    pub tool: String,
+    pub argv: Vec<String>,
+    #[cfg_attr(not(verus_keep_ghost),serde(default, skip_serializing_if = "Option::is_none"))]
+    pub output_contract: Option<OutputContract>,
+}
+
+#[cfg(verus_keep_ghost)]
+pub type MethodView=(Seq<char>,Seq<char>,Seq<char>,Seq<Seq<char>>,Option<(Seq<char>,Seq<char>)>);
+
+#[cfg(verus_keep_ghost)]
+impl DeepView for Method {
+    type V=MethodView;
+    open spec fn deep_view(&self)->MethodView {
+        (self.owner@,self.operation@,self.tool@,self.argv.deep_view(),self.output_contract.deep_view())
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -130,19 +171,6 @@ pub struct Tool {
     pub sha256: String,
     #[serde(serialize_with = "crate::route_wire::timeout_wire::observation")]
     pub version: ProcessResult,
-}
-
-#[cfg(not(verus_keep_ghost))]
-/// The installed registration and routes commands validate these public declarations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Method {
-    pub owner: String,
-    pub operation: String,
-    pub tool: String,
-    pub argv: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_contract: Option<OutputContract>,
 }
 
 verus! {

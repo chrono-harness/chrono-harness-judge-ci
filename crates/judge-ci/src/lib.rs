@@ -477,16 +477,7 @@ pub(crate) struct TestBinding {
 }
 }
 
-#[cfg(not(verus_keep_ghost))]
-type Operations = BTreeMap<
-    String,
-    (
-        String,
-        String,
-        Vec<String>,
-        Option<route_wire::OutputContract>,
-    ),
->;
+type Operations = std::collections::BTreeMap<String, RoutingAction>;
 
 type TestBindings = std::collections::BTreeMap<String, Vec<TestBinding>>;
 
@@ -2333,7 +2324,7 @@ fn registration_inputs(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary afaf1caf267c380ba75d7cf77e00ed7d59520cc81f95123a4a59c5c19886be5c Read Git snapshots and supply the observed repairs and callbacks to inventory_impact. Supply changed to adoption_paths and pass the resulting paths to consumption. Bind the registered endpoint for registration and source planning.
+// verus-boundary 448c627fa8ef93cf3f6d509080ab3495943b5083452bad4c86071b17023883ea Supply snapshot and repair observations to inventory_impact and changed to adoption_paths. Pass paths to consumption, then route all admitted actions with their owner nodes via routing_methods to ordering and source queries.
 fn inventory_profile<I: Write, O: Read, C>(
     req: &Request,
     commands: &ScopedCommands<'_, I, O, C>,
@@ -2505,22 +2496,7 @@ fn inventory_profile<I: Write, O: Read, C>(
         },
     )?;
     let blocked = blocked_plans(&selected.iter().collect::<Vec<_>>(), &new.plans);
-    let methods: BTreeMap<_, _> = new
-        .operations
-        .iter()
-        .map(|(id, (owner, tool, argv, output_contract))| {
-            (
-                id.clone(),
-                vec![route_wire::Method {
-                    owner: new.owner_nodes[owner].clone(),
-                    operation: id.clone(),
-                    tool: tool.clone(),
-                    argv: argv.clone(),
-                    output_contract: output_contract.clone(),
-                }],
-            )
-        })
-        .collect();
+    let methods = routing_methods(&new.operations, &new.owner_nodes);
     let global_selected = selected.clone();
     verified_collection::validate_source_plan(
         &blocked,
@@ -2907,6 +2883,69 @@ pub fn owner_namespace(v2:bool, collection:&str) -> (prefix:&'static str)
 type OperationList = RepairTable<Vec<String>>;
 type SnapshotPlans = RepairTable<route_wire::Plan>;
 type Identities = RepairTable<String>;
+
+pub(crate) type RoutingAction=(String,String,Vec<String>,Option<route_wire::OutputContract>);
+type MethodTable=RepairTable<Vec<route_wire::Method>>;
+
+/// Only registered owners contribute routes. The same complete method
+/// table is sent to ordering and source validation, including unused actions.
+pub(crate) open spec fn method_rows(rows:Seq<(&String,&RoutingAction)>,owners:Map<Seq<char>,Seq<char>>)
+    -> Map<Seq<char>,Seq<route_wire::MethodView>>
+    decreases rows.len(),
+{
+    if rows.len()==0 {Map::empty()} else {
+        let (id,action)=rows.last();
+        let m=(owners[action.0@],id@,action.1@,action.2.deep_view(),action.3.deep_view());
+        method_rows(rows.drop_last(),owners).insert(id@,seq![m])
+    }
+}
+
+/// read_operations creates the owner node before admitting its actions.
+fn routing_methods(operations:&Operations,owners:&Identities)->(out:MethodTable)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(operations),vstd::std_specs::btree::btree_map_inv(owners),
+        forall|row:(String,RoutingAction)| #[trigger] operations@.kv_pairs().contains(row)
+            ==> owners.deep_view().contains_key(row.1.0@),
+    ensures vstd::std_specs::btree::btree_map_inv(&out),
+        exists|rows:Seq<(&String,&RoutingAction)>| rows.len()==operations.len() &&
+            rows.unref().to_set()==operations@.kv_pairs() &&
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&RoutingAction)| *p.0)) &&
+            out.deep_view()==method_rows(rows,owners.deep_view()),
+{
+    let mut out=MethodTable::new();
+    proof { vstd::std_specs::btree::lemma_btree_map_deepview_dom(out); }
+    assert(out.deep_view() =~= Map::empty());
+    let mut iter=operations.iter();
+    let ghost rows=iter.remaining();
+    for i in 0..operations.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(&out),vstd::std_specs::btree::btree_map_inv(owners),
+            forall|row:(String,RoutingAction)| #[trigger] operations@.kv_pairs().contains(row)
+                ==> owners.deep_view().contains_key(row.1.0@),
+            rows.len()==operations.len(),rows.unref().to_set()==operations@.kv_pairs(),
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&RoutingAction)| *p.0)),
+            iter.remaining()==rows.skip(i as int),out.deep_view()==method_rows(rows.take(i as int),owners.deep_view()),
+    {
+        let (id,action)=iter.next().unwrap();
+        assert(rows.unref()[i as int]==(*id,*action));
+        assert(operations@.kv_pairs().contains((*id,*action)));
+        let owner=owners.get(&action.0).unwrap();
+        let method=route_wire::Method {
+            owner:owner.clone(),operation:id.clone(),tool:action.1.clone(),
+            argv:action.2.clone(),output_contract:route_wire::contract_copy(&action.3),
+        };
+        let row=vec![method];
+        assert(owner@==owners.deep_view()[action.0@]);
+        assert(row.deep_view() =~= seq![(owner@,id@,action.1@,action.2.deep_view(),action.3.deep_view())]);
+        out.insert(id.clone(),row);
+        assert(rows.take(i+1).last()==rows[i as int]);
+        assert(rows.take(i+1).drop_last() =~= rows.take(i as int));
+        assert(iter.remaining() =~= rows.skip(i+1));
+    }
+    assert(rows.take(rows.len() as int) =~= rows);
+    assert(out.deep_view()==method_rows(rows,owners.deep_view()));
+    out
+}
 
 pub(crate) open spec fn bound_ops(rows:Seq<(&String,&route_wire::Plan)>)
     -> Map<Seq<char>,Seq<Seq<char>>>
