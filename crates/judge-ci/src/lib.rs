@@ -355,7 +355,7 @@ pub fn check_tree_alias(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2a55d27288df4825cdab51e78741fd34e024b492a14f46ff677b1f1f27f3a73d Project native fields into profile_version, profile_environment, facts_path, verify_in_order, operation_bounds and units::validate.
+// verus-boundary 9cae5e6ca6ab09d471117d73bb07a933cb24eb9193a3eb31f0d39f0c053b15c0 Decode the profile. Supply environment keys, paths, programs and the adoption base to inherited_allowed, check_facts, artifact_end, verify_in_order and profile_limits before unit admission.
 fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     units::reference_publication(root, c)?;
     let needs_facts = profile_version(&c.schema, c.policy.get("facts_config").is_some())?;
@@ -363,29 +363,16 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
     profile_environment(
         p.registration_config.is_some(),
         p.inherit_environment.len(),
-        || {
-            p.inherit_environment.iter().all(|key| {
-                inherited_key_allowed(
-                    key.as_bytes(),
-                    key == "CHRONO_PROCESS_FDS",
-                    p.environment.contains_key(key),
-                )
-            })
-        },
+        || inherited_allowed(&p.inherit_environment, &p.environment),
     )?;
-    if let Some(path) = facts_path(needs_facts, p.facts_config.as_deref())? {
-        relative_path(path)?;
-        if !artifact_matches(b".chrono-harness/", path.as_bytes(), true) {
-            return Err("facts_config must reside in .chrono-harness/".into());
-        }
-    }
+    check_facts(needs_facts, p.facts_config.as_deref(), relative_path)?;
     relative_path(&p.filemap)?;
     relative_path(&p.projects)?;
     let artifacts = &p.artifacts;
     require_artifacts(artifacts.len())?;
     collect::verify_in_order(artifacts.len(), |i| {
         let a = &artifacts[i];
-        relative_path(a.strip_suffix('/').unwrap_or(a)).err()
+        relative_path(&a[..artifact_end(a.as_bytes())]).err()
     })
     .map_err(|(_, e)| e)?;
     let report = report_directory(p.in_artifact_directory(&c.report_path));
@@ -395,20 +382,25 @@ fn policy(root: &Path, c: &CheckConfig) -> Result<Policy, String> {
         })
         .map_err(|(_, e)| e)
     })?;
-    if p.registration_config.is_none() {
-        for (k, v) in &p.tools {
-            id(k)?;
-            if v.is_empty() {
-                return Err("empty tool program".into());
-            }
-        }
-    }
-    if let Some(b) = &p.adoption_base {
-        full_oid(b)?
-    }
-    if !operation_bounds(p.operation_timeout_seconds, p.operation_output_limit_bytes) {
-        return Err("invalid operation bounds".into());
-    }
+    profile_limits(
+        p.registration_config.is_some(),
+        || {
+            fold_rows(
+                &table_rows(&p.tools),
+                (),
+                (),
+                &|(), (), &(key, program)| match program_issue(key, program) {
+                    Some(ProgramIssue::Id) => Err(format!("invalid ID {key:?}")),
+                    Some(ProgramIssue::Empty) => Err("empty tool program".into()),
+                    None => Ok(()),
+                },
+            )
+        },
+        p.adoption_base.as_deref(),
+        full_oid,
+        p.operation_timeout_seconds,
+        p.operation_output_limit_bytes,
+    )?;
     units::validate(c, &p)?;
     Ok(p)
 }
@@ -419,43 +411,51 @@ struct EndpointTools {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7b77ff98b248cd40d18d3afdd5491ee5e9854df43742c19cc7f02a3c86b9107e Load the endpoint registration or project local programs and use first_declaration for every registered tool.
+// verus-boundary a57d73c37f14c5a80604ca5a223df1a7580cba7aa2102d46831148ee4d3a4b6a Bind tool_source to the Reader and effective JSON document. Supply registered_tool and local_tool with each fold_rows entry and render their output.
 fn endpoint_tools(
     reader: &Connected<impl Write, impl Read, impl Sized>,
     root: &Path,
     oid: &str,
     p: &Policy,
 ) -> Result<EndpointTools, String> {
-    let registration = p
-        .registration_config
-        .as_ref()
-        .map(|config| reader.registry_snapshot(root, oid, config))
-        .transpose()?;
-    let tools = if let Some(snapshot) = &registration {
-        let config = snapshot
-            .values
-            .get(&snapshot.effective_path)
-            .ok_or("missing effective registration config")?;
-        let mut tools = BTreeMap::new();
-        for tool in array(config, "tools")? {
-            let name = text(tool, "id")?;
-            id(name)?;
-            if !first_declaration(&mut tools, name.to_owned(), tool.clone()) {
-                return Err(format!("duplicate registered tool {name}"));
-            }
-        }
-        tools
-    } else {
-        p.tools
-            .iter()
-            .map(|(id, program)| {
-                (
-                    id.clone(),
-                    object!({"id":id,"program":program,"version_argv":["--version"]}),
-                )
+    let (registration, tools) = tool_source(
+        p.registration_config.as_ref(),
+        |config| reader.registry_snapshot(root, oid, config),
+        |snapshot| {
+            let config = snapshot
+                .values
+                .get(&snapshot.effective_path)
+                .ok_or("missing effective registration config")?;
+            fold_rows(
+                array(config, "tools")?,
+                BTreeMap::new(),
+                (),
+                &|mut tools, (), tool| {
+                    let name = text(tool, "id")?;
+                    registered_tool(&mut tools, name, || tool.clone()).map_err(
+                        |issue| match issue {
+                            ToolError::Id => format!("invalid ID {name:?}"),
+                            ToolError::Duplicate => format!("duplicate registered tool {name}"),
+                        },
+                    )?;
+                    Ok(tools)
+                },
+            )
+        },
+        || {
+            let programs = table_rows(&p.tools);
+            fold_rows(&programs, BTreeMap::new(), (), &|mut tools, (), row| {
+                let (key, program) = *row;
+                local_tool(
+                    &mut tools,
+                    key,
+                    program,
+                    |id, path, flag| object!({"id":id,"program":path,"version_argv":[flag]}),
+                );
+                Ok(tools)
             })
-            .collect()
-    };
+        },
+    )?;
     Ok(EndpointTools {
         registration,
         tools,
@@ -595,7 +595,7 @@ fn read_file_rows(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e429b4d08dedc9ea1d0885645405457a6735ff12c22bf8f9db7d22fc41c8cb4e Decode registry and action fields. Supply the owner set and project table to declare_project, and compiler observations and bindings to the action checks.
+// verus-boundary 7eee13af5c4c48b6854f92d09ef6e47268c9efebe441a396418921df2023c51d Supply JSON fields to registry_node and operation_groups, bind compiler validation to admit_action and feed the resulting operation table to check_binding. Render diagnostics.
 fn read_operations(
     root: &Path,
     runner: &dyn Fn(&Path, &str, &Value) -> Result<(), String>,
@@ -614,9 +614,6 @@ fn read_operations(
     ),
     String,
 > {
-    let mut projects = BTreeMap::new();
-    let mut owner_nodes = BTreeMap::new();
-    let mut ops = BTreeMap::new();
     let mut nodes = BTreeSet::new();
     if let Some(snapshot) = registration {
         nodes.extend(scheduling_git::registered_check_nodes(snapshot)?);
@@ -624,34 +621,43 @@ fn read_operations(
             .values
             .get(&snapshot.effective_path)
             .ok_or("missing effective registration config")?;
-        for tool in config["tools"].as_array().ok_or("tools missing")? {
-            nodes.insert(format!("tool:{}", text(tool, "id")?));
-        }
-        for input in config["environment"]["inputs"]
-            .as_array()
-            .ok_or("inputs missing")?
-        {
-            nodes.insert(format!("input:{}", text(input, "id")?));
-        }
-        for key in config["environment"]["inherit"]
-            .as_array()
-            .ok_or("inherit missing")?
-            .iter()
-            .filter_map(Value::as_str)
-            .chain(
-                config["environment"]["values"]
-                    .as_object()
-                    .ok_or("values missing")?
-                    .keys()
-                    .map(String::as_str),
-            )
-        {
-            nodes.insert(format!("environment:{key}"));
-        }
+        let add_id = |mut nodes, field, row: &Value| {
+            registry_node(&mut nodes, field, Some(text(row, "id")?));
+            Ok(nodes)
+        };
+        nodes = fold_rows(
+            config["tools"].as_array().ok_or("tools missing")?,
+            nodes,
+            RegistryField::Tool,
+            &add_id,
+        )?;
+        let env = &config["environment"];
+        nodes = fold_rows(
+            env["inputs"].as_array().ok_or("inputs missing")?,
+            nodes,
+            RegistryField::Input,
+            &add_id,
+        )?;
+        let inherited = env["inherit"].as_array().ok_or("inherit missing")?;
+        let literals = env["values"].as_object().ok_or("values missing")?;
+        nodes = fold_rows(inherited, nodes, (), &|mut nodes, (), key| {
+            registry_node(&mut nodes, RegistryField::Environment, key.as_str());
+            Ok(nodes)
+        })?;
+        nodes = fold_rows(
+            &literals.keys().collect::<Vec<_>>(),
+            nodes,
+            (),
+            &|mut nodes, (), key| {
+                registry_node(&mut nodes, RegistryField::Environment, Some(key));
+                Ok(nodes)
+            },
+        )?;
     }
-
-    for collection in ["projects", "scripts"] {
-        for entry in array(pr, collection)? {
+    let (projects, owner_nodes, ops, mut nodes) = operation_groups(
+        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new(), nodes),
+        |collection| array(pr, collection).map(Vec::as_slice),
+        |(mut projects, mut owner_nodes, ops, mut nodes), collection, entry| {
             let name = text(entry, "id")?;
             id(name)?;
             let prefix = declare_project(
@@ -666,74 +672,60 @@ fn read_operations(
                 ProjectIssue::Owner => format!("undeclared owner {name}"),
                 ProjectIssue::Duplicate => format!("duplicate project/script {name}"),
             })?;
-            owner_nodes.insert(name.to_owned(), format!("{prefix}:{name}"));
-            nodes.insert(format!("script:{name}"));
-            nodes.insert(format!("project:{name}"));
-            for a in entry
+            project_nodes(&mut owner_nodes, &mut nodes, prefix, name);
+            let actions = entry
                 .get("actions")
                 .and_then(Value::as_object)
                 .ok_or("actions object required")?
                 .values()
-            {
+                .collect::<Vec<_>>();
+            let ops = fold_rows(&actions, ops, (), &|mut ops, (), &row| {
                 let action: route_wire::RegisteredAction =
-                    serde_json::from_value(a.clone()).map_err(|e| e.to_string())?;
-                if let Some(contract) = &action.output_contract {
-                    runner(
-                        root,
-                        "compiler-output-v1",
-                        &object!({"operation":"validate-contract","contract":contract}),
-                    )?;
-                }
-                let operation = action.operation.as_str();
-                id(operation)?;
-                let tool = action.tool.as_str();
-                let argv = action.argv;
-                match verified_collection::action_issue(
-                    registration.is_some(),
-                    tools.contains_key(tool),
-                    p.tools.contains_key(tool),
-                    &argv,
-                ) {
-                    Some(verified_collection::ActionIssue::Tool) => {
-                        return Err(format!("unknown tool {tool}"));
-                    }
-                    Some(verified_collection::ActionIssue::Argument) => {
-                        return Err(format!("invalid action {operation}"));
-                    }
-                    None => {}
-                }
-                if !first_declaration(
+                    serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
+                let operation = &action.operation;
+                let tool = &action.tool;
+                admit_action(
                     &mut ops,
-                    operation.to_string(),
-                    (
-                        name.to_string(),
-                        tool.to_string(),
-                        argv,
-                        action.output_contract,
-                    ),
-                ) {
-                    return Err(format!("duplicate operation {operation}"));
-                }
-            }
-        }
-    }
-    nodes.extend(execute.keys().cloned());
-    for (test, binding) in &p.bindings {
-        if !test_binding(
-            test.starts_with("test:"),
-            nodes.contains(test),
-            binding.len(),
-        ) {
-            return Err(format!("invalid check binding {test}"));
-        }
-        let mut seen = BTreeSet::new();
-        for op in binding {
-            if !bound_operation(ops.contains_key(op), seen.insert(op)) {
-                return Err(format!("invalid bound operation {op}"));
-            }
-        }
-    }
-
+                    name,
+                    operation,
+                    tool,
+                    action.argv,
+                    action.output_contract,
+                    registration.is_some(),
+                    tools,
+                    &p.tools,
+                    |contract| {
+                        runner(
+                            root,
+                            "compiler-output-v1",
+                            &object!({"operation":"validate-contract","contract":contract}),
+                        )
+                    },
+                )
+                .map_err(|reason| match reason {
+                    ActionError::Contract(e) => e,
+                    ActionError::Id => format!("invalid ID {operation:?}"),
+                    ActionError::Tool => format!("unknown tool {tool}"),
+                    ActionError::Argument => format!("invalid action {operation}"),
+                    ActionError::Duplicate => format!("duplicate operation {operation}"),
+                })?;
+                Ok(ops)
+            })?;
+            Ok((projects, owner_nodes, ops, nodes))
+        },
+    )?;
+    include_nodes(&mut nodes, &repair_keys(execute));
+    fold_rows(
+        &table_rows(&p.bindings),
+        (),
+        (),
+        &|(), (), &(test, binding)| {
+            check_binding(test, binding, &nodes, &ops).map_err(|reason| match reason {
+                BindingError::Test => format!("invalid check binding {test}"),
+                BindingError::Operation(op) => format!("invalid bound operation {op}"),
+            })
+        },
+    )?;
     Ok((projects, owner_nodes, ops, nodes))
 }
 
@@ -2855,10 +2847,14 @@ use super::git_terminal::regular_blob_mode;
 use super::unit_admission::verify_in_order;
 #[cfg(verus_keep_ghost)]
 pub use super::verified_text::{artifact_match, artifact_matches};
+#[cfg(verus_keep_ghost)]
+use super::{ActionIssue, action_issue, authoritative_tool_present, contains_nul};
 #[cfg(not(verus_keep_ghost))]
 use crate::collect::verify_in_order;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::verified_collection::verified_text::artifact_matches;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_collection::{ActionIssue, action_issue};
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::std_specs::iter::IteratorSpec;
@@ -5086,6 +5082,346 @@ pub fn selection_format(value:Option<Option<&str>>) -> (out:Result<(), &'static 
     }
 }
 
+spec fn inherited_admissible(key:&String,literals:&RepairTable<String>)->bool {
+    exists|s:&str| s@==key@ && s.spec_bytes().len()>0 && key@!="CHRONO_PROCESS_FDS"@
+        && !plan_exists(literals,key)
+        && forall|j:int| 0<=j<s.spec_bytes().len() ==> s.spec_bytes()[j]!=0 && s.spec_bytes()[j]!=61
+}
+
+fn inherited_allowed(keys:&Tools,literals:&RepairTable<String>)->(ok:bool)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(keys),vstd::std_specs::btree::btree_map_inv(literals),
+    ensures ok == (forall|key:String| #[trigger] keys@.contains(key) ==> inherited_admissible(&key,literals)),
+{
+    let mut iter=keys.iter();
+    let ghost all=iter.remaining();
+    let mut i=0;
+    while i<keys.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            vstd::std_specs::btree::btree_map_inv(literals),
+            all.unref().to_set()==keys@,i<=all.len()==keys.len(),iter.remaining()==all.skip(i as int),
+            forall|j:int| 0<=j<i ==> inherited_admissible(all[j],literals),
+        decreases keys.len()-i,
+    {
+        let key=iter.next().unwrap();
+        let s=key.as_str();
+        if !inherited_key_allowed(s.as_bytes(),s=="CHRONO_PROCESS_FDS",literals.contains_key(key)) {
+            assert(all.unref()[i as int]==*key);
+            assert(keys@.contains(*key));
+            assert forall|t:&str| t@==key@ implies t.spec_bytes()==s.spec_bytes() by {}
+            return false;
+        }
+        assert(inherited_admissible(all[i as int],literals));
+        i+=1;
+        assert(iter.remaining() =~= all.skip(i as int));
+    }
+    assert forall|key:String| #[trigger] keys@.contains(key) implies inherited_admissible(&key,literals) by {
+        let j=choose|j:int| 0<=j<all.len() && all.unref()[j]==key;
+        assert(*all[j]==key);
+    }
+    true
+}
+
+fn check_facts<'a,F:FnOnce(&'a str)->Result<(),String>>(needed:bool,path:Option<&'a str>,relative:F)
+    ->(out:Result<(),String>)
+    requires forall|s:&'a str| path==Some(s) ==> relative.requires((s,)),
+    ensures if !needed {out==Ok(())} else {match path {
+        None=>out matches Err(e) && e@=="v2 requires facts_config"@,
+        Some(s)=>(out matches Err(e) && relative.ensures((s,),Err(e))) ||
+            ((exists|v:()| relative.ensures((s,),Ok(v))) &&
+                if artifact_match(b".chrono-harness/"@,s.spec_bytes(),true) {out==Ok(())}
+                else {out matches Err(e) && e@=="facts_config must reside in .chrono-harness/"@}),
+    }},
+{
+    let s=match facts_path(needed,path) {
+        Err(e)=>return Err(e.to_string()),Ok(None)=>return Ok(()),Ok(Some(s))=>s,
+    };
+    let _checked=relative(s)?;
+    assert(relative.ensures((s,),Ok(_checked)));
+    if !artifact_matches(b".chrono-harness/",s.as_bytes(),true) {
+        return Err("facts_config must reside in .chrono-harness/".to_string());
+    }
+    Ok(())
+}
+
+/// The profile, fallback projection and check bindings all use key order.
+fn table_rows<T>(table:&RepairTable<T>)->(out:Vec<(&String,&T)>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::std_specs::btree::btree_map_inv(table),
+    ensures out.len()==table.len(),out@.unref().to_set()==table@.kv_pairs(),
+        vstd::std_specs::btree::increasing_seq(out@.map_values(|p:(&String,&T)| *p.0)),
+{
+    let mut iter=table.iter();
+    let ghost rows=iter.remaining();
+    let mut out=Vec::with_capacity(table.len());
+    while out.len()<table.len()
+        invariant out.len()<=rows.len()==table.len(),rows.unref().to_set()==table@.kv_pairs(),
+            vstd::std_specs::btree::increasing_seq(rows.map_values(|p:(&String,&T)| *p.0)),
+            out@==rows.take(out.len() as int),iter.remaining()==rows.skip(out.len() as int),
+        decreases table.len()-out.len(),
+    {
+        out.push(iter.next().unwrap());
+        assert(out@ =~= rows.take(out.len() as int));
+        assert(iter.remaining() =~= rows.skip(out.len() as int));
+    }
+    assert(out@ =~= rows);
+    out
+}
+
+spec fn legal_name(name:&str)->bool {
+    name.spec_bytes().len()>0 && forall|j:int| 0<=j<name.spec_bytes().len() ==> id_char(#[trigger] name.spec_bytes()[j])
+}
+
+enum ProgramIssue { Id, Empty }
+
+fn program_issue(name:&str,program:&str)->(issue:Option<ProgramIssue>)
+    ensures issue==if !legal_name(name) {Some(ProgramIssue::Id)}
+        else if program.spec_bytes().len()==0 {Some(ProgramIssue::Empty)} else {None},
+{
+    if !valid_id(name.as_bytes()) {return Some(ProgramIssue::Id);}
+    if program.as_bytes().len()==0 {return Some(ProgramIssue::Empty);}
+    None
+}
+
+fn profile_limits<'a,L:FnOnce()->Result<(),String>,A:FnOnce(&'a str)->Result<(),String>>(
+    registered:bool,local:L,base:Option<&'a str>,adoption:A,timeout:u64,output:usize)->(out:Result<(),String>)
+    requires !registered ==> local.requires(()),
+        forall|s:&'a str| base==Some(s) ==> adoption.requires((s,)),
+    ensures (!registered && (out matches Err(e) && local.ensures((),Err(e)))) ||
+        ((registered || exists|v:()| local.ensures((),Ok(v))) &&
+            ((out matches Err(e) && (base matches Some(s) && adoption.ensures((s,),Err(e)))) ||
+            ((base.is_none() || exists|s:&'a str,v:()| base==Some(s) && adoption.ensures((s,),Ok(v))) &&
+                if timeout>0 && 0<output<=67108864 {out==Ok(())}
+                else {out matches Err(e) && e@=="invalid operation bounds"@}))),
+{
+    if !registered {
+        let _valid=local()?;
+        assert(local.ensures((),Ok(_valid)));
+    }
+    if let Some(s)=base {
+        let _admitted=adoption(s)?;
+        assert(adoption.ensures((s,),Ok(_admitted)));
+    }
+    if !operation_bounds(timeout,output) {return Err("invalid operation bounds".to_string());}
+    Ok(())
+}
+
+/// A selected registration owns the entire endpoint. No error is a fallback.
+fn tool_source<'a,S,T,R:FnOnce(&'a String)->Result<S,String>,D:FnOnce(&S)->Result<T,String>,L:FnOnce()->Result<T,String>>(
+    config:Option<&'a String>,read:R,registered:D,local:L)->(out:Result<(Option<S>,T),String>)
+    requires forall|path:&'a String| config==Some(path) ==> read.requires((path,)),
+        forall|s:&S| registered.requires((s,)),config.is_none() ==> local.requires(()),
+    ensures match config {
+        None=>match out {Ok((None,t))=>local.ensures((),Ok(t)),Err(e)=>local.ensures((),Err(e)),_=>false},
+        Some(path)=>match out {
+            Ok((Some(s),t))=>read.ensures((path,),Ok(s)) && registered.ensures((&s,),Ok(t)),
+            Ok((None,_))=>false,
+            Err(e)=>read.ensures((path,),Err(e)) ||
+                exists|s:S| read.ensures((path,),Ok(s)) && registered.ensures((&s,),Err(e)),
+        },
+    },
+{
+    if let Some(path)=config {
+        let snapshot=read(path)?;
+        let tools=registered(&snapshot)?;
+        Ok((Some(snapshot),tools))
+    } else { Ok((None,local()?)) }
+}
+
+enum ToolError {Id,Duplicate}
+
+fn registered_tool<T,F:FnOnce()->T>(tools:&mut RepairTable<T>,name:&str,copy:F)
+    ->(out:Result<(),ToolError>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(tools)),copy.requires(()),
+    ensures vstd::std_specs::btree::btree_map_inv(final(tools)),
+        if !legal_name(name) {out==Err(ToolError::Id)}
+        else if exists|k:String| #[trigger] old(tools)@.contains_key(k) && k@==name@ {
+            out==Err(ToolError::Duplicate)
+        } else {out==Ok(()) && exists|k:String,v:T| k@==name@ && copy.ensures((),v)
+            && final(tools)@==old(tools)@.insert(k,v)},
+{
+    if !valid_id(name.as_bytes()) {return Err(ToolError::Id);}
+    let key=name.to_string();
+    let value=copy();
+    if !first_declaration(tools,key,value) {return Err(ToolError::Duplicate);}
+    assert(tools@==old(tools)@.insert(key,value));
+    Ok(())
+}
+
+fn local_tool<'a,T,F:FnOnce(&'a String,&'a String,&'static str)->T>(
+    tools:&mut RepairTable<T>,name:&'a String,program:&'a String,render:F)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(tools)),render.requires((name,program,"--version")),
+    ensures vstd::std_specs::btree::btree_map_inv(final(tools)),
+        !plan_exists(old(tools),name) ==> exists|k:String,t:T| k@==name@ && render.ensures((name,program,"--version"),t)
+            && final(tools)@==old(tools)@.insert(k,t),
+{
+    let value=render(name,program,"--version");
+    let key=name.clone();
+    let _fresh=first_declaration(tools,key,value);
+    assert(_fresh ==> tools@==old(tools)@.insert(key,value));
+}
+
+#[derive(Clone,Copy)]
+enum RegistryField {Tool,Input,Environment}
+
+fn registry_node(nodes:&mut Tools,field:RegistryField,name:Option<&str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(old(nodes)),
+    ensures vstd::std_specs::btree::btree_set_inv(final(nodes)),
+        final(nodes).deep_view()==match name {
+            None=>old(nodes).deep_view(),
+            Some(s)=>old(nodes).deep_view().insert((match field {
+                RegistryField::Tool=>"tool:"@,RegistryField::Input=>"input:"@,
+                RegistryField::Environment=>"environment:"@,
+            })+s@),
+        },
+{
+    if let Some(s)=name {
+        let mut node=match field {
+            RegistryField::Tool=>"tool:",RegistryField::Input=>"input:",
+            RegistryField::Environment=>"environment:",
+        }.to_string();
+        node.push_str(s);
+        nodes.insert(node);
+    }
+}
+
+/// Carry every project into the script pass, without pre-reading a later field.
+fn operation_groups<'a,T:'a,S,R:Fn(&'static str)->Result<&'a [T],String>,
+    F:Fn(S,&'static str,&'a T)->Result<S,String>>(start:S,read:R,step:F)->(out:Result<S,String>)
+    requires read.requires(("projects",)),read.requires(("scripts",)),
+        forall|s:S,t:&'a T| step.requires((s,"projects",t)) && step.requires((s,"scripts",t)),
+    ensures (out matches Err(e) && read.ensures(("projects",),Err(e))) ||
+        exists|projects:&'a [T],state:Result<S,String>| read.ensures(("projects",),Ok(projects)) &&
+            #[trigger] row_result(projects@,start,"projects",&step,state) && match state {
+                Err(e)=>out==Err(e),
+                Ok(s)=>(out matches Err(e) && read.ensures(("scripts",),Err(e))) ||
+                    exists|scripts:&'a [T]| read.ensures(("scripts",),Ok(scripts)) &&
+                        #[trigger] row_result(scripts@,s,"scripts",&step,out),
+            },
+{
+    let projects=read("projects")?;
+    let state=fold_rows(projects,start,"projects",&step);
+    let s=state?;
+    let scripts=read("scripts")?;
+    fold_rows(scripts,s,"scripts",&step)
+}
+
+enum ActionError { Contract(String),Id,Tool,Argument,Duplicate }
+
+/// The contract is checked before action identity. A rejected declaration is
+/// never made available to a later test binding.
+fn admit_action<T,V,F:FnOnce(&T)->Result<(),String>>(ops:&mut OperationTable<Option<T>>,
+    owner:&str,op:&str,tool:&String,argv:Vec<String>,contract:Option<T>,
+    registered:bool,tools:&RepairTable<V>,local:&RepairTable<String>,validate:F)
+    ->(out:Result<(),ActionError>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(ops)),vstd::std_specs::btree::btree_map_inv(tools),
+        vstd::std_specs::btree::btree_map_inv(local),forall|c:&T| validate.requires((c,)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(ops)),
+        (out matches Err(ActionError::Contract(e)) && (contract matches Some(c) && validate.ensures((&c,),Err(e)))) ||
+        ((contract.is_none() || exists|c:T,v:()| contract==Some(c) && validate.ensures((&c,),Ok(v))) &&
+            if !legal_name(op) {out==Err(ActionError::Id)}
+            else if !authoritative_tool_present(registered,plan_exists(tools,tool),plan_exists(local,tool)) {
+                out==Err(ActionError::Tool)
+            } else if exists|i:int| 0<=i<argv.len() && contains_nul((#[trigger] argv@[i])@) {
+                out==Err(ActionError::Argument)
+            } else if exists|k:String| #[trigger] old(ops)@.contains_key(k) && k@==op@ {
+                out==Err(ActionError::Duplicate)
+            } else {
+                out==Ok(()) && exists|k:String,o:String,t:String| k@==op@ && o@==owner@ && t@==tool@
+                    && final(ops)@==old(ops)@.insert(k,(o,t,argv,contract))
+            }),
+{
+    if let Some(c)=&contract {
+        match validate(c) {
+            Err(e)=>return Err(ActionError::Contract(e)),
+            Ok(_valid)=>{assert(validate.ensures((c,),Ok(_valid)));}
+        }
+    }
+    if !valid_id(op.as_bytes()) {return Err(ActionError::Id);}
+    match action_issue(registered,tools.contains_key(tool),local.contains_key(tool),&argv) {
+        Some(ActionIssue::Tool)=>return Err(ActionError::Tool),
+        Some(ActionIssue::Argument)=>return Err(ActionError::Argument),
+        None=>{}
+    }
+    let k=op.to_string();
+    let o=owner.to_string();
+    let t=tool.clone();
+    if !first_declaration(ops,k,(o,t,argv,contract)) {return Err(ActionError::Duplicate);}
+    assert(ops@==old(ops)@.insert(k,(o,t,argv,contract)));
+    Ok(())
+}
+
+enum BindingError<'a> { Test,Operation(&'a String) }
+
+spec fn admitted_binding<T>(ops:&OperationTable<T>,binding:Seq<String>,i:int)->bool {
+    plan_exists(ops,&binding[i]) && !(exists|j:int| 0<=j<i && binding[j]@==binding[i]@)
+}
+
+fn check_binding<'a,T>(test:&String,binding:&'a [String],nodes:&Tools,ops:&OperationTable<T>)
+    ->(out:Result<(),BindingError<'a>>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_set_inv(nodes),vstd::std_specs::btree::btree_map_inv(ops),
+        vstd::laws_cmp::obeys_cmp::<&'a String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&'a String>(),
+    ensures if !(exists|s:&str| s@==test@ && edge_namespace(s.spec_bytes(),b"test:"@)) ||
+        !nodes.deep_view().contains(test@) || binding.len()==0 {out==Err(BindingError::Test)}
+        else {match out {
+            Ok(())=>forall|i:int| 0<=i<binding.len() ==> admitted_binding(ops,binding@,i),
+            Err(BindingError::Test)=>false,
+            Err(BindingError::Operation(k))=>exists|i:int| 0<=i<binding.len() && *k==binding@[i] &&
+                !admitted_binding(ops,binding@,i) && forall|j:int| 0<=j<i ==> admitted_binding(ops,binding@,j),
+        }},
+{
+    let s=test.as_str();
+    assert forall|t:&str| t@==test@ implies t.spec_bytes()==s.spec_bytes() by {}
+    if !test_binding(has_namespace(s.as_bytes(),b"test:"),nodes.contains(test),binding.len()) {
+        return Err(BindingError::Test);
+    }
+    assert(exists|t:&str| t@==test@ && edge_namespace(t.spec_bytes(),b"test:"@));
+    let mut seen=std::collections::BTreeSet::<&String>::new();
+    for i in 0..binding.len()
+        invariant vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+            (exists|t:&str| t@==test@ && edge_namespace(t.spec_bytes(),b"test:"@)),
+            nodes.deep_view().contains(test@),binding.len()>0,
+            vstd::laws_cmp::obeys_cmp::<&'a String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<&'a String>(),
+            vstd::std_specs::btree::btree_set_inv(&seen),vstd::std_specs::btree::btree_map_inv(ops),
+            forall|j:int| 0<=j<i ==> admitted_binding(ops,binding@,j),
+            forall|k:Seq<char>| #[trigger] seen.deep_view().contains(k) <==>
+                exists|j:int| 0<=j<i && binding@[j]@==k,
+    {
+        let op=&binding[i];
+        assert(seen.deep_view().contains(op@) <==> exists|j:int| 0<=j<i && binding@[j]@==op@);
+        if !bound_operation(ops.contains_key(op),seen.insert(op)) {
+            assert(!admitted_binding(ops,binding@,i as int));
+            assert(exists|k:int| 0<=k<binding.len() && *op==binding@[k] &&
+                !admitted_binding(ops,binding@,k) && forall|j:int| 0<=j<k ==> admitted_binding(ops,binding@,j));
+            return Err(BindingError::Operation(op));
+        }
+    }
+    Ok(())
+}
+
+fn project_nodes(owners:&mut RepairTable<String>,nodes:&mut Tools,prefix:&str,name:&str)
+    requires vstd::laws_cmp::obeys_cmp::<String>(),vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(owners)),vstd::std_specs::btree::btree_set_inv(old(nodes)),
+    ensures vstd::std_specs::btree::btree_map_inv(final(owners)),vstd::std_specs::btree::btree_set_inv(final(nodes)),
+        final(owners).deep_view()==old(owners).deep_view().insert(name@,prefix@+":"@+name@),
+        final(nodes).deep_view()==old(nodes).deep_view().insert("script:"@+name@).insert("project:"@+name@),
+{
+    let mut owner=prefix.to_string();
+    owner.push_str(":");
+    owner.push_str(name);
+    owners.insert(name.to_string(),owner);
+    let mut script="script:".to_string();
+    script.push_str(name);
+    nodes.insert(script);
+    let mut project="project:".to_string();
+    project.push_str(name);
+    nodes.insert(project);
+}
+
 pub fn profile_environment<F:FnOnce()->bool>(registered:bool, inherited:usize, allowed:F)
     -> (out:Result<(), &'static str>)
     requires !registered || inherited == 0 ==> allowed.requires(()),
@@ -5111,6 +5447,13 @@ pub fn facts_path(needed:bool, path:Option<&str>) -> (out:Result<Option<&str>, &
     if !needed { return Ok(None); }
     if path.is_none() { return Err("v2 requires facts_config"); }
     Ok(path)
+}
+
+/// A directory declaration removes exactly one trailing ASCII slash.
+fn artifact_end(path:&[u8])->(end:usize)
+    ensures end==if path.len()>0 && path@.last()==47u8 {path.len()-1} else {path.len() as int},
+{
+    if path.len()>0 && path[path.len()-1]==b'/' {path.len()-1} else {path.len()}
 }
 
 pub fn require_artifacts(count:usize) -> (out:Result<(), &'static str>)
