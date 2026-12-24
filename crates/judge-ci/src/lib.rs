@@ -2808,6 +2808,8 @@ fn evaluate(
 #[cfg(verus_keep_ghost)]
 use super::git_terminal::regular_blob_mode;
 #[cfg(verus_keep_ghost)]
+use super::ordered_rows::{fold_rows, row_result};
+#[cfg(verus_keep_ghost)]
 use super::unit_admission::verify_in_order;
 #[cfg(verus_keep_ghost)]
 pub use super::verified_text::{artifact_match, artifact_matches};
@@ -2817,6 +2819,8 @@ use super::{
 };
 #[cfg(not(verus_keep_ghost))]
 use crate::collect::verify_in_order;
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_collection::ordered_rows::fold_rows;
 #[cfg(not(verus_keep_ghost))]
 pub use crate::verified_collection::verified_text::artifact_matches;
 #[cfg(not(verus_keep_ghost))]
@@ -6513,52 +6517,6 @@ fn missing_required_file<'a>(tree:&InventoryTree,inputs:&'a [String],filemap:&'a
     if !has_regular_file(tree,filemap) {return Some(filemap);}
     if !has_regular_file(tree,projects) {return Some(projects);}
     None
-}
-
-/// Exactly the successful prefix, including the state passed between rows.
-#[verifier::prophetic]
-spec fn row_prefix<'a,T:'a,S,C,F:Fn(S,C,&'a T)->Result<S,String>>(
-    rows:Seq<T>,start:S,context:C,step:&F,n:nat,state:S)->bool
-    decreases n,
-{
-    if n==0 {state==start} else {
-        n<=rows.len() && exists|prior:S| row_prefix(rows,start,context,step,(n-1) as nat,prior) &&
-            #[trigger] step.ensures((prior,context,&rows[n-1]),Ok(state))
-    }
-}
-
-#[verifier::prophetic]
-spec fn row_result<'a,T:'a,S,C,F:Fn(S,C,&'a T)->Result<S,String>>(
-    rows:Seq<T>,start:S,context:C,step:&F,out:Result<S,String>)->bool
-{
-    match out {
-        Ok(state)=>row_prefix(rows,start,context,step,rows.len(),state),
-        Err(e)=>exists|i:nat,prior:S| i<rows.len() &&
-            #[trigger] row_prefix(rows,start,context,step,i,prior) &&
-            step.ensures((prior,context,&rows[i as int]),Err(e)),
-    }
-}
-
-/// Both the file index and each edge bucket consume rows in document order.
-fn fold_rows<'a,T,S,C:Copy,F:Fn(S,C,&'a T)->Result<S,String>>(
-    rows:&'a [T],start:S,context:C,step:&F)->(out:Result<S,String>)
-    requires forall|s:S,t:&'a T| step.requires((s,context,t)),
-    ensures row_result(rows@,start,context,step,out),
-{
-    let mut state=start;
-    for i in 0..rows.len()
-        invariant forall|s:S,t:&'a T| step.requires((s,context,t)),
-            row_prefix(rows@,start,context,step,i as nat,state),
-    {
-        let ghost prior=state;
-        state=match step(state,context,&rows[i]) {
-            Ok(next)=>next,Err(e)=>return Err(e),
-        };
-        assert(row_prefix(rows@,start,context,step,i as nat,prior));
-        assert(step.ensures((prior,context,&rows@[i as int]),Ok(state)));
-        assert(row_prefix(rows@,start,context,step,(i+1) as nat,state)) by {reveal_with_fuel(row_prefix,2);}
-    }
-    Ok(state)
 }
 
 fn edge_source<'a,F:FnOnce()->Result<&'a str,String>>(file:Option<&String>,declared:F)

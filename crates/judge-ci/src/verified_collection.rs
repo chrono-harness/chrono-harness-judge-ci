@@ -2,6 +2,8 @@
 use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
+#[path = "ordered_rows.rs"]
+pub(crate) mod ordered_rows;
 #[path = "verified_text.rs"]
 pub mod verified_text;
 use self::verified_text::equal_text;

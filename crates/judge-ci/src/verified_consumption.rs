@@ -1,5 +1,8 @@
 //! Registered preparation verification root.
 #[cfg(verus_keep_ghost)]
+#[path = "ordered_rows.rs"]
+pub(crate) mod ordered_rows;
+#[cfg(verus_keep_ghost)]
 #[path = "consumption.rs"]
 pub mod rules;
 #[cfg(verus_keep_ghost)]
