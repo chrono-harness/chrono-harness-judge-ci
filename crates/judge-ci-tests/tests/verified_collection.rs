@@ -960,6 +960,40 @@ fn inventory_distinguishes_gitlinks_symlinks_and_reservations() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+#[path = "../../judge-ci/src/strict_value.rs"]
+mod strict_value;
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn strict_visitor_describes_its_expected_input_to_serde() {
+    use serde::de::value::{BytesDeserializer, Error};
+
+    // Exercise the Visitor protocol directly. JSON text has no byte-array token.
+    let bytes = BytesDeserializer::<Error>::new(b"x");
+    let error = strict_value::strict_json_value(bytes).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "invalid type: byte array, expected JSON without duplicate members"
+    );
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+fn duplicate_name_stops_before_value_and_vacant_slot_preserves_result() {
+    use policy::session_frame::read_member;
+    let duplicate = read_member(Err::<u8,u8>(5),
+        || -> Result<u8,u8> requires false, {Ok(0)});
+    assert(duplicate == Err::<(u8,u8),u8>(5));
+    let invalid = read_member(Ok::<u8,u8>(7),
+        || -> (r:Result<u8,u8>) ensures r==Err::<u8,u8>(9), {Err(9)});
+    assert(invalid == Err::<(u8,u8),u8>(9));
+    let accepted = read_member(Ok::<u8,u8>(7),
+        || -> (r:Result<u8,u8>) ensures r==Ok::<u8,u8>(3), {Ok(3)});
+    assert(accepted == Ok::<(u8,u8),u8>((7,3)));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
 #[test]
 fn duplicate_member_is_rejected_before_reading_its_value() {
     use chrono_judge_ci::codec::json;

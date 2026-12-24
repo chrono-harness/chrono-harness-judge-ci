@@ -1334,6 +1334,27 @@
       }
     },
     {
+      "path": "crates/judge-ci/src/strict_value.rs",
+      "owner": "judge-ci",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:judge-ci-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "crates/judge-ci/src/verified_collection.rs",
+            "operation": "verify.ci-collection"
+          }
+        ]
+      }
+    },
+    {
       "path": "crates/judge-ci/src/collect.rs",
       "owner": "judge-ci",
       "surface": "product",
