@@ -902,6 +902,74 @@ mod publication {
     }
 
     #[test]
+    fn partition_and_order_refusals_precede_version_and_receipt_replay() {
+        let f = Fixture::new("partition-order");
+        let (unit, calls) = f.judge(&f.request, "");
+        assert_eq!(unit["status"], "passed", "{calls:?} {unit}");
+        let mut changed = unit.clone();
+        changed["evidence"]["global_selected"] = json!([]);
+        changed["evidence"]["plan"]["operations"] = json!([]);
+        changed["evidence"]["plan"]["tools"]["compiler"]["version"]["exit_code"] = json!(9);
+        for (expected, plan_checks) in [
+            (
+                "unit obligation partition differs from current global plan",
+                0,
+            ),
+            (
+                "unit execution plan differs from registered operations/order/bounds",
+                1,
+            ),
+            ("unit tool version probe exited 9", 1),
+        ] {
+            let (denied, calls) = f.collect(&changed, "");
+            assert_eq!(denied["status"], "failed", "{calls:?} {denied}");
+            assert!(denied["results"].to_string().contains(expected), "{denied}");
+            let failure = &denied["evidence"]["collection_failure"];
+            assert_eq!(failure["reports"], json!([]));
+            assert_eq!(failure["rejected_report"]["unit"], "ci");
+            assert_eq!(failure["unverified_units"], json!(["ci"]));
+            assert_eq!(count(&calls, "check-scoped-plan-v1"), plan_checks);
+            assert_eq!(count(&calls, "scoped-operations-v1"), 1 + plan_checks);
+            assert_eq!(count(&calls, "expand-record"), 0);
+            assert_eq!(count(&calls, "check-plan-receipts-v1"), 0);
+            if plan_checks == 0 {
+                changed["evidence"]["global_selected"] =
+                    unit["evidence"]["global_selected"].clone();
+            } else {
+                changed["evidence"]["plan"]["operations"] =
+                    unit["evidence"]["plan"]["operations"].clone();
+            }
+        }
+
+        // A failed original retains its first failed row without entering that pipeline.
+        let (mut failed, _) = f.judge(&f.request, "blocked");
+        failed["evidence"]["global_selected"] = json!([]);
+        failed["evidence"]["plan"] = Value::Null;
+        let (denied, calls) = f.collect(&failed, "");
+        assert_eq!(denied["status"], "failed", "{calls:?} {denied}");
+        assert_eq!(
+            denied["evidence"]["reports"][0]["status"],
+            "failed-original-retained"
+        );
+        assert_eq!(denied["results"][1]["exit_code"], 1);
+        assert!(
+            denied["results"][1]["cause"]
+                .as_str()
+                .unwrap()
+                .starts_with("build | ")
+        );
+        for op in [
+            "unit-tests",
+            "check-scoped-plan-v1",
+            "expand-record",
+            "check-plan-receipts-v1",
+        ] {
+            assert_eq!(count(&calls, op), 0, "{calls:?}");
+        }
+        f.finish();
+    }
+
+    #[test]
     fn compact_receipts_replay_in_order_without_executing_the_project_again() {
         let f = Fixture::new("compact");
         let (unit, calls) = f.judge(&f.request, "");

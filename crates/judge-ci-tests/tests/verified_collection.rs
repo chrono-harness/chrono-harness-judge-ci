@@ -13,6 +13,79 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 verus! {
+/// A retained failure cannot ask for selection, even with no failing row.
+fn originals_skip_selection() {
+    use policy::unit_admission::{inspect_unit,Partition,UnitDecision};
+    let rows = vec![result("ok",Status::Passed,Some(0)),
+        result("stop",Status::Blocked,None),result("late",Status::Failed,Some(1))];
+    let first = inspect_unit(Status::Failed,&rows,
+        || -> Result<(Partition,u8),String> requires false, {Err(String::new())},
+        |_:u8,_:&Vec<CheckResult>| -> Result<u8,String> requires false, {Ok(1)});
+    assert(first matches Ok(UnitDecision::Retained(Some(1))));
+    let none = inspect_unit(Status::Blocked,&Vec::new(),
+        || -> Result<(Partition,u8),String> requires false, {Err(String::new())},
+        |_:u8,_:&Vec<CheckResult>| -> Result<u8,String> requires false, {Ok(1)});
+    assert(none matches Ok(UnitDecision::Retained(None)));
+}
+
+fn partition_error_suppresses_replay(rows:&Vec<CheckResult>,error:String) {
+    use policy::unit_admission::{inspect_unit,Partition};
+    let selection = inspect_unit(Status::Passed,rows,
+        || -> (r:Result<(Partition,u8),String>) ensures r==Err::<(Partition,u8),String>(error),
+            {Err(error.clone())},
+        |_:u8,_:&Vec<CheckResult>| -> Result<u8,String> requires false, {Ok(1)});
+    assert(selection matches Err(e) && e==error);
+    let mismatch = inspect_unit(Status::Passed,rows,
+        || -> (r:Result<(Partition,u8),String>) ensures r matches Ok((b,7)) && !b.global,
+        { Ok((Partition {schema:true,base:true,candidate:true,scope:true,owned:true,
+            global:false,required:true,other:true,excluded:true,unblocked:true},7)) },
+        |_:u8,_:&Vec<CheckResult>| -> Result<u8,String> requires false, {Ok(1)});
+    assert(mismatch matches Err(e) && e@=="unit obligation partition differs from current global plan"@);
+}
+
+fn replay_identity_or_first_error(rows:&Vec<CheckResult>,error:String,ok:bool) {
+    use policy::unit_admission::{inspect_unit,Partition,UnitDecision};
+    let out = inspect_unit(Status::Passed,rows,
+        || -> (r:Result<(Partition,u8),String>) ensures r matches Ok((b,7)) && b.accepted(),
+        { Ok((Partition {schema:true,base:true,candidate:true,scope:true,owned:true,
+            global:true,required:true,other:true,excluded:true,unblocked:true},7)) },
+        |owned:u8,original:&Vec<CheckResult>| -> (r:Result<u8,String>)
+            requires owned==7, original==rows,
+            ensures if ok { r==Ok::<u8,String>(19) } else { r==Err::<u8,String>(error) },
+            {if ok {Ok(19)} else {Err(error.clone())}});
+    assert(if ok { out matches Ok(UnitDecision::Verified(19)) } else { out matches Err(e) && e==error });
+}
+
+fn order_rejection_prevents_tool_queries(rows:&Vec<CheckResult>,error:String) {
+    use policy::unit_admission::replay_ordered;
+    let rejected = replay_ordered(&3u8,rows,Err(error.clone()),
+        |_:&u8,_:&u8| -> bool requires false, {true},
+        |_:&u8,_:&u8| -> Result<(),String> requires false, {Ok(())},
+        |_:&u8,_:&u8,_:&Vec<CheckResult>| -> Result<(),String> requires false, {Ok(())});
+    assert(rejected==Err::<(),String>(error));
+    let mismatch = replay_ordered(&3u8,rows,Ok(7u8),
+        |p:&u8,o:&u8| -> (v:bool) requires *p==3,*o==7, ensures !v, {false},
+        |_:&u8,_:&u8| -> Result<(),String> requires false, {Ok(())},
+        |_:&u8,_:&u8,_:&Vec<CheckResult>| -> Result<(),String> requires false, {Ok(())});
+    assert(mismatch matches Err(e) && e@=="unit execution plan differs from registered operations/order/bounds"@);
+}
+
+fn only_verified_tools_reach_receipts(rows:&Vec<CheckResult>,error:String,tools_ok:bool,receipt_ok:bool) {
+    use policy::unit_admission::replay_ordered;
+    let out = replay_ordered(&3u8,rows,Ok(7u8),
+        |p:&u8,o:&u8| -> (v:bool) requires *p==3,*o==7, ensures v, {true},
+        |p:&u8,o:&u8| -> (v:Result<(),String>) requires *p==3,*o==7,
+            ensures if tools_ok { v==Ok::<(),String>(()) } else { v==Err::<(),String>(error) },
+            {if tools_ok {Ok(())} else {Err(error.clone())}},
+        |p:&u8,o:&u8,r:&Vec<CheckResult>| -> (v:Result<(),String>)
+            requires tools_ok,*p==3,*o==7,r==rows,
+            ensures if receipt_ok { v==Ok::<(),String>(()) } else { v matches Err(e) && e@=="receipt"@ },
+            {if receipt_ok {Ok(())} else {Err("receipt".to_string())}});
+    assert(if !tools_ok {out==Err::<(),String>(error)}
+        else if receipt_ok {out==Ok::<(),String>(())}
+        else {out matches Err(e) && e@=="receipt"@});
+}
+
 type TestNames=std::collections::BTreeSet<String>;
 type TestPlans=std::collections::BTreeMap<String,u8>;
 
