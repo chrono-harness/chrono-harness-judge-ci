@@ -787,11 +787,96 @@ pub struct Partition {
 }
 
 impl Partition {
+    pub open spec fn accepted(&self) -> bool {
+        self.schema && self.base && self.candidate && self.scope && self.owned && self.global
+            && self.required && self.other && self.excluded && self.unblocked
+    }
+
     pub fn matches(&self) -> (ok: bool)
-        ensures ok == (self.schema && self.base && self.candidate && self.scope && self.owned && self.global && self.required && self.other && self.excluded && self.unblocked),
+        ensures ok == self.accepted(),
     {
         self.schema && self.base && self.candidate && self.scope && self.owned && self.global && self.required && self.other && self.excluded && self.unblocked
     }
+}
+
+pub(crate) enum UnitDecision<I> {
+    Retained(Option<usize>),
+    Verified(I),
+}
+
+/// A failure is evidence in its own right. Only a passed original with the
+/// correct obligation partition may supply a plan to the replay consumer.
+pub(crate) fn inspect_unit<O,I,
+    F: FnOnce() -> Result<(Partition,O),String>,
+    R: FnOnce(O,&Vec<CheckResult>) -> Result<I,String>>(
+    status: Status, rows: &Vec<CheckResult>, partition: F, replay: R,
+) -> (out: Result<UnitDecision<I>,String>)
+    requires status == Status::Passed ==> partition.requires(()),
+        forall|b:Partition,o:O| status == Status::Passed &&
+            #[trigger] partition.ensures((),Ok((b,o))) && b.accepted()
+            ==> replay.requires((o,rows)),
+    ensures if status != Status::Passed {
+        match out {
+            Ok(UnitDecision::Retained(None)) => !collection_policy::report_failure(rows@),
+            Ok(UnitDecision::Retained(Some(i))) => i < rows.len() &&
+                (rows@[i as int].status == Status::Failed || rows@[i as int].status == Status::Blocked)
+                && forall|j:int| 0 <= j < i ==> rows@[j].status != Status::Failed && rows@[j].status != Status::Blocked,
+            _ => false,
+        }
+    } else {
+        (out matches Err(e) && partition.ensures((),Err(e))) ||
+        exists|b:Partition,o:O| #[trigger] partition.ensures((),Ok((b,o))) &&
+            if !b.accepted() {
+                out matches Err(e) && e@ == "unit obligation partition differs from current global plan"@
+            } else {
+                match out {
+                    Err(e) => replay.ensures((o,rows),Err(e)),
+                    Ok(UnitDecision::Verified(id)) => replay.ensures((o,rows),Ok(id)),
+                    _ => false,
+                }
+            }
+    },
+{
+    if let Some(index) = original_failure(status,rows) {
+        return Ok(UnitDecision::Retained(index));
+    }
+    let (binding,owned) = partition()?;
+    if !binding.matches() {
+        return Err("unit obligation partition differs from current global plan".to_string());
+    }
+    let identity = replay(owned,rows)?;
+    Ok(UnitDecision::Verified(identity))
+}
+
+/// Use the very same routing reply and plan in both replay stages. A
+/// rejected order, plan or tool must not authorize any receipt expansion.
+pub(crate) fn replay_ordered<P,O,
+    A: FnOnce(&P,&O) -> bool,
+    T: FnOnce(&P,&O) -> Result<(),String>,
+    R: FnOnce(&P,&O,&Vec<CheckResult>) -> Result<(),String>>(
+    plan: &P, rows: &Vec<CheckResult>, routed: Result<O,String>,
+    aligned: A, tools: T, receipts: R,
+) -> (out: Result<(),String>)
+    requires forall|o:O| routed == Ok(o) ==> aligned.requires((plan,&o)),
+        forall|o:O| routed == Ok(o) && aligned.ensures((plan,&o),true)
+            ==> tools.requires((plan,&o)),
+        forall|o:O| routed == Ok(o) && aligned.ensures((plan,&o),true)
+            && tools.ensures((plan,&o),Ok(())) ==> receipts.requires((plan,&o,rows)),
+    ensures match routed {
+        Err(e) => out == Err(e),
+        Ok(o) => (aligned.ensures((plan,&o),false) && (out matches Err(e) &&
+            e@ == "unit execution plan differs from registered operations/order/bounds"@)) ||
+            (aligned.ensures((plan,&o),true) && (
+                (out matches Err(e) && tools.ensures((plan,&o),Err(e))) ||
+                (tools.ensures((plan,&o),Ok(())) && receipts.ensures((plan,&o,rows),out)))),
+    },
+{
+    let ordered = routed?;
+    if !aligned(plan,&ordered) {
+        return Err("unit execution plan differs from registered operations/order/bounds".to_string());
+    }
+    tools(plan,&ordered)?;
+    receipts(plan,&ordered,rows)
 }
 
 spec fn argv_matches(recorded:&[String], executable:&str, args:Seq<String>) -> bool {
@@ -2017,7 +2102,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 743a7ee8a1ab2e07399444b755a1fd447a2742ac414f664a010b745d691434c9 Project report partitions, use unit_order to admit the plan root and environment before routing, and pass accepted operations to tool and receipt replay.
+// verus-boundary 1adf44742ffb795ffa59e29ffc58d31e8501b6b1ef4355bd797ca03a4a313d55 Decode unit originals and project partition observations for inspect_unit. Supply the scoped plan and unit_order reply to replay_ordered and publish the retained failure or verified identity.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -2068,102 +2153,114 @@ fn collect_checked(
             &producer,
             retained_streams,
         )?;
-        if let Some(index) = original_failure(response.status, &response.results) {
-            let reference = format!("original report {} ({})", input.path, input.sha256);
-            let cause = match index {
-                Some(index) => {
-                    let row = &response.results[index];
-                    format!("{} | {} ({reference})", row.id, row.cause)
-                }
-                None => format!("unit failed; {reference}"),
-            };
-            results.push(CheckResult {
-                id: format!("ci.unit.{}", input.unit),
-                status: Status::Failed,
-                cause,
-                exit_code: Some(producer.exit_code),
-            });
-            return Ok(
-                object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"status":"failed-original-retained"}),
-            );
-        }
-        let unit_results = response.results;
-        let owned = units::selection(&req.host_root, units, selected, &input.unit)?;
         let e = &response.evidence;
-        let binding = Partition {
-            schema: e["scope"] == config.schema,
-            base: e["base"] == object!(req.base),
-            candidate: e["candidate"] == req.candidate,
-            scope: e["execution_scope"] == object!(original.scope),
-            owned: e["selected"] == object!(owned),
-            global: e["global_selected"] == object!(selected),
-            required: e["required_units"] == object!(required),
-            other: e["assigned_elsewhere"] == object!(outside(&selected_names, &owned)),
-            excluded: e["not_required"] == object!(not_required),
-            unblocked: e["blocked"] == object!([]),
-        };
-        if !binding.matches() {
-            return Err("unit obligation partition differs from current global plan".into());
-        }
-        let plan: Execution =
-            serde_json::from_value(e["plan"].clone()).map_err(|e| e.to_string())?;
-        let routes =
-            super::route_query::installed(&req.host_root, &snapshot.tools, "chrono-judge-routes")?;
-        super::route_query::check_scoped_plan(
-            &plan,
-            &plan.identity,
-            &super::scoped_binding(&original),
-            &super::report_path(&req.host_root, &original, config)?,
-            |operation, request| {
-                super::route_query::read(&req.host_root, &routes, operation, request)
-            },
-        )?;
-        let super::route_query::Ordered {
-            selected: chosen,
-            operations,
-        } = unit_order(
-            plan.root == original.host_root,
-            || check_environment(environment_policy, &plan.environment),
+        let decision = inspect_unit(
+            response.status,
+            &response.results,
             || {
-                super::route_query::Graph {
-                    selected: &owned,
-                    plans: &snapshot.plans,
-                    methods,
-                    execute: &snapshot.execute,
-                }
-                .ordered(
+                let owned = units::selection(&req.host_root, units, selected, &input.unit)?;
+                let binding = Partition {
+                    schema: e["scope"] == config.schema,
+                    base: e["base"] == object!(req.base),
+                    candidate: e["candidate"] == req.candidate,
+                    scope: e["execution_scope"] == object!(original.scope),
+                    owned: e["selected"] == object!(owned),
+                    global: e["global_selected"] == object!(selected),
+                    required: e["required_units"] == object!(required),
+                    other: e["assigned_elsewhere"] == object!(outside(&selected_names, &owned)),
+                    excluded: e["not_required"] == object!(not_required),
+                    unblocked: e["blocked"] == object!([]),
+                };
+                Ok((binding, owned))
+            },
+            |owned, unit_results| {
+                let plan: Execution =
+                    serde_json::from_value(e["plan"].clone()).map_err(|e| e.to_string())?;
+                let routes = super::route_query::installed(
                     &req.host_root,
-                    &routes,
-                    Some(&plan.binding),
-                    super::route_query::read,
-                )
-            },
-        )?;
-        if !same_execution_plan(
-            plan.scheduling == snapshot.scheduling,
-            || object!(chosen) == object!(plan.selected),
-            || object!(operations) == object!(plan.operations),
-        ) {
-            return Err(
-                "unit execution plan differs from registered operations/order/bounds".into(),
-            );
-        }
-        after_success(
-            replay_tools(req, &routes, &plan, &operations, declarations),
-            || {
-                replay_receipts(
-                    req,
-                    reader,
-                    snapshot,
-                    &routes,
+                    &snapshot.tools,
+                    "chrono-judge-routes",
+                )?;
+                super::route_query::check_scoped_plan(
                     &plan,
-                    &operations,
-                    &unit_results,
-                    &not_required,
-                    e,
-                )
+                    &plan.identity,
+                    &super::scoped_binding(&original),
+                    &super::report_path(&req.host_root, &original, config)?,
+                    |operation, request| {
+                        super::route_query::read(&req.host_root, &routes, operation, request)
+                    },
+                )?;
+                let routed = unit_order(
+                    plan.root == original.host_root,
+                    || check_environment(environment_policy, &plan.environment),
+                    || {
+                        super::route_query::Graph {
+                            selected: &owned,
+                            plans: &snapshot.plans,
+                            methods,
+                            execute: &snapshot.execute,
+                        }
+                        .ordered(
+                            &req.host_root,
+                            &routes,
+                            Some(&plan.binding),
+                            super::route_query::read,
+                        )
+                    },
+                );
+                replay_ordered(
+                    &plan,
+                    unit_results,
+                    routed,
+                    |plan, ordered| {
+                        same_execution_plan(
+                            plan.scheduling == snapshot.scheduling,
+                            || object!(ordered.selected) == object!(plan.selected),
+                            || object!(ordered.operations) == object!(plan.operations),
+                        )
+                    },
+                    |plan, ordered| {
+                        replay_tools(req, &routes, plan, &ordered.operations, declarations)
+                    },
+                    |plan, ordered, rows| {
+                        replay_receipts(
+                            req,
+                            reader,
+                            snapshot,
+                            &routes,
+                            plan,
+                            &ordered.operations,
+                            rows,
+                            &not_required,
+                            e,
+                        )
+                    },
+                )?;
+                Ok(plan.identity)
             },
         )?;
+        let identity = match decision {
+            UnitDecision::Verified(id) => id,
+            UnitDecision::Retained(index) => {
+                let reference = format!("original report {} ({})", input.path, input.sha256);
+                let cause = match index {
+                    Some(index) => {
+                        let row = &response.results[index];
+                        format!("{} | {} ({reference})", row.id, row.cause)
+                    }
+                    None => format!("unit failed; {reference}"),
+                };
+                results.push(CheckResult {
+                    id: format!("ci.unit.{}", input.unit),
+                    status: Status::Failed,
+                    cause,
+                    exit_code: Some(producer.exit_code),
+                });
+                return Ok(
+                    object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"status":"failed-original-retained"}),
+                );
+            }
+        };
         results.push(CheckResult {
             id: format!("ci.unit.{}", input.unit),
             status: Status::Passed,
@@ -2172,7 +2269,7 @@ fn collect_checked(
             exit_code: None,
         });
         Ok(
-            object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"runner_sha256":input.runner_sha256,"judge_sha256":input.judge_sha256,"plan":plan.identity,"status":"verified"}),
+            object!({"unit":input.unit,"path":input.path,"sha256":input.sha256,"runner_sha256":input.runner_sha256,"judge_sha256":input.judge_sha256,"plan":identity,"status":"verified"}),
         )
     };
     let (manifest_sha256, verified) = match inspect_collection(
