@@ -10,6 +10,81 @@ use chrono_judge_ci::verified_consumption as policy;
 mod consumption_tests;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+fn profile_admission_and_roles() {
+    let absent = policy::consumer_profiles::<u8>(None);
+    assert(absent == Err::<&[u8],&str>("missing consumer profiles"));
+    let empty = policy::consumer_profiles::<u8>(Some(&[]));
+    assert(empty.is_err());
+    let profiles = [2u8,3];
+    let accepted = policy::consumer_profiles(Some(&profiles));
+    assert(accepted matches Ok(rows) && rows@ == seq![2u8,3u8]);
+    let roles = policy::startup_roles(Some("gen"),None,Some("cache"));
+    assert(roles[0]==Some("gen") && roles[1].is_none() && roles[2]==Some("cache"));
+}
+
+fn preparation_resolves_each_method_before_membership(error:&String) {
+    let methods = ["one","two"];
+    let operations = ["one"];
+    let stopped = policy::preparation_consumers(&methods,&operations,
+        |s:&str| -> (r:Result<(),String>)
+        ensures if s@=="one"@ {r==Ok::<(),String>(())} else {r matches Err(e) && e==*error},
+        { if s=="one" {Ok(())} else {Err(error.clone())} });
+    assert("one"@ != "two"@) by { reveal_strlit("one"); reveal_strlit("two"); }
+    assert(policy::listed(operations@,"one"));
+    assert(stopped==Err::<(),String>(*error));
+    let missing = policy::preparation_consumers(&methods,&operations,
+        |_:&str| -> (r:Result<(),String>) ensures r==Ok::<(),String>(()), {Ok(())});
+    assert(!policy::listed(operations@,"two"));
+    assert(missing matches Err(e) && e@=="data output consumer is not a preparation operation"@);
+}
+
+fn preparation_cannot_replace_an_unmatched_command(original:Vec<String>) {
+    let direct=policy::verification_input(None::<&u8>,original,
+        |_:&u8| -> Result<(u8,Vec<String>),String> requires false, {Err(String::new())},
+        |_:&u8,_:u8,_:&Vec<String>| -> Result<(bool,Vec<String>),String> requires false, {Err(String::new())});
+    assert(direct==Ok::<Vec<String>,String>(original));
+    let mismatch=policy::verification_input(Some(&1u8),Vec::new(),
+        |p:&u8| -> (r:Result<(u8,Vec<String>),String>)
+            requires *p==1, ensures r matches Ok((7,args)) && args.len()==1,
+            {Ok((7,vec!["other".to_string()]))},
+        |_:&u8,_:u8,_:&Vec<String>| -> Result<(bool,Vec<String>),String> requires false, {Err(String::new())});
+    assert(mismatch matches Err(e) && e@=="unit preparation invocation mismatch"@);
+}
+
+fn preparation_forwards_the_verified_command(ok:bool) {
+    let out=policy::verification_input(Some(&1u8),Vec::new(),
+        |p:&u8| -> (r:Result<(u8,Vec<String>),String>)
+            requires *p==1, ensures r matches Ok((7,args)) && args.len()==0,
+            {Ok((7,Vec::new()))},
+        |p:&u8,c:u8,args:&Vec<String>| -> (r:Result<(bool,Vec<String>),String>)
+            requires *p==1,c==7,args.len()==0,
+            ensures r matches Ok((v,a)) && v==ok && a.len()==1 && a@[0]@=="check"@,
+            {Ok((ok,vec!["check".to_string()]))});
+    assert(if ok {out matches Ok(a) && a.len()==1 && a@[0]@=="check"@}
+        else {out matches Err(e) && e@=="unit preparation must invoke its declared verification prerequisite"@});
+}
+
+fn no_rows_after_a_profile_refusal(error:&String) {
+    let data=[1u8];
+    let one:&[u8]=&data;
+    let load = |_:&u8| -> (r:Result<(&[u8],u8),String>) ensures r matches Err(e) && e==*error,
+        {Err(error.clone())};
+    let add = |s:u8,_:&u8,_:&u8| -> (r:Result<u8,String>) ensures r==Ok::<u8,String>(s), {Ok(s)};
+    let out = policy::install_profiles(one,7u8,&load,&add);
+    if let Ok(v)=out {
+        let ghost states=choose|s:Seq<u8>| #[trigger] policy::profile_prefix(one@,&&load,&&add,7u8,s)
+            && s.len()==2 && s.last()==v;
+        assert(policy::profile_prefix(one@,&&load,&&add,7u8,states));
+        assert(states.len()==2);
+        assert(policy::profile_step(&one@[0],&&load,&&add,states[0],Ok(states[1])));
+        assert(false);
+    }
+    assert(out matches Err(e) && e==*error);
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
 #[test]
 fn delta_stops_on_the_first_decisive_endpoint() {

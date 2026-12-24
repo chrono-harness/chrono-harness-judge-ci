@@ -129,6 +129,34 @@ fn startup_commands_preserve_registered_arguments() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn startup_profiles_share_installation_state_and_stop_at_the_first_error() {
+    let reject = |s: &Endpoint, expected: &str| {
+        let error =
+            consumption::validate_delta(None, s, &BTreeSet::new(), &BTreeSet::new()).unwrap_err();
+        assert_eq!(error, format!("E_CONSUMPTION: runner-startup: {expected}"));
+    };
+    for field in ["source", "destination"] {
+        let mut s = host();
+        let earlier = s.documents[CACHE]["install"][0][field].clone();
+        let rows = s.documents.get_mut(CORE).unwrap()["install"]
+            .as_array_mut()
+            .unwrap();
+        rows.last_mut().unwrap()[field] = earlier;
+        reject(&s, "ambiguous installed output");
+    }
+    let mut s = host();
+    s.documents.get_mut(CORE).unwrap()["install"] = json!([]);
+    s.documents.get_mut(PREPARATION).unwrap()["operations"] = json!([]);
+    s.documents.get_mut(UNITS).unwrap()["units"]["runner"]["bootstrap"][2] = json!("other");
+    reject(&s, "data output consumer is not a preparation operation");
+    retire_method(&mut s, "host.verus-extract-shared", "unused");
+    reject(&s, "missing/ambiguous operation host.verus-extract-shared");
+    s.documents.get_mut(STARTUP).unwrap()["consumers"]["unit_runner"] = json!([]);
+    reject(&s, "missing consumer profiles");
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn profile_schema_precedes_ordered_producers_then_nonempty_installation() {
     let mut s = host();
     let reject = |s: &Endpoint, expected: &str| {

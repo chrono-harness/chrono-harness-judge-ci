@@ -333,7 +333,7 @@ fn argv(v: &Value) -> Result<Vec<String>, String> {
     serde_json::from_value(v.clone()).map_err(|e| format!("argv: {e}"))
 }
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 59da3c9ca17d0601a2a02f9adc3f8de6f591346e79cda2e6e17b07a43edb4991 Supply startup_unit with JSON fields and unit lookup. Project method buckets and tool IDs for sole_method and startup_tool, profile arrays for profile_installations and claims for record_install.
+// verus-boundary a0db6eb7e182dd164721bdd754801b83fc8c53cf7089fbc0340517c2d3603616 Read startup JSON and project operations for preparation_consumers, commands for verification_input and roles for startup_roles. Feed install_profiles the profile loader and record_install adapter with declared claims.
 fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     let units = s.document(&c.units)?;
     let startup = s.document(&c.startup)?;
@@ -387,54 +387,54 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     if !startup_commands(&produce, &install, &c.startup, &c.consumer) {
         return Err("producer/caller not bound to startup/consumer".into());
     }
-    let profiles = startup["consumers"][&c.consumer]
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or("missing consumer profiles")?;
+    let profiles = consumer_profiles(
+        startup["consumers"][&c.consumer]
+            .as_array()
+            .map(Vec::as_slice),
+    )?;
     let check_path = nonempty(&units["collection"]["check_config"])?;
     let check = s.document(check_path)?;
-    let mut verify = argv(&units["units"][unit]["bootstrap"])?;
-    if let Some(p) = &c.preparation {
-        let config = s.document(&p.config)?;
-        let preparation_ops = config["operations"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>();
-        for output in c.data_outputs.values() {
-            method(&output.consumer)?;
-            if !has_name(&preparation_ops, &output.consumer) {
-                return Err("data output consumer is not a preparation operation".into());
-            }
-        }
-        let entrypoint = nonempty(&config["entrypoint"]["tool"])?;
-        let tool =
-            startup_tool(&tools, entrypoint, true).ok_or("missing/ambiguous preparation tool")?;
-        if !exact_args(&command(&p.operation)?, &verify) {
-            return Err("unit preparation invocation mismatch".into());
-        }
-        let prerequisites = argv(&config["prerequisites"])?;
-        let verification = command(&p.verifier)?;
-        if !matches_preparation(
-            &verify.iter().map(String::as_str).collect(),
-            nonempty(&tool["program"])?,
-            nonempty(&config["entrypoint"]["script"])?,
-            &p.config,
-            nonempty(&config["schema"])?,
-            &prerequisites.iter().map(String::as_str).collect(),
-            &p.verifier,
-            nonempty(&config["tools"][&method(&p.verifier)?.tool])?,
-            verification.first().ok_or("missing verification program")?,
-            nonempty(&config["projects"])?,
-            nonempty(&s.config["registries"]["projects"])?,
-        ) {
-            return Err(
-                "unit preparation must invoke its declared verification prerequisite".into(),
+    let verify = verification_input(
+        c.preparation.as_ref(),
+        argv(&units["units"][unit]["bootstrap"])?,
+        |p| {
+            let config = s.document(&p.config)?;
+            let preparation_ops = config["operations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>();
+            let consumers = c
+                .data_outputs
+                .values()
+                .map(|output| output.consumer.as_str())
+                .collect::<Vec<_>>();
+            preparation_consumers(&consumers, &preparation_ops, |id| method(id).map(|_| ()))?;
+            let entrypoint = nonempty(&config["entrypoint"]["tool"])?;
+            let tool = startup_tool(&tools, entrypoint, true)
+                .ok_or("missing/ambiguous preparation tool")?;
+            Ok(((config, tool), command(&p.operation)?))
+        },
+        |p, (config, tool), verify| {
+            let prerequisites = argv(&config["prerequisites"])?;
+            let verification = command(&p.verifier)?;
+            let matched = matches_preparation(
+                &verify.iter().map(String::as_str).collect(),
+                nonempty(&tool["program"])?,
+                nonempty(&config["entrypoint"]["script"])?,
+                &p.config,
+                nonempty(&config["schema"])?,
+                &prerequisites.iter().map(String::as_str).collect(),
+                &p.verifier,
+                nonempty(&config["tools"][&method(&p.verifier)?.tool])?,
+                verification.first().ok_or("missing verification program")?,
+                nonempty(&config["projects"])?,
+                nonempty(&s.config["registries"]["projects"])?,
             );
-        }
-        verify = verification;
-    }
+            Ok((matched, verification))
+        },
+    )?;
     let declared = profiles
         .iter()
         .filter_map(Value::as_str)
@@ -444,46 +444,48 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
     }) {
         return Err("unit startup invocation/profile mismatch".into());
     }
-    let mut installed = BTreeSet::new();
-    let mut sources = BTreeSet::new();
-    let mut data_outputs = BTreeSet::new();
-    let roles = [
+    let roles = startup_roles(
         units["collection"]["generator"].as_str(),
         check["judge"]["program"].as_str(),
         units["persistent_cache"]["program"].as_str(),
-    ];
+    );
     let tool_paths = tools
         .iter()
         .filter_map(|(_, tool)| tool["program"].as_str())
         .collect::<Vec<_>>();
-    for profile in profiles {
-        let name = nonempty(profile)?;
-        let path = nonempty(&startup["profiles"][name]["config"])?;
-        let config = s.document(path)?;
-        let (producers, install) = profile_installations(
-            config["schema"].as_str(),
-            config["operations"].as_array().map(Vec::as_slice),
-            config["install"].as_array().map(Vec::as_slice),
-            |operation| {
-                let id = nonempty(operation)?;
-                method(id)?;
-                Ok(id)
-            },
-        )?;
-        let mut claims = Vec::with_capacity(producers.len());
-        for &id in &producers {
-            let outputs = &s.filemap["execution_scheduling"]["claims"][id]["outputs"];
-            claims.push(
-                outputs
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::as_bytes)
-                    .collect::<Vec<_>>(),
-            );
-        }
-        for output in install {
+    let (installed, _, data_outputs) = install_profiles(
+        profiles,
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
+        |profile| {
+            let name = nonempty(profile)?;
+            let path = nonempty(&startup["profiles"][name]["config"])?;
+            let config = s.document(path)?;
+            let (producers, install) = profile_installations(
+                config["schema"].as_str(),
+                config["operations"].as_array().map(Vec::as_slice),
+                config["install"].as_array().map(Vec::as_slice),
+                |operation| {
+                    let id = nonempty(operation)?;
+                    method(id)?;
+                    Ok(id)
+                },
+            )?;
+            let mut claims = Vec::with_capacity(producers.len());
+            for &id in &producers {
+                let outputs = &s.filemap["execution_scheduling"]["claims"][id]["outputs"];
+                claims.push(
+                    outputs
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::as_bytes)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok((install, (producers, claims)))
+        },
+        |(mut installed, mut sources, mut data_outputs), (producers, claims), output| {
             let source = nonempty(&output["source"])?;
             let destination = nonempty(&output["destination"])?;
             relative_path(source)?;
@@ -497,8 +499,8 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
                 c.data_outputs
                     .get(destination)
                     .map(|data| data.producer.as_str()),
-                &producers,
-                &claims,
+                producers,
+                claims,
                 s.config["runner"]["path"].as_str(),
                 &roles,
                 &tool_paths,
@@ -513,8 +515,9 @@ fn validate_chain(s: &Endpoint, c: &Chain) -> Result<(), String> {
                     format!("output {destination} is not a current registered tool")
                 }
             })?;
-        }
-    }
+            Ok((installed, sources, data_outputs))
+        },
+    )?;
     if !same_names(
         &data_outputs.iter().copied().collect::<Vec<_>>(),
         &c.data_outputs
@@ -711,7 +714,11 @@ pub fn check_scoped<'a>(
 }
 
 #[cfg(verus_keep_ghost)]
+use super::ordered_rows::{fold_rows, row_result};
+#[cfg(verus_keep_ghost)]
 use super::verified_text::{artifact_match, artifact_matches, equal_text};
+#[cfg(not(verus_keep_ghost))]
+use crate::verified_collection::ordered_rows::fold_rows;
 #[cfg(not(verus_keep_ghost))]
 use crate::verified_collection::verified_text::{artifact_matches, equal_text};
 use vstd::prelude::*;
@@ -1800,9 +1807,13 @@ fn producer_count(claims:&[Vec<&[u8]>], source:&[u8]) -> (count:usize)
     count
 }
 
+pub(crate) open spec fn same_arguments(actual:Seq<String>,expected:Seq<String>) -> bool {
+    actual.len() == expected.len() &&
+        forall|i:int| 0 <= i < actual.len() ==> actual[i]@ == expected[i]@
+}
+
 fn exact_args(actual:&[String],expected:&[String]) -> (same:bool)
-    ensures same == (actual.len() == expected.len() &&
-        forall|i:int| 0 <= i < actual.len() ==> actual@[i]@ == expected@[i]@),
+    ensures same == same_arguments(actual@,expected@),
 {
     if actual.len()!=expected.len() { return false; }
     for i in 0..actual.len()
@@ -1876,8 +1887,159 @@ fn sole_owner(owners:Option<&[String]>, expected:&str) -> (ok:bool)
     match owners { Some(v)=>v.len()==1 && equal_text(&v[0],expected),None=>false }
 }
 
-spec fn listed(names:Seq<&str>, name:&str) -> bool {
+pub(crate) open spec fn listed(names:Seq<&str>, name:&str) -> bool {
     exists|i:int| 0 <= i < names.len() && (#[trigger] names[i])@ == name@
+}
+
+/// Reject a missing or empty list before reading the check or preparation config.
+pub(crate) fn consumer_profiles<T>(profiles:Option<&[T]>) -> (out:Result<&[T],&'static str>)
+    ensures match profiles {
+        Some(rows) if rows.len()>0 => out==Ok(rows),
+        _ => out==Err("missing consumer profiles"),
+    },
+{
+    match profiles {
+        Some(rows) if rows.len()>0 => Ok(rows),
+        _ => Err("missing consumer profiles"),
+    }
+}
+
+/// In declaration order, resolve each consumer before checking membership.
+/// The first refusal prevents reading the verification prerequisites.
+pub(crate) fn preparation_consumers<'a,F:Fn(&'a str)->Result<(),String>>(
+    names:&[&'a str],operations:&[&str],resolve:F,
+) -> (out:Result<(),String>)
+    requires forall|name:&'a str| resolve.requires((name,)),
+    ensures match out {
+        Ok(()) => forall|i:int| 0<=i<names.len() ==>
+            resolve.ensures((names@[i],),Ok(())) && listed(operations@,names@[i]),
+        Err(e) => exists|i:int| 0<=i<names.len() &&
+            (forall|j:int| 0<=j<i ==> resolve.ensures((names@[j],),Ok(())) && listed(operations@,names@[j])) &&
+            (resolve.ensures((names@[i],),Err(e)) ||
+            (resolve.ensures((names@[i],),Ok(())) && !listed(operations@,names@[i]) &&
+                e@=="data output consumer is not a preparation operation"@)),
+    },
+{
+    for i in 0..names.len()
+        invariant forall|name:&'a str| resolve.requires((name,)),
+            forall|j:int| 0<=j<i ==> resolve.ensures((names@[j],),Ok(())) && listed(operations@,names@[j]),
+    {
+        resolve(names[i])?;
+        if !has_name(operations,names[i]) {
+            return Err("data output consumer is not a preparation operation".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Without preparation use the unit's own command. Otherwise the requested
+/// invocation must match before consulting its declared verification step.
+pub(crate) fn verification_input<'a,P,C,
+    L:FnOnce(&'a P)->Result<(C,Vec<String>),String>,
+    V:FnOnce(&'a P,C,&Vec<String>)->Result<(bool,Vec<String>),String>>(
+    preparation:Option<&'a P>,original:Vec<String>,load:L,verify:V,
+) -> (out:Result<Vec<String>,String>)
+    requires forall|p:&'a P| preparation==Some(p) ==> load.requires((p,)),
+        forall|p:&'a P,c:C,args:Vec<String>| preparation==Some(p) &&
+            #[trigger] load.ensures((p,),Ok((c,args))) && same_arguments(args@,original@)
+            ==> verify.requires((p,c,&original)),
+    ensures match preparation {
+        None => out==Ok(original),
+        Some(p) => (out matches Err(e) && load.ensures((p,),Err(e))) ||
+            exists|c:C,args:Vec<String>| #[trigger] load.ensures((p,),Ok((c,args))) &&
+                if !same_arguments(args@,original@) {
+                    out matches Err(e) && e@=="unit preparation invocation mismatch"@
+                } else {
+                    (out matches Err(e) && verify.ensures((p,c,&original),Err(e))) ||
+                    (exists|ok:bool,cmd:Vec<String>| #[trigger] verify.ensures((p,c,&original),Ok((ok,cmd))) &&
+                        if ok {out==Ok(cmd)} else {
+                            out matches Err(e) && e@=="unit preparation must invoke its declared verification prerequisite"@
+                        })
+                },
+    },
+{
+    let p=match preparation {Some(p)=>p,None=>return Ok(original)};
+    let (context,args)=load(p)?;
+    if !exact_args(&args,&original) {
+        return Err("unit preparation invocation mismatch".to_string());
+    }
+    let (ok,cmd)=verify(p,context,&original)?;
+    if !ok {
+        return Err("unit preparation must invoke its declared verification prerequisite".to_string());
+    }
+    Ok(cmd)
+}
+
+/// The same ordered roles govern both output admission and missing tool errors.
+pub(crate) fn startup_roles<'a>(generator:Option<&'a str>,judge:Option<&'a str>,cache:Option<&'a str>)
+    -> (out:[Option<&'a str>;3])
+    ensures out@[0]==generator, out@[1]==judge, out@[2]==cache,
+{
+    [generator,judge,cache]
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn profile_step<'a,T:'a,U:'a,C,S,
+    L:Fn(&'a T)->Result<(&'a [U],C),String>,A:Fn(S,&C,&'a U)->Result<S,String>>(
+    profile:&'a T,load:&L,add:&A,state:S,out:Result<S,String>)->bool
+{
+    (out matches Err(e) && load.ensures((profile,),Err(e))) ||
+    exists|rows:&'a [U],ctx:C| #[trigger] load.ensures((profile,),Ok((rows,ctx))) &&
+        row_result(rows@,state,&ctx,add,out)
+}
+
+#[verifier::prophetic]
+pub(crate) open spec fn profile_prefix<'a,T:'a,U:'a,C,S,
+    L:Fn(&'a T)->Result<(&'a [U],C),String>,A:Fn(S,&C,&'a U)->Result<S,String>>(
+    profiles:Seq<T>,load:&L,add:&A,start:S,states:Seq<S>)->bool
+{
+    1 <= states.len() <= profiles.len()+1 && states[0]==start &&
+        forall|j:int| 0<=j<states.len()-1 ==>
+            profile_step(&profiles[j],load,add,#[trigger] states[j],Ok(states[j+1]))
+}
+
+/// A profile can extend only the complete state from preceding profiles.
+/// Load errors and row errors keep the same first diagnostic.
+pub(crate) fn install_profiles<'a,T,U:'a,C,S,
+    L:Fn(&'a T)->Result<(&'a [U],C),String>,A:Fn(S,&C,&'a U)->Result<S,String>>(
+    profiles:&'a [T],start:S,load:L,add:A,
+) -> (out:Result<S,String>)
+    requires forall|p:&'a T| load.requires((p,)),
+        forall|s:S,c:&C,r:&'a U| add.requires((s,c,r)),
+    ensures match out {
+        Ok(state)=>exists|s:Seq<S>| #[trigger] profile_prefix(profiles@,&load,&add,start,s) &&
+            s.len()==profiles.len()+1 && s.last()==state,
+        Err(e)=>exists|s:Seq<S>| #[trigger] profile_prefix(profiles@,&load,&add,start,s) &&
+            s.len()<=profiles.len() && profile_step(&profiles@[s.len()-1],&load,&add,s.last(),Err(e)),
+    },
+{
+    let mut state=start;
+    let ghost mut states=seq![start];
+    for i in 0..profiles.len()
+        invariant forall|p:&'a T| load.requires((p,)),
+            forall|s:S,c:&C,r:&'a U| add.requires((s,c,r)),
+            states.len()==i+1, states.last()==state,
+            profile_prefix(profiles@,&load,&add,start,states),
+    {
+        let ghost prior=state;
+        let applied=match load(&profiles[i]) {
+            Err(e)=>Err(e),
+            Ok((rows,ctx))=>fold_rows(rows,state,&ctx,&add),
+        };
+        assert(profile_step(&profiles@[i as int],&load,&add,prior,applied));
+        state=applied?;
+        proof {
+            let old_states=states;
+            states=states.push(state);
+            assert forall|j:int| 0<=j<states.len()-1 implies
+                #[trigger] profile_step(&profiles@[j],&load,&add,states[j],Ok(states[j+1])) by {
+                if j<i {
+                    assert(profile_step(&profiles@[j],&load,&add,old_states[j],Ok(old_states[j+1])));
+                } else { assert(j==i); }
+            }
+        }
+    }
+    Ok(state)
 }
 
 fn has_name(names:&[&str], name:&str) -> (found:bool)
