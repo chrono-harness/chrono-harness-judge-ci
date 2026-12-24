@@ -71,14 +71,6 @@ jobs:
     if: always() && (needs.source.outputs.sha != '' || needs.pr-source.outputs.sha != '')
     runs-on: macos-15
     steps:
-      - name: Read the launcher from the workflow revision
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: workflow
-          sparse-checkout: .github/landed_report.py
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
       - name: Install the pinned landing report reader
         id: report-reader
         uses: chrono-harness/chrono-harness-ci@component-actions/stable
@@ -104,6 +96,7 @@ jobs:
         working-directory: source
         run: /bin/sh .chrono-harness/ci/install.sh
       - name: Create the check worktree from the bound first parent
+        id: prepare
         working-directory: source
         shell: bash
         env:
@@ -112,43 +105,53 @@ jobs:
           CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
         run: |
           "$LANDING_CHECKOUT" checkout-dependency-landing --bind
-          .chrono-harness/bin/chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kind integration --name dependency-landing --path "$GITHUB_WORKSPACE/host"
-      - name: Check the landed commit against its first parent
-        id: check
-        working-directory: host
-        shell: bash
-        env:
-          BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
-          CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
-        run: |
+          .chrono-harness/bin/chrono-worktree start --host-root . --config .chrono-harness/worktree.json --kind integration --name dependency-landing --path "$GITHUB_WORKSPACE/landing"
+          cd "$GITHUB_WORKSPACE/landing"
           observed=$(git rev-parse HEAD)
           test "$observed" = "$BASE"
           git merge --ff-only "$CANDIDATE"
           observed=$(git rev-parse HEAD)
           test "$observed" = "$CANDIDATE"
+          echo 'root=landing' >> "$GITHUB_OUTPUT"
+          # The published ledger references its plan and operation siblings.
+          {
+            echo 'originals<<END_PATHS'
+            echo 'landing/.chrono-harness/state/run-*.json.operations-*/plan.json'
+            for file in result.json launch.json stdout stderr; do
+              echo "landing/.chrono-harness/state/run-*.json.operations-*.operation-*/$file"
+            done
+            echo 'END_PATHS'
+          } >> "$GITHUB_OUTPUT"
+      - name: Check the landed commit against its first parent
+        id: check
+        working-directory: ${{ steps.prepare.outputs.root }}
+        shell: bash
+        env:
+          BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
+          CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
+        run: |
+          set -euo pipefail
           ./check.sh
       - name: Read the published check and its original evidence
-        if: always() && steps.check.outcome != 'skipped'
+        if: always() && steps.prepare.outcome == 'success' && steps.check.outcome != 'skipped'
         id: landing
-        working-directory: host
+        working-directory: ${{ steps.prepare.outputs.root }}
+        shell: bash
         env:
           REPORT_READER: ${{ steps.report-reader.outputs.executable }}
           BASE: ${{ needs.source.outputs.base || needs.pr-source.outputs.base }}
           CANDIDATE: ${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
-        run: python3 ../workflow/.github/landed_report.py "$BASE" "$CANDIDATE"
+        run: |
+          "$REPORT_READER" landed-report "$BASE" "$CANDIDATE" --runner .chrono-harness/bin/chrono-harness --upload-prefix landing
       - name: Preserve the landed check and its original operations
-        if: always()
+        if: always() && steps.prepare.outcome == 'success' && steps.check.outcome != 'skipped'
         uses: actions/upload-artifact@v7.0.2
         with:
           name: landed-check-${{ needs.source.outputs.sha || needs.pr-source.outputs.sha }}
-          # Full reports list the ledger. Its plan and per-operation originals are siblings.
           path: |
-            ${{ steps.landing.outputs.paths || 'host/.chrono-harness/state/collection/' }}
-            host/.chrono-harness/state/run-*.json.operations-*/plan.json
-            host/.chrono-harness/state/run-*.json.operations-*.operation-*/result.json
-            host/.chrono-harness/state/run-*.json.operations-*.operation-*/launch.json
-            host/.chrono-harness/state/run-*.json.operations-*.operation-*/stdout
-            host/.chrono-harness/state/run-*.json.operations-*.operation-*/stderr
+            landing/.chrono-harness/state/report.json
+            ${{ steps.landing.outputs.paths }}
+            ${{ steps.prepare.outputs.originals }}
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
