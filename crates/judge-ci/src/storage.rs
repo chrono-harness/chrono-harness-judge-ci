@@ -76,7 +76,7 @@ pub(crate) fn command(runner: &Path, program: &Path) -> Result<Command, String> 
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b50853517693272c5b9f036ccb039fa334f33337c7fa6cf168756f2e6369b7b1 Supply live sessions in registry order to fold_rows. Apply descriptor_carrier and bind_descriptors before child-only fcntl calls in verify_in_order.
+// verus-boundary 365d0e749787212073e5b08b28aefbedaa8c50c9dccaad7afc4e36385e35f5bb Supply live sessions in registry order to fold_rows. Apply descriptor_carrier and bind_descriptors before child-only fcntl calls in verify_in_order.
 pub(crate) fn command_with_environment(
     runner: &Path,
     program: &Path,
@@ -95,7 +95,10 @@ pub(crate) fn command_with_environment(
         },
     )?;
     let mut command = Command::new(runner);
-    command.arg("exec-with-descriptors-v1").arg(program);
+    command
+        .env_remove(chrono_bulk::ENV)
+        .arg("exec-with-descriptors-v1")
+        .arg(program);
     let carrier = descriptor_carrier(
         descriptors
             .iter()

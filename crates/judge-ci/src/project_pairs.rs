@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b98fd123c43377ad04441a8b64473079b66c998e26f5fa7bcfbd631461e07d7d Use registered_program to bind the native command, encode owner sets and map pair_response and native stderr to diagnostics.
+// verus-boundary 8eb6cf6093ca44e36b00beb06c9e0af39e29c0cfc16debe55fa5bd45db2efa94 Bind one registry exchange to registered_program and use pair_response before accepting a bodyless result.
 pub fn check(
     registry: &Value,
     owners: &BTreeSet<String>,
@@ -21,7 +21,7 @@ pub fn check(
         installed.map(|tool| tool["program"].as_str()),
     )
     .ok_or("invalid registered chrono-judge-projects program")?;
-    let command = CommandSpec {
+    let mut command = CommandSpec {
         program: program.into(),
         args: vec!["check-pairs-v1".into()],
         env: BTreeMap::from([("PATH".into(), path)]),
@@ -30,9 +30,18 @@ pub fn check(
     };
     let input = serde_json::to_vec(&json!({"registry":registry,"owners":owners}))
         .map_err(|error| error.to_string())?;
-    let (exit, stdout, stderr) = invoke(&command, &input)?;
+    let exchange = chrono_bulk::Exchange::new(
+        "check-pairs-v1",
+        &input,
+        67_108_864,
+        output_limit_bytes as u64,
+        chrono_bulk::MAX_BYTES,
+        0,
+    )?;
+    exchange.configure(&mut command.env);
+    let (exit, stdout, stderr) = invoke(&command, exchange.input(&input))?;
     match pair_response(exit, stdout, stderr) {
-        Ok(()) => Ok(()),
+        Ok(()) => exchange.finish(Vec::new()).map(|_| ()),
         Err(PairFailure::UnexpectedOutput) => Err("unexpected check-pairs-v1 response".into()),
         Err(PairFailure::Child(stderr)) => {
             let message = std::str::from_utf8(&stderr).map_err(|error| error.to_string())?;

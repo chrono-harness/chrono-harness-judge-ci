@@ -136,7 +136,7 @@ pub fn help_text(mode: &Command) -> Option<&'static str> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 90c58e7a8ca4fd35217346272cfcbe30a79e4b48ce4596cc84fb4b1082f6c78f Bind run_command to native display and bounded request streams, then dispatch and finish the selected request.
+// verus-boundary 31035dcc2be9cb9e5e54324430b9df634544fd11326141f72731f7c729690d7b Bind run_command to standard streams and the optional requirements exchange. Apply request_bytes before dispatch and encode the same reply with write_response.
 pub(crate) fn run<W: Write, E: Write>(
     args: &[std::ffi::OsString],
     input: impl Read,
@@ -154,12 +154,25 @@ pub(crate) fn run<W: Write, E: Write>(
             .map_err(|e| e.to_string())
         },
         |output, mode, limit| {
-            let mut bytes = Vec::new();
-            let input = input
-                .take(limit)
-                .read_to_end(&mut bytes)
-                .map_err(|e| e.to_string())
-                .and_then(|_| request_bytes(bytes).map_err(str::to_owned));
+            let exchange = match mode {
+                Command::Requirements(_) => {
+                    chrono_bulk::Receiver::from_env("requirements-v1", limit - 1, 256 * 1024 * 1024)
+                }
+                _ => Ok(None),
+            };
+            let input = match &exchange {
+                Err(error) => Err(error.clone()),
+                Ok(Some(receiver)) => receiver.read(input),
+                Ok(None) => {
+                    let mut bytes = Vec::new();
+                    input
+                        .take(limit)
+                        .read_to_end(&mut bytes)
+                        .map(|_| bytes)
+                        .map_err(|e| e.to_string())
+                }
+            }
+            .and_then(|bytes| request_bytes(bytes).map_err(str::to_owned));
             let mut output = std::io::BufWriter::new(output());
             let (code, result) = dispatch(
                 mode,
@@ -172,7 +185,13 @@ pub(crate) fn run<W: Write, E: Write>(
                         chrono_judge_ci::originals::compact_requirements(&mut response)?;
                         Ok::<_, String>(response)
                     })?;
-                    write_response(output, &response)
+                    if let Some(receiver) = exchange? {
+                        let mut bytes = Vec::new();
+                        write_response(&mut bytes, &response)?;
+                        receiver.write(output, &bytes)
+                    } else {
+                        write_response(output, &response)
+                    }
                 },
                 |output, bytes| {
                     let request =

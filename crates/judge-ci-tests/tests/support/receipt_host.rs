@@ -229,6 +229,20 @@ fn mock() {
     }
     let fixture = read("fixture");
     let fault = fixture["fault"].as_str().unwrap();
+    let plan_exchange = matches!(
+        args.get(2).map(String::as_str),
+        Some(
+            "scoped-operations-v1"
+                | "prepare-scoped-plan-v1"
+                | "check-scoped-plan-v1"
+                | "retained-tool-v1"
+                | "check-plan-receipts-v1"
+                | "execute-plan-v1"
+        )
+    );
+    if !plan_exchange {
+        assert!(env::var_os(chrono_bulk::ENV).is_none(), "{args:?}");
+    }
     let operation = match args.as_slice() {
         [carrier, program, op, dir, id, subcommand, pid]
             if carrier == "exec-with-descriptors-v1" && op == "cli-events-v1" =>
@@ -408,8 +422,23 @@ fn mock() {
             let op = command["args"][0].as_str().unwrap();
             assert_eq!(command["args"], json!([op]));
             assert_eq!(header["expected_sha256"], hash(&[]));
+            let mut business = command["env"].clone();
+            let link = business
+                .as_object_mut()
+                .unwrap()
+                .remove(chrono_bulk::ENV)
+                .map(|text| {
+                    chrono_bulk::Receiver::parse(
+                        op,
+                        text.as_str().unwrap(),
+                        268_435_456,
+                        268_435_456,
+                    )
+                    .unwrap()
+                });
             if op == "endpoint-tests" && fault == "remove-path" {
-                assert_eq!(command["env"], json!({"EMPTY":""}));
+                assert!(link.is_some());
+                assert_eq!(business, json!({"EMPTY":""}));
             } else {
                 assert_eq!(
                     command["env"]["PATH"],
@@ -418,6 +447,26 @@ fn mock() {
             }
             let mut bytes = Vec::new();
             input.read_to_end(&mut bytes).unwrap();
+            if fault == "large-originals" {
+                log(&format!("wire {op} {}", bytes.len()));
+                if bytes.len() > 67_108_864 {
+                    eprintln!("observed command input exceeds 64 MiB");
+                    std::process::exit(2);
+                }
+            }
+            let bytes = if let Some(receiver) = &link {
+                receiver.read(bytes.as_slice()).unwrap()
+            } else {
+                bytes
+            };
+            if fault == "large-originals" {
+                log(&format!("body {op} {}", bytes.len()));
+                match op {
+                    "impact-views-v1" => assert!(bytes.len() > 67_108_864),
+                    "ci-transition-v1" => assert!((66_000_000..67_108_864).contains(&bytes.len())),
+                    _ => {}
+                }
+            }
             let request: Value = serde_json::from_slice(&bytes).unwrap();
             log(op);
             let data = if op == "check-pairs-v1" {
@@ -440,6 +489,16 @@ fn mock() {
                 Vec::new()
             } else {
                 serde_json::to_vec(&observe(&fixture, op, &request)).unwrap()
+            };
+            let data = if let Some(receiver) = &link {
+                let mut wire = Vec::new();
+                receiver.write(&mut wire, &data).unwrap();
+                if fault == "large-originals" {
+                    log(&format!("reply {op} {} {}", data.len(), wire.len()));
+                }
+                wire
+            } else {
+                data
             };
             assert!(data.len() as u64 <= command["output_limit_bytes"].as_u64().unwrap());
             let (exit, stderr) = match (op, fault) {
@@ -494,8 +553,33 @@ fn mock() {
                 );
                 observe_lease(op, &["profile"]);
             }
-            let request: Value = serde_json::from_reader(input).unwrap();
-            println!("{}", single(&fixture, op, &request));
+            if !plan_exchange {
+                let request: Value = serde_json::from_reader(input).unwrap();
+                println!("{}", single(&fixture, op, &request));
+            } else {
+                let receiver = chrono_bulk::Receiver::from_env(op, 268_435_456, 268_435_456)
+                    .unwrap()
+                    .unwrap();
+                let bytes = receiver.read(input).unwrap();
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                let mut body = format!("{}\n", single(&fixture, op, &request)).into_bytes();
+                if op == "execute-plan-v1" && fault.starts_with("terminal-") {
+                    body.resize(67_108_864, b' ');
+                }
+                let mut wire = Vec::new();
+                receiver.write(&mut wire, &body).unwrap();
+                if op == "execute-plan-v1" && fault.starts_with("terminal-") {
+                    assert_eq!(wire.len(), 80);
+                    if fault != "terminal-valid" {
+                        wire[30] ^= 1;
+                    }
+                }
+                io::stdout().write_all(&wire).unwrap();
+                if op == "execute-plan-v1" && fault == "terminal-exit" {
+                    eprint!("project failure after execution");
+                    std::process::exit(9);
+                }
+            }
         }
     }
 }
@@ -688,6 +772,27 @@ fn session(
             json!({"values":{"map":f["documents"]["map"],"projects":f["documents"]["projects"]}})
         }
         "registry-at" | "registry-snapshot" => {
+            if fault == "large-originals" {
+                // Use identical fixed documents on each side. Only the collection query
+                // escapes JSON strings in the original map, pushing the pair over 64 MiB.
+                let mut values = f["documents"].clone();
+                let files = values["map"]["files"].as_array_mut().unwrap();
+                let component = "abcdef0123456789".repeat(12);
+                let suffix: String = (0..19).map(|i| format!("/{i}-{component}")).collect();
+                for i in 0..8_809 {
+                    files.push(json!({"path":format!("docs/{i}{suffix}"),"owner":"host",
+                        "surface":"product","cost":"unknown","edges":[]}));
+                }
+                let originals: std::collections::BTreeMap<_, _> = values
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(path, document)| (path, document.to_string()))
+                    .collect();
+                return Ok(
+                    json!({"effective_path":"config","values":values,"originals":originals}),
+                );
+            }
             if fault == "missing-tool-source" {
                 assert_eq!(q["config"], "config");
                 assert_eq!(q["endpoint"], "candidate");

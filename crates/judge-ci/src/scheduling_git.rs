@@ -260,7 +260,7 @@ pub(crate) fn inventory(entries: BTreeMap<String, Entry>) -> Result<InventoryTre
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 00b3c59ee9d7bcc98ed855a5cb52f92b56d6a342304b77e9c56f07da1a21812e Supply the native request result and child wait status to collected_inputs.
+// verus-boundary d9a1c4b80e1ca941fe310b40166c56b1e1d56d6030ecb75691280438bb7ccf9f Supply the native request result and child wait status to collected_inputs.
 pub(crate) fn read(
     root: &Path,
     profile: &str,
@@ -268,6 +268,7 @@ pub(crate) fn read(
     candidate: &str,
 ) -> Result<Inputs, String> {
     let mut child = Command::new("chrono-harness")
+        .env_remove(chrono_bulk::ENV)
         .current_dir(root)
         .arg("git-facts-v1")
         .stdin(Stdio::piped())
@@ -446,7 +447,7 @@ pub(crate) fn spawn_git(
 
 #[cfg(not(verus_keep_ghost))]
 impl<I: Write, O: Read, C> Connected<I, O, C> {
-    // verus-boundary 53546aa7f8e811b5f5b8587042c7334f446debf36f0522b27b689495b604efe5 Supply local canonicalization and PATH lookup to reader_program and connect the configured git-facts-v1 command to the typed pipes.
+    // verus-boundary 7aa4d3ebff4b0a31d73ed7257cbaca647eb35cafc2df7668c50e54162615ddef Supply local canonicalization and PATH lookup to reader_program and connect the configured git-facts-v1 command to the typed pipes.
     pub fn open(
         root: &Path,
         base: Option<&str>,
@@ -464,6 +465,7 @@ impl<I: Write, O: Read, C> Connected<I, O, C> {
         )?;
         let mut command = Command::new(&program);
         command
+            .env_remove(chrono_bulk::ENV)
             .arg("exec-with-descriptors-v1")
             .arg(&program)
             .arg("git-facts-v1")

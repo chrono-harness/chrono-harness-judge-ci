@@ -228,7 +228,7 @@ pub fn check_receipts<'a, P, T, S>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary eb3b07d33631beff362eb07ec057a0504d98b0b9eebed4eb8f9b7d1c2787d09d Spawn the registered routes process, join the concurrent JSON writer and supply process, identity and decoder observations to accept_reply.
+// verus-boundary 202fa0487b822bf41aff63b092c4337f2227f2cbfd18202635e3e2981d964851 Bind one Routes exchange to the registered process, join its writer and consume successful, identity-checked replies through accept_reply.
 pub(super) fn read<T: serde::de::DeserializeOwned>(
     root: &Path,
     program: &Path,
@@ -236,12 +236,23 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
     request: &(impl Serialize + Sync),
 ) -> Result<T, String> {
     let digest = crate::files::file_identity(program)?.0;
+    let bytes = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+    let exchange = chrono_bulk::Exchange::new(
+        operation,
+        &bytes,
+        67_108_864,
+        67_108_864,
+        chrono_bulk::MAX_BYTES,
+        chrono_bulk::MAX_BYTES,
+    )?;
+    let mut environment = BTreeMap::new();
+    exchange.configure(&mut environment);
     // Each tool observation has its own registered bounds. Join the complete
     // preparation even when a plan must observe several tools in sequence.
     let mut command = crate::storage::command_with_environment(
         &crate::observed::installed(root)?,
         program,
-        Some(&BTreeMap::new()),
+        Some(&environment),
     )?;
     command
         .arg(operation)
@@ -252,9 +263,11 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
     let mut child = command
         .spawn()
         .map_err(|e| format!("start {}: {e}", program.display()))?;
-    let stdin = child.stdin.take().unwrap();
+    use std::io::Write;
+    let mut stdin = child.stdin.take().unwrap();
+    let input = exchange.input(&bytes);
     let (output, sent) = std::thread::scope(|scope| {
-        let writer = scope.spawn(|| serde_json::to_writer(stdin, &request));
+        let writer = scope.spawn(move || stdin.write_all(input));
         (child.wait_with_output(), writer.join())
     });
     let output = output.map_err(|e| e.to_string())?;
@@ -274,7 +287,7 @@ pub(super) fn read<T: serde::de::DeserializeOwned>(
         },
         &digest,
         || Ok(crate::files::file_identity(program)?.0),
-        || crate::codec::decode(&output.stdout),
+        || crate::codec::decode(&exchange.finish(output.stdout)?),
     )
 }
 

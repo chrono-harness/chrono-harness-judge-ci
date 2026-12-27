@@ -286,9 +286,9 @@ where
 
 /// Forward lifecycle and trace events to the diagnostics executable selected by the host.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e0d2fa43c647affa6e4485494029378f641d41e6d773656414d486e442aff0b3 Supply native logging metadata and descriptor presence to launch_cli and report the original error through finish.
+// verus-boundary 462ea6a5cff13f1b96c415732e6f079deff2a805bbacf37de56dfe1b13e535bd Supply native logging metadata and descriptor presence to launch_cli and report the original error through finish.
 pub fn cli(run: impl FnOnce() -> u8) -> u8 {
-    // verus-boundary 039a02f3703f010f943987ead0dba74e6a9f4877ac33438126435fcabd3f24eb Bind the selected transport and local_program, admit cli_ready and relay through after_success before checking the joined child with logged_exit.
+    // verus-boundary 3043a76af39986e8d464c002ab229deef13ffda6ba226e16e828f8e54e2b4e35 Bind the selected transport and local_program, admit cli_ready and relay through after_success before checking the joined child with logged_exit.
     fn logged(root: &Path, inherited: bool, run: impl FnOnce() -> u8) -> Result<u8, String> {
         let local = root.join(".chrono-harness/bin/chrono-diagnostics");
         let program = crate::observed::local_program(local.is_file(), local, || {
@@ -301,6 +301,7 @@ pub fn cli(run: impl FnOnce() -> u8) -> u8 {
             std::process::Command::new(program)
         };
         let mut child = command
+            .env_remove(chrono_bulk::ENV)
             .arg("cli-events-v1")
             .arg(root)
             .arg("chrono-judge-ci")
