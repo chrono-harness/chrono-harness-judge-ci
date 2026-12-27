@@ -185,7 +185,7 @@ pub(crate) fn migration_report<'a,T,F: FnOnce(&'a String,u64)->Result<T,String>>
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 2cdda1650b38854c85386ee9ab21fa3a3bdc11c192d042885a98c93c199b79da Decode the wire request for dispatch, project provider data and migration_report into the manifest, and pass registered unit originals to the native reader.
+// verus-boundary 9aac8604d60e67a32ef59b944d6d782faf98a416eb6b639c21bdd3ae441208ee Decode the wire request for dispatch, project provider data and migration_report into the manifest, and pass registered unit originals to the native reader.
 pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
     dispatch(
         decode::<Query<Original>>(input)?,
@@ -268,17 +268,18 @@ pub fn query(root: &Path, input: &[u8]) -> Result<Value, String> {
                 .transpose()
                 .map_err(|e| e.to_string())?
                 .unwrap_or_default();
-            let mapped = |original: &Original, limit| {
-                read_bounded(
-                    root,
-                    &original_path(root, original, Some(&transport))?,
-                    limit,
-                )
-            };
-            let bytes = mapped(&report, limit.report_bytes)?;
+            let path = original_path(root, &report, Some(&transport))?;
+            let bytes = read_bounded(root, &path, limit.report_bytes)?;
             let accepted = admitted_report(&bytes, &sha256(&bytes), &report.sha256)
                 .ok_or_else(|| format!("unit {unit} report digest mismatch"))?;
-            unit_originals(root, &config, &unit, accepted, Some(&transport), mapped)?;
+            unit_originals(
+                root,
+                &config,
+                &unit,
+                accepted,
+                Some(&transport),
+                |path, limit| read_bounded(root, path, limit),
+            )?;
             Ok(object!({"unit":unit,"report_sha256":report.sha256}))
         },
     )

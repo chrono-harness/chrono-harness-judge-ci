@@ -2536,6 +2536,7 @@ mod publication {
         );
         assert_eq!(aggregate["evidence"]["reports"][0]["status"], "verified");
         assert!(calls.iter().any(|op| op == "scoped-reference-publication"));
+        assert_eq!(count(&calls, "resolve-original"), 1);
         assert_eq!(count(&calls, "restore-scoped-process"), 1);
         assert_eq!(count(&calls, "expand-record"), 2);
         for (fault, message) in [
