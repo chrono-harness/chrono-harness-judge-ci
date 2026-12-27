@@ -341,3 +341,56 @@ fn only_the_full_registration_transition_requests_a_bounded_member() {
     );
     assert_eq!(full(member).unwrap(), original);
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn collection_uses_the_impact_flag_on_both_reads_and_keeps_the_wire_limit() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let original = json!({"request_id":"id", "commits":["a", "b"], "outcome":{"needed":["setup"]}});
+    let raw = serde_json::to_vec(&original).unwrap();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(&raw).unwrap();
+    let member = gzip.finish().unwrap();
+    let query = Query::full(
+        Path::new("."),
+        &json!({"protocol":{"timeout_seconds":7,"stdout_limit_bytes":67108864}}),
+    )
+    .unwrap();
+    for migration in [Value::Null, json!({"units":["setup"]})] {
+        let request = json!({"operation":{"mode":"ci-collection","migration":migration}});
+        for reply in [member.clone(), raw.clone()] {
+            let actual: Value = query
+                .read_with(
+                    "chrono-judge-registration",
+                    "impact-views-v1",
+                    &request,
+                    |cmd, bytes| {
+                        assert_eq!(cmd.env["CHRONO_IMPACT_VIEWS_GZIP"], "1");
+                        assert!(!cmd.env.contains_key("CHRONO_CI_TRANSITION_GZIP"));
+                        assert_eq!(cmd.output_limit_bytes, 67108864);
+                        assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap(), request);
+                        Ok((0, reply, vec![]))
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual, original);
+        }
+    }
+    for mode in ["ci-collection-other", "workflow"] {
+        let request = json!({"operation":{"mode":mode}});
+        assert!(
+            query
+                .read_with::<Value>(
+                    "chrono-judge-registration",
+                    "impact-views-v1",
+                    &request,
+                    |cmd, _| {
+                        assert!(!cmd.env.contains_key("CHRONO_IMPACT_VIEWS_GZIP"));
+                        Ok((0, member.clone(), vec![]))
+                    }
+                )
+                .is_err()
+        );
+    }
+}

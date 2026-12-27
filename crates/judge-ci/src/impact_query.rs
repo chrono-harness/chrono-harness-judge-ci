@@ -140,7 +140,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    // verus-boundary bf5276fb35f625623a4327f82569512d4070c80c4641f258ec7fc5bbe09119e2 Bind the transition_budget request to the installed command and decode only successful query_stream bytes.
+    // verus-boundary 9facf352fea58cabde88c51bc91a1d85b636fc544857aae49f66a93e224fca5b Extract the JSON mode fields and supply installed process streams to query_stream and decode_reply.
     pub fn read_with<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -148,16 +148,14 @@ impl<'a> Query<'a> {
         request: &Value,
         invoke: impl FnOnce(CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String>,
     ) -> Result<T, String> {
-        let budget = transition_budget(
+        let flag = reply_flag(
             program,
             operation,
             request.get("mode").and_then(Value::as_str),
-            self.limit,
+            request.pointer("/operation/mode").and_then(Value::as_str),
         );
         let mut env = self.env.clone();
-        if budget.is_some() {
-            env.insert("CHRONO_CI_TRANSITION_GZIP".into(), "1".into());
-        }
+        request_member(&mut env, flag);
         let command = CommandSpec {
             program: program.into(),
             args: vec![operation.into()],
@@ -173,32 +171,23 @@ impl<'a> Query<'a> {
                 |cause| format!("{program} {operation} exited {exit}: {}", cause.trim_end()),
             )
         })?;
-        let stdout = match budget {
-            Some(limit) => decode_transition(stdout, limit)?,
-            None => stdout,
-        };
+        let stdout = decode_reply(flag, stdout, self.limit, inflate_member)?;
         crate::codec::decode(&stdout)
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 3e7cedcdce5e733497b15641bb8121a01025c648ad6ff93a2cd4bd7a6f5b85f6 Decode one negotiated gzip member with a sentinel byte. The buffered reader leaves any trailing input for complete_member.
-fn decode_transition(bytes: Vec<u8>, limit: u32) -> Result<Vec<u8>, String> {
+// verus-boundary 05cd5098b1ca88e6dabf8c584f7a2fb50bf98ac09943e3299510d85a2120387e Read one gzip member with a bounded external codec and return the unconsumed byte count to decode_reply.
+fn inflate_member(bytes: Vec<u8>, bound: u64) -> Result<(Vec<u8>, usize), String> {
     use std::io::Read;
-    if !gzip_transition(&bytes) {
-        return Ok(bytes);
-    }
     let mut member = flate2::bufread::GzDecoder::new(bytes.as_slice());
     let mut decoded = Vec::new();
     member
         .by_ref()
-        .take(u64::from(limit) + 1)
+        .take(bound)
         .read_to_end(&mut decoded)
         .map_err(|e| format!("invalid CI transition gzip: {e}"))?;
-    if !complete_member(decoded.len(), limit, member.into_inner().len()) {
-        return Err("oversized CI transition or trailing gzip data".into());
-    }
-    Ok(decoded)
+    Ok((decoded, member.into_inner().len()))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -280,35 +269,81 @@ pub fn process_streams<T>(failure:Option<String>, streams:T) -> (out:Result<T,St
     match failure { Some(error) => Err(error), None => Ok(streams) }
 }
 
-/// The Runner bounds the encoded stream. Each decoded endpoint gets at most one
-/// stream budget, including the transition's shared evidence in the total.
-fn transition_budget(program: &str, operation: &str, mode: Option<&str>, limit: usize)
-    -> (out: Option<u32>)
+/// Both full planning requests carry two interpreted endpoints and their Git evidence.
+fn reply_flag(program: &str, operation: &str, mode: Option<&str>, nested: Option<&str>)
+    -> (flag: Option<&'static str>)
     ensures
-        out.is_some() == (program@ == "chrono-judge-registration"@ && operation@ == "ci-transition-v1"@
-            && mode.is_some() && mode.unwrap()@ == "full-schedule"@),
-        out.is_some() ==> out.unwrap() as int == 2 * (if limit <= 67108864 { limit as int } else { 67108864int }),
+        flag == if program@ == "chrono-judge-registration"@ &&
+            operation@ == "ci-transition-v1"@ && mode.is_some() && mode.unwrap()@ == "full-schedule"@ {
+            Some("CHRONO_CI_TRANSITION_GZIP")
+        } else if program@ == "chrono-judge-registration"@ &&
+            operation@ == "impact-views-v1"@ && nested.is_some() && nested.unwrap()@ == "ci-collection"@ {
+            Some("CHRONO_IMPACT_VIEWS_GZIP")
+        } else { None },
 {
-    if program == "chrono-judge-registration" && operation == "ci-transition-v1"
-        && mode == Some("full-schedule") {
-        Some(if limit <= 67108864 { 2 * (limit as u32) } else { 134217728 })
+    if program != "chrono-judge-registration" { None }
+    else if operation == "ci-transition-v1" && mode == Some("full-schedule") {
+        Some("CHRONO_CI_TRANSITION_GZIP")
+    } else if operation == "impact-views-v1" && nested == Some("ci-collection") {
+        Some("CHRONO_IMPACT_VIEWS_GZIP")
+    } else { None }
+}
+
+fn request_member(env: &mut std::collections::BTreeMap<String, String>, flag: Option<&str>)
+    requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
+        vstd::std_specs::btree::btree_map_inv(old(env)),
+    ensures final(env).deep_view() == match flag {
+        Some(key) => old(env).deep_view().insert(key@, "1"@),
+        None => old(env).deep_view(),
+    },
+{
+    if let Some(key) = flag { env.insert(key.to_string(), "1".to_string()); }
+}
+
+/// Probe exactly one byte past the decoded budget to distinguish EOF from overflow.
+fn read_budget(limit: usize) -> (bound: u64)
+    ensures bound as int == 2 * (if limit <= 67108864 { limit as int } else { 67108864int }) + 1,
+{
+    if limit <= 67108864 { 2 * (limit as u64) + 1 } else { 134217729 }
+}
+
+spec fn is_member(flag: Option<&str>, bytes: Seq<u8>) -> bool {
+    flag.is_some() && bytes.len() >= 2 && bytes[0] == 31 && bytes[1] == 139
+}
+
+fn decode_reply<F>(flag: Option<&str>, bytes: Vec<u8>, limit: usize, inflate: F)
+    -> (out: Result<Vec<u8>,String>)
+    where F: FnOnce(Vec<u8>,u64) -> Result<(Vec<u8>,usize),String>,
+    requires forall|n:u64| #[trigger] inflate.requires((bytes,n)),
+    ensures
+        !is_member(flag, bytes@) ==> out == Ok::<Vec<u8>, String>(bytes),
+        is_member(flag, bytes@) ==> exists|bound:u64, reply:Result<(Vec<u8>,usize),String>|
+            #[trigger] inflate.ensures((bytes,bound),reply) &&
+            bound as int == 2 * (if limit <= 67108864 { limit as int } else { 67108864int }) + 1 &&
+            match reply {
+                Err(error) => out == Err::<Vec<u8>,String>(error),
+                Ok((data,trailing)) => if data@.len() < bound && trailing == 0 {
+                    out == Ok::<Vec<u8>,String>(data)
+                } else {
+                    out matches Err(message) && message@ == "oversized CI transition or trailing gzip data"@
+                },
+            },
+{
+    if flag.is_none() || bytes.len() < 2 || bytes[0] != 31 || bytes[1] != 139 {
+        return Ok(bytes);
+    }
+    let bound = read_budget(limit);
+    let reply = inflate(bytes, bound);
+    let (decoded, trailing) = match reply {
+        Ok(pair) => pair,
+        Err(error) => return Err(error),
+    };
+    if decoded.len() >= bound as usize || trailing != 0 {
+        Err("oversized CI transition or trailing gzip data".to_string())
     } else {
-        None
+        Ok(decoded)
     }
 }
-
-fn gzip_transition(bytes: &[u8]) -> (compressed: bool)
-    ensures compressed == (bytes@.len() >= 2 && bytes@[0] == 31 && bytes@[1] == 139),
-{
-    bytes.len() >= 2 && bytes[0] == 31 && bytes[1] == 139
-}
-
-fn complete_member(length: usize, limit: u32, trailing: usize) -> (valid: bool)
-    ensures valid == (length as int <= limit as int && trailing == 0),
-{
-    length <= limit as usize && trailing == 0
-}
-
 /// Tree projections, impact closures and source plans can cover every path.
 pub fn output_limit(operation: &str, configured: usize) -> (limit: usize)
     ensures limit == if operation@ == "filemap-tree-view-v1"@ || operation@ == "closure-v1"@
