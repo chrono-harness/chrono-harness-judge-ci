@@ -945,6 +945,14 @@ fn session(
         "retain-original-text" => {
             let directory = ".chrono-harness/state/preparation/";
             assert_eq!(q["directory"], directory);
+            if q["prefix"] == "ci-response" {
+                let text = q["text"].as_str().unwrap();
+                let sha = hash(text.as_bytes());
+                let path = format!("{directory}ci-response-{sha}.json");
+                fs::create_dir_all(directory).unwrap();
+                fs::write(&path, text).unwrap();
+                return Ok(json!({"path":path,"sha256":sha}));
+            }
             assert_eq!(q["prefix"], "git-facts");
             let text = q["text"].as_str().unwrap();
             assert_eq!(serde_json::from_str::<Value>(text).unwrap(), f["facts"]);
@@ -991,6 +999,14 @@ fn session(
                 )
             {
                 assert_eq!(hash(&fs::read(path).unwrap()), q["original"]["sha256"]);
+            } else if path.starts_with(".chrono-harness/state/preparation/ci-response-") {
+                assert_eq!(
+                    path,
+                    format!(
+                        ".chrono-harness/state/preparation/ci-response-{}.json",
+                        q["original"]["sha256"].as_str().unwrap()
+                    )
+                );
             } else if path != ".chrono-harness/state/retained-report" {
                 let digest = hash(&serde_json::to_vec(&f["facts"]).unwrap());
                 assert_eq!(q["original"]["sha256"], digest);

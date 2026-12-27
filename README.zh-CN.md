@@ -72,6 +72,8 @@ scoped 计划从已安装的 routes 查询。调度和回放使用 `scoped-opera
 
 CI 通过 `chrono-bulk` 调用 Registration、FILEMAP、Routes 和 Projects。调用方也可以在 `requirements-v1` 及其 `--full-evidence` 模式使用该协议。调用方只为当前子进程设置 `CHRONO_BULK_V1`。请求和响应分别判断，小于 64 MiB 且不超过相应管道预算时直接传原文。否则在专用文件中传原文，用 80 字节回执绑定本次调用、操作、方向、文件身份、长度和 SHA-256。子进程失败或回执损坏时拒绝结果，不重放操作。未协商时命令行沿用标准输入和输出。
 
+准备好的 `chrono-ci-judge/v1` 和 `chrono-ci-judge/v2` 请求中，能读回裁决原件的 Runner 可将 `observations.ci_response_original` 设为 `chrono-ci-response/v1`，沿用 `git_facts_directory` 与 `git_facts_output_limit_bytes`。未声明时保留原响应格式。按需保留 Git 原件并压缩选测说明后，如果最终 JSON 连同换行符超过 stdout 预算或达到 64 MiB，就保存完整原件。唯一的 `ci.response-original` 结果保留判定状态。`evidence.response_original` 给出准备目录中的路径、包含换行符的长度和 SHA-256。读取时拒绝超过 64 MiB、冲突、递归引用、文件缺失或头部不符的原件。收集端保留真实 stdout，并让报告、双流和各层原件共用同一报告预算。回执超过预算时报错，不能为找回缺失响应而重跑任务。
+
 传输上限为每方向 256 MiB。`requirements-v1` 请求仍限 1 MiB。Registration 的完整调度和收集响应仍限管道预算的两倍，最高 128 MiB。针对已安装的生产者，保留 `CHRONO_CI_TRANSITION_FILE` 和 `CHRONO_CI_COLLECTION_FILE` 专用文件，拒绝多份响应文件。进程输出、证据和报告的独立限额保持生效。
 
 scoped CI 把原请求的绑定字段及报告路径交给 routes 生成计划，收集时用 `check-scoped-plan-v1` 校验原件。生产 Cargo 清单仅按 JSON 协议消费 routes。源码库存与所选根的组合验证由 runner 和 routes 分别维护。

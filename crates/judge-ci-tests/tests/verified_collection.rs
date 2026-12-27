@@ -2584,6 +2584,25 @@ mod report_inventory {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn response_transfer_counts_the_terminal_lf_and_keeps_the_independent_reader_bound() {
+    use chrono_judge_ci::originals::response_file;
+    let offer = Some("chrono-ci-response/v1");
+    let cap = 64 * 1024 * 1024;
+    assert_eq!(response_file(offer, Some(768), 768), Ok(false));
+    assert_eq!(response_file(offer, Some(768), 769), Ok(true));
+    assert_eq!(response_file(offer, Some(cap), cap - 1), Ok(false));
+    assert_eq!(response_file(offer, Some(cap), cap), Ok(true));
+    assert!(response_file(offer, Some(cap), cap + 1).is_err());
+    assert!(response_file(offer, Some(cap + 1), cap).is_err());
+    assert!(response_file(offer, Some(0), 1).is_err());
+    assert!(response_file(offer, Some(cap + 1), cap + 1).is_err());
+    assert!(response_file(offer, None, 769).is_err());
+    assert_eq!(response_file(None, Some(768), 769), Ok(false));
+    assert_eq!(response_file(None, Some(cap + 1), cap), Ok(false));
+    assert_eq!(response_file(Some("other"), Some(768), 769), Ok(false));
+}
+
+#[test]
 fn large_git_observations_keep_the_original_failed_verdict() {
     use chrono_judge_ci::{
         Response,
