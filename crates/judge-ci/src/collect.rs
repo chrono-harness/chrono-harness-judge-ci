@@ -622,6 +622,25 @@ pub fn restore_stream<E>(remaining: &mut u64, reply: Result<Vec<u8>,E>) -> (out:
     Ok(raw)
 }
 
+/// Preserve the exact resolved path alongside the bytes read under this budget.
+/// Resolution failure cannot start a read or be replaced by a read error.
+fn read_resolved<F:FnOnce(&String,u64)->Result<Vec<u8>,String>>(
+    resolved: Result<String,String>, limit: u64, read: F,
+) -> (out: Result<(String,Vec<u8>),String>)
+    requires resolved is Ok ==> read.requires((&resolved.unwrap(),limit)),
+    ensures match resolved {
+        Err(e) => out == Err(e),
+        Ok(path) => match out {
+            Err(e) => read.ensures((&path,limit),Err(e)),
+            Ok((used,raw)) => used == path && read.ensures((&path,limit),Ok(raw)),
+        },
+    },
+{
+    let path = resolved?;
+    let bytes = read(&path,limit)?;
+    Ok((path,bytes))
+}
+
 /// A reference is a locator. Charge the referenced report, never the locator.
 fn load_report<T,P,F:FnOnce(T,u64)->Result<(T,P,Vec<u8>),String>>(
     retained: bool, published: T, inline: &[u8], limit: u64, load: F,
@@ -1853,20 +1872,25 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 47c7ce42a2affd036918d3cd3e0b0566ff843857d25d4962b07220b4c88136c0 Decode the native report and binding. Supply observed paths, bytes and replies to load_report, admit_preparation, restore_process and bind_git_original.
+// verus-boundary bf99296efe60b994ad870f469e046dfe7cb0495e599e05e1e495861a0f48daa0 Resolve each original through storage, supplying read_resolved with the native reader and bounded_original. Decode observations for load_report, admit_preparation, restore_process and bind_git_original.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
     unit: &str,
     bytes: &[u8],
     transport: Option<&ArtifactTransport>,
-    mut read: impl FnMut(&Original, u64) -> Result<Vec<u8>, String>,
+    mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
 ) -> Result<UnitOriginals, String> {
-    let mut read = |o: &Original, limit: u64| -> Result<Vec<u8>, String> {
-        originals::original_path(root, o, transport)?;
-        let raw = read(o, limit)?;
-        verified_collection::bounded_original(raw, limit)
-            .map_err(|_| format!("unit original digest/limit mismatch: {}", o.path))
+    let mut load = |o: &Original, limit: u64| {
+        read_resolved(
+            originals::original_path(root, o, transport),
+            limit,
+            |path, limit| {
+                let raw = read(path, limit)?;
+                verified_collection::bounded_original(raw, limit)
+                    .map_err(|_| format!("unit original digest/limit mismatch: {}", o.path))
+            },
+        )
     };
     let published = json(bytes)?;
     let retained_streams = units::reference_publication(root, config)?;
@@ -1887,10 +1911,8 @@ pub fn unit_originals(
         |published, limit| {
             let reference: ReportReference =
                 serde_json::from_value(published).map_err(|e| e.to_string())?;
-            let (path, raw) = restore_reference(&reference.schema, || {
-                let path = originals::original_path(root, &reference.original, transport)?;
-                Ok((path, read(&reference.original, limit)?))
-            })?;
+            let (path, raw) =
+                restore_reference(&reference.schema, || load(&reference.original, limit))?;
             let admitted =
                 requirements::admitted_report(&raw, &sha256(&raw), &reference.original.sha256)
                     .ok_or_else(|| format!("original report digest mismatch: {unit} ({path})"))?;
@@ -1919,6 +1941,7 @@ pub fn unit_originals(
         .observations
         .get("preparation")
         .filter(|b| b.is_object());
+    let mut read = |o: &Original, limit| load(o, limit).map(|(_, bytes)| bytes);
     let admitted = admit_preparation(
         preparation,
         &original.scope,
@@ -2312,7 +2335,7 @@ fn collect_checked(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e6c500a793cb7942fb5305e6ce3d55faef08a1929cb3571e1f79aca11940e542 Read bounded report bytes and supply observed digest and artifact policy to restore_input before unit_originals and validate_producer.
+// verus-boundary b9fc6189ffe254ad626170f4b2a3c3ba634d5e873128071bc8eccb2b65b43e0d Read bounded report bytes and supply observed digest and artifact policy to restore_input before unit_originals and validate_producer.
 fn read_unit_input(
     req: &Request,
     input: &originals::ReportInput,
@@ -2345,12 +2368,10 @@ fn read_unit_input(
                 &input.unit,
                 admitted,
                 input.artifacts.as_ref(),
-                |o, limit| {
-                    let path =
-                        originals::original_path(&req.host_root, o, input.artifacts.as_ref())?;
+                |path, limit| {
                     read(
                         &req.host_root,
-                        &path,
+                        path,
                         p,
                         "report_bytes (original/stream budget)",
                         limit,
