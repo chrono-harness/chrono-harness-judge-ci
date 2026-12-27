@@ -51,13 +51,16 @@
       "requirement": "judge-ci/scoped-unit-collection",
       "tag": "v0.2.2",
       "change": "fixed",
-      "state": "planned",
+      "state": "ready",
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-judge-ci/pull/400",
         "https://github.com/chrono-harness/chrono-harness-judge-ci/actions/runs/52093048996",
         "https://github.com/chrono-harness/chrono-harness-judge-ci/pull/402",
         "https://github.com/chrono-harness/chrono-harness-judge-ci/actions/runs/52096403670",
-        "https://github.com/chrono-harness/chrono-harness-judge-ci/issues/396"
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/pull/403",
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/actions/runs/52101292624",
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/issues/396#issuecomment-8117896149",
+        "https://github.com/chrono-harness/chrono-harness-judge-ci/issues/396#issuecomment-8119201326"
       ]
     }
   ]
