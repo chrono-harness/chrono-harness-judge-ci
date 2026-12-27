@@ -6,7 +6,7 @@
 
 在仓库根目录运行 `mise exec -- ./check.sh`。本仓的 mise 配置固定 Verus 版本，按变更验证 CI 原件准入与汇总。
 
-产品和测试从本仓源码与 crates.io 锁文件独立构建。运行时通过宿主安装的 `chrono-harness` 获取固定两端的 Git 事实、原进程回执、受保留策略管理的文件和准备阶段身份，通过 `chrono-judge-routes` 查询执行单元、计划与回执。本仓开发环境使用本仓 mise 配置中的发行版本及 SHA-256。
+产品和测试从本仓源码、锁定的 crates.io 包和固定 Git 提交的 chrono-bulk独立构建。运行时通过宿主安装的 `chrono-harness` 获取固定两端的 Git 事实、原进程回执、受保留策略管理的文件和准备阶段身份，通过 `chrono-judge-routes` 查询执行单元、计划与回执。本仓开发环境使用本仓 mise 配置中的发行版本及 SHA-256。
 
 ## 首次使用
 
@@ -69,6 +69,10 @@ scoped 计划从已安装的 routes 查询。调度和回放使用 `scoped-opera
 完整 CI 调度与收集调用 routes 的 `full-operations-v1`。它们传入各端点已解释的登记和当前测试的操作绑定，包括历史解释结果。调度核对所有测试的单元归属，收集回放原始操作顺序。完整收集先校验登记路径和父目录，再用操作系统解析链接并比较规范路径。Verus 判法使用该路径比较结果和 JSON 解码得到的声明版本与摘要。只有声明一致才读取真实文件并比较 SHA-256，文件读取失败沿用原诊断。
 
 完整与 scoped CI 都将两端的登记、受影响节点和有序操作提交给 routes 的 `source-plan-v1`。judge-ci 核对返回的提交与 Git 绑定，将 routes 的读取按实际发生顺序写入 `git_facts`，并将其判定错误交给调用方。
+
+CI 通过 `chrono-bulk` 调用 Registration、FILEMAP、Routes 和 Projects。调用方也可以在 `requirements-v1` 及其 `--full-evidence` 模式使用该协议。调用方只为当前子进程设置 `CHRONO_BULK_V1`。请求和响应分别判断，小于 64 MiB 且不超过相应管道预算时直接传原文。否则在专用文件中传原文，用 80 字节回执绑定本次调用、操作、方向、文件身份、长度和 SHA-256。子进程失败或回执损坏时拒绝结果，不重放操作。未协商时命令行沿用标准输入和输出。
+
+传输上限为每方向 256 MiB。`requirements-v1` 请求仍限 1 MiB。Registration 的完整调度和收集响应仍限管道预算的两倍，最高 128 MiB。针对已安装的生产者，保留 `CHRONO_CI_TRANSITION_FILE` 和 `CHRONO_CI_COLLECTION_FILE` 专用文件，拒绝多份响应文件。进程输出、证据和报告的独立限额保持生效。
 
 scoped CI 把原请求的绑定字段及报告路径交给 routes 生成计划，收集时用 `check-scoped-plan-v1` 校验原件。生产 Cargo 清单仅按 JSON 协议消费 routes。源码库存与所选根的组合验证由 runner 和 routes 分别维护。
 

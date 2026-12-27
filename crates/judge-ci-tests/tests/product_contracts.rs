@@ -232,6 +232,17 @@ mod publication {
             global: bool,
             fault: &str,
         ) -> (std::process::Output, Vec<String>) {
+            self.launch_with(args, input, global, fault, None)
+        }
+
+        fn launch_with(
+            &self,
+            args: &[&str],
+            input: &[u8],
+            global: bool,
+            fault: &str,
+            exchange: Option<&chrono_bulk::Exchange>,
+        ) -> (std::process::Output, Vec<String>) {
             let mut fixture = self.data.clone();
             fixture["fault"] = json!(fault);
             fixture["global"] = json!(global);
@@ -243,6 +254,11 @@ mod publication {
                 .current_dir(&self.root)
                 .env_clear()
                 .env("PATH", self.root.join(".chrono-harness/bin"));
+            if let Some(link) = exchange {
+                let mut env = std::collections::BTreeMap::new();
+                link.configure(&mut env);
+                command.envs(env);
+            }
             if fault == "cli-carrier" {
                 command.env("CHRONO_PROCESS_FDS", "7,11");
             }
@@ -2587,6 +2603,11 @@ mod publication {
         );
         reject(&f, "reply-order", "unexpected operation or receipt build");
         reject(&f, "reply-blocked", "unexpected operation or receipt build");
+        reject(&f, "terminal-bad", "receipt mismatch");
+        reject(&f, "terminal-exit", "project failure after execution");
+        let (result, calls) = f.judge(&f.request, "terminal-valid");
+        assert_eq!(result["status"], "passed", "{result}");
+        assert_eq!(count(&calls, "execute-plan-v1"), 1);
         reject(
             &f,
             "reply-ordinary",
@@ -3168,6 +3189,111 @@ mod publication {
             }
         }
         assert_eq!(observed, expected);
+        f.finish();
+    }
+
+    #[test]
+    fn requirements_cli_replies_match_and_bad_file_requests_stop_before_queries() {
+        let f = Fixture::new("requirements-transfer");
+        let args = ["requirements-v1", "--full-evidence"];
+        let mut input =
+            serde_json::to_vec(&json!({"operation":"full-schedule","base":f.data["base"],
+            "candidate":f.data["head"],"profile":"profile"}))
+            .unwrap();
+        input.resize(512, b' ');
+        let (plain, _) = f.launch(&args, &input, false, "");
+        assert!(
+            plain.status.success() && plain.stdout.len() > 128,
+            "{plain:?}"
+        );
+        for (req, rep) in [(128, 128), (512, 128), (128, 1 << 20), (512, 1 << 20)] {
+            let exchange =
+                chrono_bulk::Exchange::new(args[0], &input, req, rep, 1 << 20, 1 << 20).unwrap();
+            let wire = exchange.input(&input);
+            assert_eq!(wire == input, req == 512);
+            let (out, calls) = f.launch_with(&args, wire, false, "", Some(&exchange));
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{out:?} {calls:?}"
+            );
+            assert_eq!(
+                out.stdout.starts_with(chrono_bulk::RECEIPT_PREFIX),
+                rep == 128
+            );
+            assert_eq!(exchange.finish(out.stdout).unwrap(), plain.stdout);
+            assert_eq!(count(&calls, "ci-transition-v1"), 1);
+        }
+        for size in [512, 1_048_577] {
+            input.resize(size, b' ');
+            let exchange =
+                chrono_bulk::Exchange::new(args[0], &input, 128, 128, 2 << 20, 1 << 20).unwrap();
+            let mut wire = exchange.input(&input).to_vec();
+            if size == 512 {
+                wire[30] ^= 1;
+            }
+            let (out, calls) = f.launch_with(&args, &wire, false, "", Some(&exchange));
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(
+                out.stdout.is_empty() && out.stderr.starts_with(b"E_REQUIREMENTS: "),
+                "{out:?}"
+            );
+            assert_eq!(count(&calls, "git-facts-v1"), 0);
+        }
+        f.finish();
+    }
+
+    #[test]
+    fn full_requirements_keep_selection_when_escaped_originals_cross_the_runner_bound() {
+        let f = Fixture::new("large-originals");
+        fs::write(f.root.join(UNIT), b"selected original").unwrap();
+        for operation in ["full-schedule", "full-collect"] {
+            let mut request = json!({"operation":operation,"profile":"profile",
+                "base":f.data["base"],"candidate":f.data["head"]});
+            if operation == "full-collect" {
+                request["context"] = json!("ctx");
+                request["scope"] = json!({"kind":"collect","manifest":MANIFEST});
+            }
+            let started = std::time::Instant::now();
+            let (reply, calls) = f.run(
+                json!({"entry":"query","request":request}),
+                "large-originals",
+            );
+            let elapsed = started.elapsed();
+            let measurements: Vec<_> = calls
+                .iter()
+                .filter(|s| {
+                    s.starts_with("wire ") || s.starts_with("body ") || s.starts_with("reply ")
+                })
+                .collect();
+            eprintln!("{operation} {elapsed:?} {measurements:?}");
+            assert_eq!(reply["global_selected"], json!(["test:app"]));
+            assert_eq!(reply["required_units"], json!(["ci"]));
+            assert_eq!(count(&calls, "execute-plan-v1"), 0);
+            assert_eq!(count(&calls, "source-plan-v1"), 1);
+            let sizes = |prefix: &str| {
+                calls
+                    .iter()
+                    .filter_map(|line| line.strip_prefix(prefix))
+                    .map(|n| n.parse::<usize>().unwrap())
+                    .collect::<Vec<_>>()
+            };
+            if operation == "full-collect" {
+                assert_eq!(sizes("wire impact-views-v1 "), [80, 80]);
+                assert!(
+                    sizes("body impact-views-v1 ")
+                        .iter()
+                        .all(|&n| n > 67_108_864)
+                );
+                assert_eq!(count(&calls, "impact-views-v1"), 2);
+                assert_eq!(count(&calls, "retain-read"), 1);
+            } else {
+                assert_eq!(
+                    sizes("wire ci-transition-v1 "),
+                    sizes("body ci-transition-v1 ")
+                );
+                assert_eq!(count(&calls, "ci-transition-v1"), 1);
+            }
+        }
         f.finish();
     }
 

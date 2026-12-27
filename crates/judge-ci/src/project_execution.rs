@@ -255,7 +255,7 @@ pub fn receive_project_diagnostics(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 7189915286d1dec3e3791eb4d3aa30e2a4105372ab056137058a7ebd18cef6e6 Join the projects process and its stream workers and provide their outcomes to accept_projects and admit_ordered with Results::validate.
+// verus-boundary 84f106c00cf6f65ee41e80f8c9e0f8e247446f7781a49730637b1a3439ece1f0 Join one projects process and its workers. Recover the terminal exchange only after accept_projects admits the process and use admit_ordered with Results::validate.
 pub(super) fn execute(
     root: &Path,
     plan: &Execution,
@@ -279,10 +279,21 @@ pub(super) fn execute(
         },
         diagnostics,
     };
+    let payload = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    let exchange = chrono_bulk::Exchange::new(
+        "execute-plan-v1",
+        &payload,
+        67_108_864,
+        67_108_864,
+        chrono_bulk::MAX_BYTES,
+        chrono_bulk::MAX_BYTES,
+    )?;
+    let mut environment = plan.environment.clone();
+    exchange.configure(&mut environment);
     let mut command = crate::storage::command_with_environment(
         &crate::observed::installed(root)?,
         &projects,
-        Some(&plan.environment),
+        Some(&environment),
     )?;
     command
         .arg("execute-plan-v1")
@@ -294,14 +305,21 @@ pub(super) fn execute(
         .spawn()
         .map_err(|e| format!("start {}: {e}", projects.display()))?;
     let mut stdin = child.stdin.take().unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let input = exchange.input(&payload);
     let (sent, reply, diagnostic) = std::thread::scope(|scope| {
         let send = scope.spawn(move || {
-            serde_json::to_writer(&mut stdin, &request).map_err(|e| e.to_string())?;
+            stdin.write_all(input).map_err(|e| e.to_string())?;
             stdin.flush().map_err(|e| e.to_string())
         });
-        let read = scope.spawn(move || serde_json::from_reader::<_, Reply>(BufReader::new(stdout)));
+        let read = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut wire = Vec::new();
+            // Keep one excess byte and drain the child before judging its exit.
+            stdout.by_ref().take(67_108_864).read_to_end(&mut wire)?;
+            std::io::copy(&mut stdout, &mut std::io::sink())?;
+            Ok(wire)
+        });
         let diagnostic =
             receive_project_diagnostics(stderr, crate::diagnostic_session::Stderr, errors);
         (send.join(), read.join(), diagnostic)
@@ -324,6 +342,11 @@ pub(super) fn execute(
             crate::route_query::admit_ordered(
                 reply
                     .map_err(|_| "projects result reader panicked")?
+                    .map_err(|e| e.to_string())
+                    .and_then(|wire| exchange.finish(wire))
+                    .and_then(|body| {
+                        serde_json::from_slice::<Reply>(&body).map_err(|e| e.to_string())
+                    })
                     .map_err(|e| format!("invalid projects result: {e}")),
                 |result| result.results.validate(plan),
             )

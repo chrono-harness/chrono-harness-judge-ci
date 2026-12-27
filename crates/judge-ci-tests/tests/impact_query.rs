@@ -62,7 +62,18 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
             .unwrap()
             .with_git_environment(&observation)
             .unwrap()
-            .read_with::<Value>("filemap", "endpoint-tests", &request, |spec, _| {
+            .read_with::<Value>("filemap", "endpoint-tests", &request, |mut spec, input| {
+                let link = chrono_bulk::Receiver::parse(
+                    "endpoint-tests",
+                    &spec.env.remove(chrono_bulk::ENV).unwrap(),
+                    268_435_456,
+                    268_435_456,
+                )
+                .unwrap();
+                assert_eq!(
+                    link.read(input).unwrap(),
+                    serde_json::to_vec(&request).unwrap()
+                );
                 assert_eq!(serde_json::to_value(spec.env).unwrap(), expected);
                 Ok((0, b"[]".to_vec(), vec![]))
             })
@@ -78,7 +89,15 @@ fn fixed_endpoint_query_forwards_only_bound_business_inputs_and_reports_the_chil
         );
     }
     let run = |reply| {
-        query.read_with::<Value>("filemap", "endpoint-tests", &request, |spec, stdin| {
+        query.read_with::<Value>("filemap", "endpoint-tests", &request, |mut spec, stdin| {
+            let link = chrono_bulk::Receiver::parse(
+                "endpoint-tests",
+                &spec.env.remove(chrono_bulk::ENV).unwrap(),
+                268_435_456,
+                268_435_456,
+            )
+            .unwrap();
+            assert_eq!(link.read(stdin).unwrap(), stdin);
             assert_eq!(spec.program, "filemap");
             assert_eq!(spec.args, ["endpoint-tests"]);
             assert_eq!(spec.timeout_seconds, 13);
@@ -467,5 +486,163 @@ fn bound_file_authentication_errors_and_child_failures_do_not_leave_a_reply() {
             _ => {}
         }
         assert_eq!(read("valid").unwrap(), json!({"ok":true}));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn pair_checks_keep_the_bodyless_contract_for_file_requests() {
+    let registry = json!({"schema_version":2,"owners":["x".repeat(67_108_864)]});
+    let owners = std::collections::BTreeSet::from(["project:app".to_owned()]);
+    chrono_judge_ci::project_pairs::check(
+        &registry,
+        &owners,
+        None,
+        "/tools".into(),
+        19,
+        4096,
+        |cmd, wire| {
+            assert_eq!(wire.len(), 80);
+            assert_eq!(cmd.args, ["check-pairs-v1"]);
+            assert_eq!(cmd.env["PATH"], "/tools");
+            let receiver = chrono_bulk::Receiver::parse(
+                "check-pairs-v1",
+                &cmd.env[chrono_bulk::ENV],
+                268_435_456,
+                0,
+            )?;
+            assert_eq!(receiver.response_limit(), 0);
+            let bytes = receiver.read(wire)?;
+            let data: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(data["registry"], registry);
+            assert_eq!(data["owners"], json!(["project:app"]));
+            Ok((0, vec![], vec![]))
+        },
+    )
+    .unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn collection_request_threshold_is_measured_after_json_encoding() {
+    let config = json!({"protocol":{"timeout_seconds":9,"stdout_limit_bytes":256}});
+    let query = Query::full(Path::new("."), &config).unwrap();
+    let operation = "impact-views-v1";
+    for length in [67_108_863, 67_108_864, 67_108_865] {
+        let mut request = json!({"operation":{"mode":"ci-collection"},"originals":[{"map":""},{}]});
+        let overhead = serde_json::to_vec(&request).unwrap().len();
+        request["originals"][0]["map"] = Value::String(" ".repeat(length - overhead));
+        let started = std::time::Instant::now();
+        let mut directory = None;
+        let result = query
+            .read_with::<Value>(
+                "chrono-judge-registration",
+                operation,
+                &request,
+                |cmd, wire| {
+                    let offer = &cmd.env[chrono_bulk::ENV];
+                    let settings: Value = serde_json::from_str(offer).unwrap();
+                    let dir = Path::new(settings["directory"].as_str().unwrap()).to_path_buf();
+                    let disk: u64 = dir
+                        .read_dir()
+                        .unwrap()
+                        .map(|f| f.unwrap().metadata().unwrap().len())
+                        .sum();
+                    directory = Some(dir);
+                    let receiver =
+                        chrono_bulk::Receiver::parse(operation, offer, 268_435_456, 134_217_728)?;
+                    let bytes = receiver.read(wire)?;
+                    assert_eq!(bytes.len(), length);
+                    assert_eq!(wire.len(), if length < 67_108_864 { length } else { 80 });
+                    assert_eq!(
+                        disk,
+                        if length < 67_108_864 {
+                            0
+                        } else {
+                            length as u64
+                        }
+                    );
+                    eprintln!(
+                        "collection body={length} wire={} disk={disk} elapsed={:?}",
+                        wire.len(),
+                        started.elapsed()
+                    );
+                    Ok((0, b"[]".to_vec(), vec![]))
+                },
+            )
+            .unwrap();
+        assert_eq!(result, json!([]));
+        assert!(!directory.unwrap().exists());
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn full_calls_choose_each_direction_once_and_reject_competing_results() {
+    let config = json!({"protocol":{"timeout_seconds":9,"stdout_limit_bytes":256}});
+    let query = Query::full(Path::new("."), &config)
+        .unwrap()
+        .with_git_environment(&json!({"environment":{"inherited":{"CHRONO_BULK_V1":"stale"}}}))
+        .unwrap();
+    for (operation, request, key) in [
+        (
+            "ci-transition-v1",
+            json!({"mode":"full-schedule"}),
+            "CHRONO_CI_TRANSITION_FILE",
+        ),
+        (
+            "impact-views-v1",
+            json!({"operation":{"mode":"ci-collection"}}),
+            "CHRONO_CI_COLLECTION_FILE",
+        ),
+    ] {
+        for size in [255, 256, 257, 512, 513] {
+            let result = query.read_with::<Value>(
+                "chrono-judge-registration",
+                operation,
+                &request,
+                |cmd, input| {
+                    assert_eq!(cmd.output_limit_bytes, 256);
+                    let receiver = chrono_bulk::Receiver::parse(
+                        operation,
+                        &cmd.env[chrono_bulk::ENV],
+                        268_435_456,
+                        134_217_728,
+                    )?;
+                    assert_eq!(receiver.read(input)?, serde_json::to_vec(&request).unwrap());
+                    let mut bytes = br#"{"selected":["t"]}"#.to_vec();
+                    bytes.resize(size, b' ');
+                    let mut stdout = Vec::new();
+                    receiver.write(&mut stdout, &bytes)?;
+                    assert_eq!(stdout == bytes, size <= 256);
+                    assert!(stdout.len() <= 256);
+                    Ok((0, stdout, vec![]))
+                },
+            );
+            if size <= 512 {
+                assert_eq!(result.unwrap(), json!({"selected":["t"]}));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        let result = query.read_with::<Value>(
+            "chrono-judge-registration",
+            operation,
+            &request,
+            |cmd, input| {
+                let receiver = chrono_bulk::Receiver::parse(
+                    operation,
+                    &cmd.env[chrono_bulk::ENV],
+                    268_435_456,
+                    134_217_728,
+                )?;
+                receiver.read(input)?;
+                let mut stdout = Vec::new();
+                receiver.write(&mut stdout, &[b' '; 257])?;
+                write_private(Path::new(&cmd.env[key]), b"{}");
+                Ok((0, stdout, vec![]))
+            },
+        );
+        assert_eq!(result.unwrap_err(), "conflicting CI reply files");
     }
 }

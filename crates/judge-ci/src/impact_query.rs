@@ -140,7 +140,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    // verus-boundary bb38f17cf8aa6524cb8f0317c4d52a478be5b4d9d5cd851eb36c4463e2660bea Extract the JSON mode fields and supply installed process streams to query_stream and read_reply.
+    // verus-boundary 3105156d7bb5ef83c2345b790e81bd20d0e691b84aee88869a99a6393522d379 Encode one query, configure the native exchange with reply_limit and pass successful process streams to read_reply.
     pub fn read_with<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -162,22 +162,40 @@ impl<'a> Query<'a> {
             flag,
             slot.as_ref().map(|s| s.name.clone()),
         );
+        let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        let limit = output_limit(operation, self.limit);
+        let exchange = chrono_bulk::Exchange::new(
+            operation,
+            &input,
+            64 * 1024 * 1024,
+            limit as u64,
+            256 * 1024 * 1024,
+            reply_limit(operation, flag.is_some(), limit),
+        )?;
+        exchange.configure(&mut env);
         let command = CommandSpec {
             program: program.into(),
             args: vec![operation.into()],
             env,
             timeout_seconds: self.timeout,
-            output_limit_bytes: output_limit(operation, self.limit),
+            output_limit_bytes: limit,
         };
-        let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-        let (exit, stdout, stderr) = invoke(command, &input)?;
+        let (exit, stdout, stderr) = invoke(command, exchange.input(&input))?;
         let stdout = query_stream(exit, stdout, stderr).map_err(|stderr| {
             String::from_utf8(stderr).map_or_else(
                 |error| error.to_string(),
                 |cause| format!("{program} {operation} exited {exit}: {}", cause.trim_end()),
             )
         })?;
-        let reply = read_reply(slot.as_ref(), stdout, self.limit, ReplyFile::read)?;
+        let bulk_file = stdout.starts_with(chrono_bulk::RECEIPT_PREFIX);
+        let stdout = exchange.finish(stdout)?;
+        let reply = read_reply(
+            slot.as_ref(),
+            stdout,
+            self.limit,
+            bulk_file,
+            ReplyFile::read,
+        )?;
         if let Some(file) = slot {
             file.directory.close().map_err(|e| e.to_string())?;
         }
@@ -375,6 +393,17 @@ fn read_budget(limit: usize) -> (bound: u64)
     if limit <= 67108864 { 2 * (limit as u64) + 1 } else { 134217729 }
 }
 
+/// Preserve the smaller planning budget even when the peer supports larger views.
+fn reply_limit(operation: &str, planning: bool, limit: usize) -> (bound: u64)
+    ensures bound as int == if planning {
+        2 * (if limit <= 67108864 { limit as int } else { 67108864int })
+    } else if operation@ == "ci-transition-v1"@ { 134217728int } else { 268435456int },
+{
+    if planning { read_budget(limit) - 1 }
+    else if operation == "ci-transition-v1" { 134217728 }
+    else { 268435456 }
+}
+
 fn same_receipt(left: &[u8], right: &[u8]) -> (same: bool)
     ensures same == (left@ =~= right@),
 {
@@ -393,7 +422,7 @@ fn same_receipt(left: &[u8], right: &[u8]) -> (same: bool)
 
 type FileResult = Result<Option<(Vec<u8>, Vec<u8>)>, String>;
 
-fn read_reply<S, F>(slot: Option<S>, stdout: Vec<u8>, limit: usize, read: F)
+fn read_reply<S, F>(slot: Option<S>, stdout: Vec<u8>, limit: usize, bulk_file: bool, read: F)
     -> (out: Result<Vec<u8>,String>)
     where F: FnOnce(S,u64) -> FileResult,
     requires forall|s:S, n:u64| slot == Some(s) ==> #[trigger] read.requires((s,n)),
@@ -405,7 +434,9 @@ fn read_reply<S, F>(slot: Option<S>, stdout: Vec<u8>, limit: usize, read: F)
             match reply {
                 Err(error) => out == Err::<Vec<u8>,String>(error),
                 Ok(None) => out == Ok::<Vec<u8>,String>(stdout),
-                Ok(Some((data, expected))) => if data@.len() < bound && stdout@ == expected@ {
+                Ok(Some((data, expected))) => if bulk_file {
+                    out matches Err(message) && message@ == "conflicting CI reply files"@
+                } else if data@.len() < bound && stdout@ == expected@ {
                     out == Ok::<Vec<u8>,String>(data)
                 } else { out matches Err(message) && message@ == "CI reply size or digest mismatch"@ },
             },
@@ -418,6 +449,7 @@ fn read_reply<S, F>(slot: Option<S>, stdout: Vec<u8>, limit: usize, read: F)
         Err(error) => Err(error),
         Ok(None) => Ok(stdout),
         Ok(Some((data, expected))) => {
+            if bulk_file { return Err("conflicting CI reply files".to_string()); }
             if data.len() >= bound as usize || !same_receipt(&stdout, &expected) {
                 Err("CI reply size or digest mismatch".to_string())
             } else { Ok(data) }

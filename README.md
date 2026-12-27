@@ -6,7 +6,7 @@
 
 ## Get started
 
-Follow the [setup guide](.chrono-harness/USAGE.md), then run `mise exec -- chrono-judge-ci --version` to see the installed release. For standalone use, install the platform binary from a [release](https://github.com/chrono-harness/chrono-harness-judge-ci/releases) and verify it against that release’s SHA256SUMS. The product and tests build independently from this repository’s sources and locked crates.io dependencies. The [mise recipe](.config/mise/conf.d/chrono-harness.toml) pins developer tools and their SHA-256 values.
+Follow the [setup guide](.chrono-harness/USAGE.md), then run `mise exec -- chrono-judge-ci --version` to see the installed release. For standalone use, install the platform binary from a [release](https://github.com/chrono-harness/chrono-harness-judge-ci/releases) and verify it against that release’s SHA256SUMS. The product and tests build independently from this repository’s sources, locked crates.io packages and a fixed Git revision of chrono-bulk. The [mise recipe](.config/mise/conf.d/chrono-harness.toml) pins developer tools and their SHA-256 values.
 
 In a build from this source, use `chrono-judge-ci --help` for English or `chrono-judge-ci --help zh-CN` for Chinese.
 
@@ -68,7 +68,9 @@ Both modes send registrations, impacted nodes and ordered operations to `source-
 
 ### Full checks and historical transitions
 
-For full scheduling and collection the CI judge gives Registration a new private directory per read. It sets `CHRONO_CI_TRANSITION_FILE` for `ci-transition-v1` or `CHRONO_CI_COLLECTION_FILE` for `impact-views-v1`, including a migration read. Registration sends plain JSON on stdout for replies smaller than 64 MiB (67,108,864 bytes). At or above that size it writes the same uncompressed bytes to `reply.json` and returns a SHA-256 receipt on stdout. The judge reads the fixed file through its original directory handle and checks its type, permissions, link count, size and digest before strict JSON decoding. The file may use twice the configured stream budget up to 128 MiB. Process streams keep their existing limits. Both paths use the same JSON decoder. The stdout path also accepts older producers.
+The judge uses `chrono-bulk` for Registration, FILEMAP, Routes and Projects queries. Callers can use it for `requirements-v1`, including `--full-evidence`. The caller sets `CHRONO_BULK_V1` for one child. Requests and replies independently use pipes below 64 MiB and within the respective stream budget. Otherwise an 80-byte receipt binds a private file to the call, operation, direction, file identity, length and SHA-256. Reject a corrupt receipt or a failed child without repeating the operation. A caller with no offer still uses stdin and stdout.
+
+Bulk transfers have a 256 MiB ceiling per direction. The requirements request remains limited to 1 MiB. Registration’s full scheduling and collection replies still use at most twice the stream budget up to 128 MiB. The judge retains the private `CHRONO_CI_TRANSITION_FILE` and `CHRONO_CI_COLLECTION_FILE` transport for installed producers and rejects competing reply files. Process output, evidence and report budgets remain in force.
 
 Full scheduling calls `chrono-harness git-facts-v1` on PATH. One runner session supplies both configuration checks, snapshots and Git process records. The candidate snapshot’s effective configuration selects timeout and output limits. Full scheduling and collection call `full-operations-v1` with interpreted registrations and current test bindings, including historical results. Scheduling checks all unit assignments. Collection replays operation order. Validate registered paths and parents before resolving links through the OS and comparing canonical paths. For Verus, compare paths, JSON versions and digests before reading the actual files and checking SHA-256. Keep original read errors.
 
