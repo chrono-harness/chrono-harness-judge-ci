@@ -6,6 +6,7 @@ publish = false
 autotests = false
 
 [dependencies]
+flate2 = "1.1.11"
 vstd = "=0.0.0-2026-12-20-0236"
 serde_json = "1"
 tracing = { version = "0.1", default-features = false, features = ["std"] }

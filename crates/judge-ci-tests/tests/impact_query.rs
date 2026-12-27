@@ -272,3 +272,125 @@ fn separate_queries_at_the_same_position_keep_their_original_process_order() {
         json!(["before", "registration", "routes"])
     );
 }
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn only_the_full_registration_transition_requests_a_bounded_member() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+    const FLAG: &str = "CHRONO_CI_TRANSITION_GZIP";
+    const PROGRAM: &str = "chrono-judge-registration";
+    const OPERATION: &str = "ci-transition-v1";
+    let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":256}});
+    let query = Query::full(Path::new("."), &config).unwrap();
+    let read = |program: &str, operation: &str, mode: &str, enabled: bool, code, bytes| {
+        let request = json!({"mode":mode,"base":"a","candidate":"b"});
+        query.read_with::<Value>(program, operation, &request, |spec, stdin| {
+            assert_eq!(spec.output_limit_bytes, 256);
+            assert_eq!(
+                spec.env.get(FLAG).map(String::as_str),
+                enabled.then_some("1")
+            );
+            assert!(!spec.env.contains_key("CHRONO_IMPACT_VIEWS_GZIP"));
+            assert_eq!(serde_json::from_slice::<Value>(stdin).unwrap(), request);
+            Ok((code, bytes, b"child refused".to_vec()))
+        })
+    };
+    let full = |bytes| read(PROGRAM, OPERATION, "full-schedule", true, 0, bytes);
+    let original = json!({"previous":"a","candidate":"b","git_facts":{"processes":[]}});
+    let mut json = serde_json::to_vec(&original).unwrap();
+    assert_eq!(full(json.clone()).unwrap(), original);
+    for (p, op, mode) in [
+        (PROGRAM, OPERATION, "schedule"),
+        (PROGRAM, OPERATION, "full-schedule-extra"),
+        (PROGRAM, "impact-views-v1", "full-schedule"),
+        ("other", OPERATION, "full-schedule"),
+    ] {
+        assert_eq!(read(p, op, mode, false, 0, json.clone()).unwrap(), original);
+        assert!(read(p, op, mode, false, 0, gzip(&json)).is_err());
+    }
+    json.resize(512, b' ');
+    let member = gzip(&json);
+    assert!(member.len() < 256);
+    assert_eq!(full(member.clone()).unwrap(), original);
+    json.push(b' ');
+    assert!(full(gzip(&json)).is_err());
+    let mut corrupt = member.clone();
+    let crc = corrupt.len() - 8;
+    corrupt[crc] ^= 1;
+    for bad in [
+        corrupt,
+        member[..member.len() - 1].to_vec(),
+        [member.as_slice(), b" "].concat(),
+        member.repeat(2),
+        gzip(b"{}{}"),
+        gzip(br#"{"x":1,"x":2}"#),
+        vec![31, 139],
+    ] {
+        assert!(full(bad).is_err());
+    }
+    let err = read(PROGRAM, OPERATION, "full-schedule", true, 2, member.clone()).unwrap_err();
+    assert_eq!(
+        err,
+        "chrono-judge-registration ci-transition-v1 exited 2: child refused"
+    );
+    assert_eq!(full(member).unwrap(), original);
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn collection_uses_the_impact_flag_on_both_reads_and_keeps_the_wire_limit() {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let original = json!({"request_id":"id", "commits":["a", "b"], "outcome":{"needed":["setup"]}});
+    let raw = serde_json::to_vec(&original).unwrap();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+    gzip.write_all(&raw).unwrap();
+    let member = gzip.finish().unwrap();
+    let query = Query::full(
+        Path::new("."),
+        &json!({"protocol":{"timeout_seconds":7,"stdout_limit_bytes":67108864}}),
+    )
+    .unwrap();
+    for migration in [Value::Null, json!({"units":["setup"]})] {
+        let request = json!({"operation":{"mode":"ci-collection","migration":migration}});
+        for reply in [member.clone(), raw.clone()] {
+            let actual: Value = query
+                .read_with(
+                    "chrono-judge-registration",
+                    "impact-views-v1",
+                    &request,
+                    |cmd, bytes| {
+                        assert_eq!(cmd.env["CHRONO_IMPACT_VIEWS_GZIP"], "1");
+                        assert!(!cmd.env.contains_key("CHRONO_CI_TRANSITION_GZIP"));
+                        assert_eq!(cmd.output_limit_bytes, 67108864);
+                        assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap(), request);
+                        Ok((0, reply, vec![]))
+                    },
+                )
+                .unwrap();
+            assert_eq!(actual, original);
+        }
+    }
+    for mode in ["ci-collection-other", "workflow"] {
+        let request = json!({"operation":{"mode":mode}});
+        assert!(
+            query
+                .read_with::<Value>(
+                    "chrono-judge-registration",
+                    "impact-views-v1",
+                    &request,
+                    |cmd, _| {
+                        assert!(!cmd.env.contains_key("CHRONO_IMPACT_VIEWS_GZIP"));
+                        Ok((0, member.clone(), vec![]))
+                    }
+                )
+                .is_err()
+        );
+    }
+}
