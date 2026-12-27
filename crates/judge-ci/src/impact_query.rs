@@ -140,7 +140,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    // verus-boundary 9facf352fea58cabde88c51bc91a1d85b636fc544857aae49f66a93e224fca5b Extract the JSON mode fields and supply installed process streams to query_stream and decode_reply.
+    // verus-boundary 9facf352fea58cabde88c51bc91a1d85b636fc544857aae49f66a93e224fca5b Extract the JSON mode fields and supply installed process streams to query_stream and read_reply.
     pub fn read_with<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -154,8 +154,14 @@ impl<'a> Query<'a> {
             request.get("mode").and_then(Value::as_str),
             request.pointer("/operation/mode").and_then(Value::as_str),
         );
+        let slot = flag.map(|_| ReplyFile::create()).transpose()?;
         let mut env = self.env.clone();
-        request_member(&mut env, flag);
+        request_file(
+            &mut env,
+            program,
+            flag,
+            slot.as_ref().map(|s| s.name.clone()),
+        );
         let command = CommandSpec {
             program: program.into(),
             args: vec![operation.into()],
@@ -171,23 +177,66 @@ impl<'a> Query<'a> {
                 |cause| format!("{program} {operation} exited {exit}: {}", cause.trim_end()),
             )
         })?;
-        let stdout = decode_reply(flag, stdout, self.limit, inflate_member)?;
-        crate::codec::decode(&stdout)
+        let reply = read_reply(slot.as_ref(), stdout, self.limit, ReplyFile::read)?;
+        if let Some(file) = slot {
+            file.directory.close().map_err(|e| e.to_string())?;
+        }
+        crate::codec::decode(&reply)
     }
 }
 
+/// A fresh, private directory belongs to one call. The reply cannot supply a path.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 05cd5098b1ca88e6dabf8c584f7a2fb50bf98ac09943e3299510d85a2120387e Read one gzip member with a bounded external codec and return the unconsumed byte count to decode_reply.
-fn inflate_member(bytes: Vec<u8>, bound: u64) -> Result<(Vec<u8>, usize), String> {
-    use std::io::Read;
-    let mut member = flate2::bufread::GzDecoder::new(bytes.as_slice());
-    let mut decoded = Vec::new();
-    member
-        .by_ref()
-        .take(bound)
-        .read_to_end(&mut decoded)
-        .map_err(|e| format!("invalid CI transition gzip: {e}"))?;
-    Ok((decoded, member.into_inner().len()))
+struct ReplyFile {
+    directory: tempfile::TempDir,
+    handle: std::fs::File,
+    name: String,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl ReplyFile {
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Allocate one private transfer directory and open it before handing the fixed child path to the producer.
+    fn create() -> Result<Self, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::Builder::new()
+            .prefix("chrono-ci-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(|e| e.to_string())?;
+        let root = directory.path().canonicalize().map_err(|e| e.to_string())?;
+        let handle = std::fs::File::open(&root).map_err(|e| e.to_string())?;
+        let name = root
+            .join("reply.json")
+            .into_os_string()
+            .into_string()
+            .map_err(|_| "non-UTF8 temporary directory")?;
+        Ok(Self {
+            directory,
+            handle,
+            name,
+        })
+    }
+
+    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Read the fixed child through the open directory, provide fstat facts to file_allowed and hash the same bounded bytes that read_reply checks.
+    fn read(&self, bound: u64) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
+        use rustix::fs::{Mode, OFlags, openat};
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC | OFlags::NOCTTY;
+        let file = match openat(&self.handle, "reply.json", flags, Mode::empty()) {
+            Ok(fd) => std::fs::File::from(fd),
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        let info = file.metadata().map_err(|e| e.to_string())?;
+        file_allowed(info.is_file(), info.nlink(), info.mode(), info.len(), bound)?;
+        let mut bytes = Vec::with_capacity(info.len() as usize);
+        file.take(bound)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        let receipt = format!("chrono-ci-file-v1 {}\n", crate::files::sha256(&bytes));
+        Ok(Some((bytes, receipt.into_bytes())))
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -275,75 +324,107 @@ fn reply_flag(program: &str, operation: &str, mode: Option<&str>, nested: Option
     ensures
         flag == if program@ == "chrono-judge-registration"@ &&
             operation@ == "ci-transition-v1"@ && mode.is_some() && mode.unwrap()@ == "full-schedule"@ {
-            Some("CHRONO_CI_TRANSITION_GZIP")
+            Some("CHRONO_CI_TRANSITION_FILE")
         } else if program@ == "chrono-judge-registration"@ &&
             operation@ == "impact-views-v1"@ && nested.is_some() && nested.unwrap()@ == "ci-collection"@ {
-            Some("CHRONO_IMPACT_VIEWS_GZIP")
+            Some("CHRONO_CI_COLLECTION_FILE")
         } else { None },
 {
     if program != "chrono-judge-registration" { None }
     else if operation == "ci-transition-v1" && mode == Some("full-schedule") {
-        Some("CHRONO_CI_TRANSITION_GZIP")
+        Some("CHRONO_CI_TRANSITION_FILE")
     } else if operation == "impact-views-v1" && nested == Some("ci-collection") {
-        Some("CHRONO_IMPACT_VIEWS_GZIP")
+        Some("CHRONO_CI_COLLECTION_FILE")
     } else { None }
 }
 
-fn request_member(env: &mut std::collections::BTreeMap<String, String>, flag: Option<&str>)
+fn request_file(env: &mut std::collections::BTreeMap<String, String>, program: &str,
+                flag: Option<&str>, name: Option<String>)
     requires vstd::laws_cmp::obeys_cmp::<String>(), vstd::laws_cmp::obeys_cmp_deep_eq::<String>(),
         vstd::std_specs::btree::btree_map_inv(old(env)),
-    ensures final(env).deep_view() == match flag {
-        Some(key) => old(env).deep_view().insert(key@, "1"@),
-        None => old(env).deep_view(),
+    ensures final(env).deep_view() == if program@ != "chrono-judge-registration"@ {
+        old(env).deep_view()
+    } else {
+        let clean = old(env).deep_view().remove("CHRONO_CI_TRANSITION_FILE"@).remove("CHRONO_CI_COLLECTION_FILE"@);
+        match (flag, name) {
+            (Some(key),Some(path)) => clean.insert(key@, path@),
+            _ => clean,
+        }
     },
 {
-    if let Some(key) = flag { env.insert(key.to_string(), "1".to_string()); }
+    if program == "chrono-judge-registration" {
+        env.remove(&"CHRONO_CI_TRANSITION_FILE".to_string());
+        env.remove(&"CHRONO_CI_COLLECTION_FILE".to_string());
+        if let (Some(key), Some(path)) = (flag, name) {
+            env.insert(key.to_string(), path);
+        }
+    }
 }
 
-/// Probe exactly one byte past the decoded budget to distinguish EOF from overflow.
+fn file_allowed(regular: bool, links: u64, mode: u32, size: u64, bound: u64) -> (out: Result<(),String>)
+    ensures out.is_ok() == (regular && links == 1 && mode & 0o077u32 == 0 && size < bound),
+{
+    if regular && links == 1 && mode & 0o077 == 0 && size < bound { Ok(()) }
+    else { Err("invalid or oversized CI reply file".to_string()) }
+}
+
+/// Probe a byte past the pair budget even if the file grows after fstat.
 fn read_budget(limit: usize) -> (bound: u64)
     ensures bound as int == 2 * (if limit <= 67108864 { limit as int } else { 67108864int }) + 1,
 {
     if limit <= 67108864 { 2 * (limit as u64) + 1 } else { 134217729 }
 }
 
-spec fn is_member(flag: Option<&str>, bytes: Seq<u8>) -> bool {
-    flag.is_some() && bytes.len() >= 2 && bytes[0] == 31 && bytes[1] == 139
+fn same_receipt(left: &[u8], right: &[u8]) -> (same: bool)
+    ensures same == (left@ =~= right@),
+{
+    if left.len() != right.len() { return false; }
+    let mut at = 0;
+    while at < left.len()
+        invariant at <= left.len(), left.len() == right.len(),
+            forall|i:int| 0 <= i < at ==> #[trigger] left@[i] == right@[i],
+        decreases left.len() - at,
+    {
+        if left[at] != right[at] { return false; }
+        at += 1;
+    }
+    true
 }
 
-fn decode_reply<F>(flag: Option<&str>, bytes: Vec<u8>, limit: usize, inflate: F)
+type FileResult = Result<Option<(Vec<u8>, Vec<u8>)>, String>;
+
+fn read_reply<S, F>(slot: Option<S>, stdout: Vec<u8>, limit: usize, read: F)
     -> (out: Result<Vec<u8>,String>)
-    where F: FnOnce(Vec<u8>,u64) -> Result<(Vec<u8>,usize),String>,
-    requires forall|n:u64| #[trigger] inflate.requires((bytes,n)),
-    ensures
-        !is_member(flag, bytes@) ==> out == Ok::<Vec<u8>, String>(bytes),
-        is_member(flag, bytes@) ==> exists|bound:u64, reply:Result<(Vec<u8>,usize),String>|
-            #[trigger] inflate.ensures((bytes,bound),reply) &&
+    where F: FnOnce(S,u64) -> FileResult,
+    requires forall|s:S, n:u64| slot == Some(s) ==> #[trigger] read.requires((s,n)),
+    ensures match slot {
+        None => out == Ok::<Vec<u8>,String>(stdout),
+        Some(file) => exists|bound:u64, reply:FileResult|
+            #[trigger] read.ensures((file,bound),reply) &&
             bound as int == 2 * (if limit <= 67108864 { limit as int } else { 67108864int }) + 1 &&
             match reply {
                 Err(error) => out == Err::<Vec<u8>,String>(error),
-                Ok((data,trailing)) => if data@.len() < bound && trailing == 0 {
+                Ok(None) => out == Ok::<Vec<u8>,String>(stdout),
+                Ok(Some((data, expected))) => if data@.len() < bound && stdout@ == expected@ {
                     out == Ok::<Vec<u8>,String>(data)
-                } else {
-                    out matches Err(message) && message@ == "oversized CI transition or trailing gzip data"@
-                },
+                } else { out matches Err(message) && message@ == "CI reply size or digest mismatch"@ },
             },
+    },
 {
-    if flag.is_none() || bytes.len() < 2 || bytes[0] != 31 || bytes[1] != 139 {
-        return Ok(bytes);
-    }
+    let Some(file) = slot else { return Ok(stdout); };
     let bound = read_budget(limit);
-    let reply = inflate(bytes, bound);
-    let (decoded, trailing) = match reply {
-        Ok(pair) => pair,
-        Err(error) => return Err(error),
-    };
-    if decoded.len() >= bound as usize || trailing != 0 {
-        Err("oversized CI transition or trailing gzip data".to_string())
-    } else {
-        Ok(decoded)
+    let reply = read(file, bound);
+    match reply {
+        Err(error) => Err(error),
+        Ok(None) => Ok(stdout),
+        Ok(Some((data, expected))) => {
+            if data.len() >= bound as usize || !same_receipt(&stdout, &expected) {
+                Err("CI reply size or digest mismatch".to_string())
+            } else { Ok(data) }
+        }
     }
 }
+
 /// Tree projections, impact closures and source plans can cover every path.
 pub fn output_limit(operation: &str, configured: usize) -> (limit: usize)
     ensures limit == if operation@ == "filemap-tree-view-v1"@ || operation@ == "closure-v1"@
