@@ -1343,6 +1343,116 @@ mod publication {
     }
 
     #[test]
+    fn verdict_original_keeps_real_stdout_and_restores_the_unit_before_replay() {
+        for retained in [false, true] {
+            let mut f = Fixture::new(if retained {
+                "verdict-retained"
+            } else {
+                "verdict-inline"
+            });
+            if retained {
+                f.policy("report_publication", json!("fixture-reference"));
+                f.data["reference"] = json!(true);
+                f.data["streams"] = json!(true);
+            }
+            f.data["facts"]["processes"] = json!(["git".repeat(1024)]);
+            let dir = ".chrono-harness/state/preparation/";
+            f.request["observations"] = json!({"git_facts_directory":dir,"git_facts_output_limit_bytes":768,
+                "preparation":{"request":{},"result":{"schema":"prepared","request_sha256":"digest",
+                "source":"check","profile":"profile","base":f.data["base"],"candidate":f.data["head"],
+                "scope":f.request["scope"],"initial":false,"evidence":{},"originals":[]}}});
+            let (old, _) = f.cli("", 0);
+            assert!(old.stdout.len() > 768);
+            f.request["observations"]["ci_response_original"] = json!("chrono-ci-response/v1");
+            let (small, calls) = f.cli("", 0);
+            assert_eq!(count(&calls, "retain-original-text"), 2);
+            assert!(small.stdout.len() <= 768);
+            let wire: Value = serde_json::from_slice(&small.stdout).unwrap();
+            let reference = &wire["evidence"]["response_original"];
+            let path = reference["path"].as_str().unwrap();
+            let disk = f.root.join(path);
+            let saved = fs::read(&disk).unwrap();
+            let digest = hash(&saved);
+            let original: Value = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(saved.last(), Some(&b'\n'));
+            assert_eq!(
+                *reference,
+                json!({"path":format!("{dir}ci-response-{digest}.json"),"length":saved.len(),"sha256":digest})
+            );
+            assert_eq!(
+                wire["results"],
+                json!([{"id":"ci.response-original","cause":"See evidence.response_original.","status":"passed","exit_code":null}])
+            );
+            assert!(original["evidence"]["executed"].is_array());
+            let git = original["evidence"]["git_facts_original"]["path"]
+                .as_str()
+                .unwrap();
+            let (result, calls) = f.collect_bytes(&wire, &small.stdout, "");
+            assert_eq!(result["status"], "passed", "{result}");
+            assert_eq!(count(&calls, "expand-record"), 2);
+            let kept = result["evidence"]["retained_originals"].as_array().unwrap();
+            assert!(kept.contains(&json!(path)) && kept.contains(&json!(git)));
+            for mutation in [
+                "length",
+                "path",
+                "collision",
+                "header",
+                "changed",
+                "missing",
+            ] {
+                let mut bad = wire.clone();
+                match mutation {
+                    "length" => {
+                        bad["evidence"]["response_original"]["length"] = json!(saved.len() - 1)
+                    }
+                    "path" => bad["evidence"]["response_original"]["path"] = json!("other"),
+                    "collision" => bad["evidence"]["git_facts"] = json!({}),
+                    "header" => bad["results"][0]["cause"] = json!("changed"),
+                    "changed" => {
+                        let mut bytes = saved.clone();
+                        bytes[4] ^= 1;
+                        fs::write(&disk, bytes).unwrap();
+                    }
+                    _ => fs::remove_file(&disk).unwrap(),
+                }
+                let (result, calls) = f.collect(&bad, "");
+                assert_eq!(result["status"], "failed", "{mutation}: {result}");
+                assert_eq!(count(&calls, "expand-record"), 0);
+                fs::write(&disk, &saved).unwrap();
+            }
+            let (result, _) = f.collect_bytes(&wire, &small.stdout, "");
+            assert_eq!(result["status"], "passed");
+            for mutation in ["recursive", "request", "no-lf", "status"] {
+                let mut changed = original.clone();
+                match mutation {
+                    "recursive" => changed["evidence"]["response_original"] = reference.clone(),
+                    "request" => changed["request_id"] = json!("other"),
+                    "status" => changed["status"] = json!("failed"),
+                    _ => (),
+                }
+                let mut body = serde_json::to_vec(&changed).unwrap();
+                if mutation != "no-lf" {
+                    body.push(b'\n');
+                }
+                let sha = hash(&body);
+                let path = format!("{dir}ci-response-{sha}.json");
+                fs::write(f.root.join(&path), &body).unwrap();
+                let mut bad = wire.clone();
+                bad["evidence"]["response_original"] =
+                    json!({"path":path,"length":body.len(),"sha256":sha});
+                let (result, calls) = f.collect(&bad, "");
+                assert_eq!(result["status"], "failed", "{mutation}: {result}");
+                assert_eq!(count(&calls, "expand-record"), 0);
+            }
+            f.request["observations"]["git_facts_output_limit_bytes"] = json!(100);
+            let (too_small, calls) = f.cli("", 2);
+            assert!(too_small.stdout.is_empty());
+            assert_eq!(count(&calls, "retain-original-text"), 2);
+            f.finish();
+        }
+    }
+
+    #[test]
     fn retained_report_streams_and_git_bytes_use_one_read_budget() {
         let mut f = Fixture::new("stream-budget");
         f.policy("report_publication", json!("fixture-reference"));

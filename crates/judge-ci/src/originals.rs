@@ -43,11 +43,22 @@ fn git_facts_path(directory: &str, digest: &str) -> String {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 13e11150907b771f17c779bb20ef8941bc0fbf1f4b91da4c5cff0e000dccbad1 Publish the original text through the storage session and join its close via finish_reply.
+// verus-boundary e08c15b39fa8813b83c439c3b29be14da35d016df77bc641a418e5cde83f489c Publish the original text through the storage session and join its close via finish_reply.
 pub fn retain_git_facts(root: &Path, directory: &str, text: String) -> Result<Original, String> {
+    retain_text(root, directory, "git-facts", text)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 328fc36ab34990daa17cc2fb71ce55485b790dbc6f0a5ddcae47f976e353f554 Send the UTF-8 original and filename prefix to the registered storage session and join its close.
+fn retain_text(
+    root: &Path,
+    directory: &str,
+    prefix: &str,
+    text: String,
+) -> Result<Original, String> {
     let storage = Storage::open(root)?;
     let saved = storage.call(json!({"operation":"retain-original-text",
-        "directory":directory, "prefix":"git-facts", "text":text}));
+        "directory":directory, "prefix":prefix, "text":text}));
     crate::runtime_session::finish_reply(saved, storage.close())
 }
 
@@ -108,7 +119,7 @@ pub fn compact_requirements(reply: &mut Value) -> Result<(), String> {
 
 /// Retain the exact Git observation only when the complete inline response would exceed stdout.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary ae090d10f963759eb3c9c0211bc64f6343dca3ef7135cb4f37f75e59f0c0f217 Project the JSON limit and presence into response_bytes and bind store_git to storage and saved_identity.
+// verus-boundary 8a905d5d63e94c0b4e2148f5d8dfd1b21985a6a924a2922a44f1f2ebac9cc5b3 Project the JSON limit and presence into response_bytes and bind store_git to storage and saved_identity.
 pub fn encode_response(
     req: &crate::wire::Request,
     response: crate::Response,
@@ -119,7 +130,8 @@ pub fn encode_response(
         .get("git_facts_output_limit_bytes")
         .map(Value::as_u64);
     let present = response.evidence.get("git_facts").is_some();
-    response_bytes(
+    let status = response.status;
+    let line = response_bytes(
         response,
         limit,
         present,
@@ -155,7 +167,114 @@ pub fn encode_response(
             )
         },
         compact_field,
+    )?;
+    publish_response(
+        req.observations["ci_response_original"].as_str(),
+        limit.flatten(),
+        line,
+        |bytes| {
+            let directory = git_facts_directory(&req.observations)?;
+            let length = bytes.len() as u64;
+            let digest = crate::files::sha256(&bytes);
+            let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            let saved = retain_text(&req.host_root, directory, "ci-response", text)?;
+            let receipt = verdict_receipt(req, status, &saved, length);
+            let mut wire = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
+            wire.push(b'\n');
+            Ok((
+                saved_identity(
+                    &saved.sha256,
+                    &digest,
+                    &saved.path,
+                    &verdict_path(directory, &digest),
+                ),
+                wire,
+            ))
+        },
     )
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 00fe918b245b1545cdb2de6d6b7fef5d54eed14fa4c3b06a57964bde8279afc1 Format the storage protocol's digest-addressed response filename.
+fn verdict_path(directory: &str, digest: &str) -> String {
+    format!("{directory}ci-response-{digest}.json")
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2b82f3295d0b4dff99b4c93fbf22934235ad1bd56a2979b5f98deb0c711b83c7 Project the request identity, result status and stored identity into the single canonical wire receipt.
+fn verdict_receipt(
+    req: &crate::wire::Request,
+    status: crate::Status,
+    saved: &Original,
+    length: u64,
+) -> Value {
+    json!({"protocol":req.protocol,"request_id":req.request_id,"status":status,
+        "results":[{"id":"ci.response-original","status":status,"cause":"See evidence.response_original.","exit_code":null}],
+        "evidence":{"response_original":{"path":saved.path,"sha256":saved.sha256,"length":length}}})
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 5c5bdcf4ea482145847362e5ddc1e50d31b4d12812c4477b3d79df9ad2e73354 Observe the reserved result id and evidence member in a decoded JSON document.
+pub fn verdict_marker(value: &Value) -> bool {
+    value["evidence"].get("response_original").is_some()
+        || value["results"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["id"] == "ci.response-original"))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 8b825a5698634cc62274f304cf6ab547c622bbb6ce1861d85ca4a0ec67af19db Bind native JSON and SHA-256 observations to response_file, receipt_admitted, body_admitted and unit_response.
+pub fn restore_response(
+    req: &crate::wire::Request,
+    decoded: &Value,
+    matches_report: bool,
+    exit: i32,
+    read: impl FnOnce(&Original, u64) -> Result<Vec<u8>, String>,
+) -> Result<Option<(Original, crate::Response)>, String> {
+    if !verdict_marker(decoded) {
+        return Ok(None);
+    }
+    let receipt = crate::collect::unit_response(decoded, &req.request_id, exit)?;
+    let field = &decoded["evidence"]["response_original"];
+    let length = field["length"]
+        .as_u64()
+        .ok_or("missing CI response original length")?;
+    let reference = Original {
+        path: field["path"]
+            .as_str()
+            .ok_or("missing CI response original path")?
+            .into(),
+        sha256: field["sha256"]
+            .as_str()
+            .ok_or("missing CI response original digest")?
+            .into(),
+    };
+    let limit = req.observations["git_facts_output_limit_bytes"].as_u64();
+    receipt_admitted(
+        response_file(
+            req.observations["ci_response_original"].as_str(),
+            limit,
+            length,
+        )?,
+        matches_report,
+        *decoded == verdict_receipt(req, receipt.status, &reference, length),
+        crate::collect::digest(&reference.sha256),
+        same_path(
+            &reference.path,
+            &verdict_path(git_facts_directory(&req.observations)?, &reference.sha256),
+        ),
+    )?;
+    let raw = read(&reference, length)?;
+    body_admitted(
+        length,
+        raw.len() as u64,
+        crate::codec::complete_line(&raw),
+        same_path(&reference.sha256, &crate::files::sha256(&raw)),
+    )?;
+    let value = crate::codec::json(&raw)?;
+    let full = crate::collect::unit_response(&value, &req.request_id, exit)?;
+    header_admitted(verdict_marker(&value), full.status == receipt.status)?;
+    Ok(Some((reference, full)))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -321,6 +440,82 @@ use vstd::prelude::*;
 use vstd::string::StringSliceAdditionalSpecFns;
 
 verus! {
+/// Only a negotiated final JSON + LF may use an original. The reader bound is
+/// independent of the producer pipe budget.
+pub fn response_file(offer: Option<&str>, limit: Option<u64>, length: u64)
+    -> (out:Result<bool,String>)
+    ensures match offer {
+        Some(s) if s@ == "chrono-ci-response/v1"@ => match limit {
+            None => out matches Err(e) && e@ == "missing CI response output limit"@,
+            Some(n) => if length > 67108864 {
+                out matches Err(e) && e@ == "CI response exceeds the 64 MiB retained original limit"@
+            } else { out == Ok(length > n || length == 67108864) },
+        },
+        _ => out == Ok(false),
+    },
+{
+    let Some(s) = offer else { return Ok(false); };
+    if !same_path(s, "chrono-ci-response/v1") { return Ok(false); }
+    let Some(n) = limit else { return Err("missing CI response output limit".to_string()); };
+    if length > 67108864 {
+        return Err("CI response exceeds the 64 MiB retained original limit".to_string());
+    }
+    Ok(length > n || length == 67108864)
+}
+
+/// Preserve the producer's bytes until a single addressed write succeeds.
+fn publish_response<W:FnOnce(Vec<u8>)->Result<(bool,Vec<u8>),String>>(
+    offer:Option<&str>, limit:Option<u64>, line:Vec<u8>, write:W,
+) -> (out:Result<Vec<u8>,String>)
+    requires write.requires((line,)),
+    ensures match offer {
+        Some(s) if s@ == "chrono-ci-response/v1"@ => match limit {
+            None => out matches Err(e) && e@ == "missing CI response output limit"@,
+            Some(n) => if line.len() > 67108864 {
+                out matches Err(e) && e@ == "CI response exceeds the 64 MiB retained original limit"@
+            } else if line.len() > n || line.len() == 67108864 {
+                (out matches Err(e) && write.ensures((line,),Err(e))) ||
+                exists|ok:bool,wire:Vec<u8>| #[trigger] write.ensures((line,),Ok((ok,wire))) &&
+                    if !ok { out matches Err(e) && e@ == "CI response original identity mismatch"@ }
+                    else if wire.len() > n { out matches Err(e) && e@ == "CI response receipt exceeds stdout limit"@ }
+                    else { out == Ok(wire) }
+            } else { out == Ok(line) },
+        },
+        _ => out == Ok(line),
+    },
+{
+    if !response_file(offer,limit,line.len() as u64)? { return Ok(line); }
+    let (ok,wire) = write(line)?;
+    if !ok { return Err("CI response original identity mismatch".to_string()); }
+    if wire.len() as u64 > limit.unwrap() {
+        return Err("CI response receipt exceeds stdout limit".to_string());
+    }
+    Ok(wire)
+}
+
+fn receipt_admitted(negotiated:bool, matching:bool, canonical:bool, digest:bool, path:bool)
+    -> (out:Result<(),String>)
+    ensures out == Ok(()) <==> negotiated && matching && canonical && digest && path,
+{
+    if negotiated && matching && canonical && digest && path { Ok(()) }
+    else { Err("invalid CI response original receipt".to_string()) }
+}
+
+fn body_admitted(length:u64, observed:u64, newline:bool, digest:bool)
+    -> (out:Result<(),String>)
+    ensures out == Ok(()) <==> length == observed && newline && digest,
+{
+    if length == observed && newline && digest { Ok(()) }
+    else { Err("CI response original length, terminator or digest mismatch".to_string()) }
+}
+
+fn header_admitted(recursive:bool, same_status:bool) -> (out:Result<(),String>)
+    ensures out == Ok(()) <==> !recursive && same_status,
+{
+    if !recursive && same_status { Ok(()) }
+    else { Err("nested or mismatched CI response original".to_string()) }
+}
+
 pub fn preparation_root(native:Option<Option<&str>>) -> (out:Result<&str,&'static str>)
     ensures match native {
         None => out == Ok(".chrono-harness/state/"),

@@ -1800,6 +1800,7 @@ pub struct UnitOriginals {
     pub producer: ProcessResult,
     pub retained_report_path: Option<String>,
     pub git_facts_path: Option<String>,
+    pub response_original: Option<(String, Response)>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1872,7 +1873,7 @@ impl UnitOriginals {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary bf99296efe60b994ad870f469e046dfe7cb0495e599e05e1e495861a0f48daa0 Resolve each original through storage, supplying read_resolved with the native reader and bounded_original. Decode observations for load_report, admit_preparation, restore_process and bind_git_original.
+// verus-boundary e5973016bac8925cfd93dcc1ae4318325ecececb368b5590b7ecb47be851b22e Resolve each original through storage, supplying read_resolved with the native reader and bounded_original. Decode observations for load_report, admit_preparation, restore_process and bind_git_original.
 pub fn unit_originals(
     root: &Path,
     config: &CheckConfig,
@@ -1976,17 +1977,34 @@ pub fn unit_originals(
             || serde_json::from_value(report["judge"].clone()).map_err(|e| e.to_string()),
         )
     });
+    let mut response_original = None;
     let (producer, git_facts_path) = bind_git_original(
         restored,
         original.observations.get("git_facts_directory").is_some(),
-        report["response"]["evidence"]
-            .get("git_facts_original")
-            .is_some(),
+        originals::verdict_marker(&report["response"])
+            || report["response"]["evidence"]
+                .get("git_facts_original")
+                .is_some(),
         retained_streams,
-        |producer: &ProcessResult, remaining| {
+        |producer: &ProcessResult, mut remaining| {
             let decoded = json(&producer.stdout_bytes)?;
-            let Some(reference) =
-                originals::git_facts_reference(&original.observations, &decoded["evidence"])?
+            if let Some((reference, full)) = originals::restore_response(
+                &original,
+                &decoded,
+                &decoded == report_source(retained_streams, &decoded, &report["response"]),
+                producer.exit_code,
+                |reference, length| {
+                    read_stream(&mut remaining, |limit| read(reference, limit.min(length)))
+                },
+            )? {
+                response_original =
+                    Some((originals::original_path(root, &reference, transport)?, full));
+            }
+            let evidence = response_original
+                .as_ref()
+                .map(|(_, full)| &full.evidence)
+                .unwrap_or(&decoded["evidence"]);
+            let Some(reference) = originals::git_facts_reference(&original.observations, evidence)?
             else {
                 return Ok(None);
             };
@@ -2006,6 +2024,7 @@ pub fn unit_originals(
         producer,
         retained_report_path,
         git_facts_path,
+        response_original,
     })
 }
 
@@ -2125,7 +2144,7 @@ pub fn inspect_collection(
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 1adf44742ffb795ffa59e29ffc58d31e8501b6b1ef4355bd797ca03a4a313d55 Decode unit originals and project partition observations for inspect_unit. Supply the scoped plan and unit_order reply to replay_ordered and publish the retained failure or verified identity.
+// verus-boundary 0ea5ac6fbff3971b1691d02b2f3aaefb61a0f3952a7e2ba5c4a37bbebb76d449 Decode unit originals and project partition observations for inspect_unit. Supply the scoped plan and unit_order reply to replay_ordered and publish the retained failure or verified identity.
 fn collect_checked(
     req: &Request,
     reader: &Reader,
@@ -2176,6 +2195,13 @@ fn collect_checked(
             &producer,
             retained_streams,
         )?;
+        let response = originals
+            .response_original
+            .map(|(path, full)| {
+                retained_originals.push(path);
+                full
+            })
+            .unwrap_or(response);
         let e = &response.evidence;
         let decision = inspect_unit(
             response.status,

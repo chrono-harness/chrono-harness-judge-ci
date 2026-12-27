@@ -82,5 +82,11 @@
   {"requirement":"judge-ci/scoped-unit-collection","criterion":"8ec1c4e04f5481866fc0cfe21b90d4aeecb5c901","kind":"source","path":"crates/judge-ci/src/main.rs","owner":"judge-ci"},
   {"requirement":"judge-ci/scoped-unit-collection","criterion":"8ec1c4e04f5481866fc0cfe21b90d4aeecb5c901","kind":"test","path":"crates/judge-ci-tests/tests/impact_query.rs","owner":"judge-ci-tests"},
   {"requirement":"judge-ci/scoped-unit-collection","criterion":"8ec1c4e04f5481866fc0cfe21b90d4aeecb5c901","kind":"document","path":"README.md","owner":"host"},
-  {"requirement":"judge-ci/scoped-unit-collection","criterion":"8ec1c4e04f5481866fc0cfe21b90d4aeecb5c901","kind":"rule","rule":"delta.selection","repository":"chrono-harness/chrono-harness-instructions","sha256":"3f854b02922cd2dbedd9bfc577dc5f526c161836032282031cdc178b4372a78c"}
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"8ec1c4e04f5481866fc0cfe21b90d4aeecb5c901","kind":"rule","rule":"delta.selection","repository":"chrono-harness/chrono-harness-instructions","sha256":"3f854b02922cd2dbedd9bfc577dc5f526c161836032282031cdc178b4372a78c"},
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"49ceb980dcccec471120f5ebc5ae30bf6b09de9d","kind":"source","path":"crates/judge-ci/src/originals.rs","owner":"judge-ci"},
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"49ceb980dcccec471120f5ebc5ae30bf6b09de9d","kind":"source","path":"crates/judge-ci/src/collect.rs","owner":"judge-ci"},
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"49ceb980dcccec471120f5ebc5ae30bf6b09de9d","kind":"test","path":"crates/judge-ci-tests/tests/product_contracts.rs","owner":"judge-ci-tests"},
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"49ceb980dcccec471120f5ebc5ae30bf6b09de9d","kind":"test","path":"crates/judge-ci-tests/tests/verified_collection.rs","owner":"judge-ci-tests"},
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"49ceb980dcccec471120f5ebc5ae30bf6b09de9d","kind":"document","path":"README.md","owner":"host"},
+  {"requirement":"judge-ci/scoped-unit-collection","criterion":"49ceb980dcccec471120f5ebc5ae30bf6b09de9d","kind":"rule","rule":"evidence.failure","repository":"chrono-harness/chrono-harness-instructions","sha256":"92565581a21f091134767ab09a37deeb56336d84f8b98244bed177b0729ec13c"}
 ]
