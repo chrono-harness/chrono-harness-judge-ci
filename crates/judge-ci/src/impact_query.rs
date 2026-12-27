@@ -140,7 +140,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    // verus-boundary 0a32f94c32be597ad3a6cc37bc75aa0708e20ff8191d81dad81f6ceefdfb5ad8 Serialize the command with output_limit and decode the bytes admitted by query_stream.
+    // verus-boundary bf5276fb35f625623a4327f82569512d4070c80c4641f258ec7fc5bbe09119e2 Bind the transition_budget request to the installed command and decode only successful query_stream bytes.
     pub fn read_with<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -148,10 +148,20 @@ impl<'a> Query<'a> {
         request: &Value,
         invoke: impl FnOnce(CommandSpec, &[u8]) -> Result<(i32, Vec<u8>, Vec<u8>), String>,
     ) -> Result<T, String> {
+        let budget = transition_budget(
+            program,
+            operation,
+            request.get("mode").and_then(Value::as_str),
+            self.limit,
+        );
+        let mut env = self.env.clone();
+        if budget.is_some() {
+            env.insert("CHRONO_CI_TRANSITION_GZIP".into(), "1".into());
+        }
         let command = CommandSpec {
             program: program.into(),
             args: vec![operation.into()],
-            env: self.env.clone(),
+            env,
             timeout_seconds: self.timeout,
             output_limit_bytes: output_limit(operation, self.limit),
         };
@@ -163,8 +173,32 @@ impl<'a> Query<'a> {
                 |cause| format!("{program} {operation} exited {exit}: {}", cause.trim_end()),
             )
         })?;
+        let stdout = match budget {
+            Some(limit) => decode_transition(stdout, limit)?,
+            None => stdout,
+        };
         crate::codec::decode(&stdout)
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 3e7cedcdce5e733497b15641bb8121a01025c648ad6ff93a2cd4bd7a6f5b85f6 Decode one negotiated gzip member with a sentinel byte. The buffered reader leaves any trailing input for complete_member.
+fn decode_transition(bytes: Vec<u8>, limit: u32) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if !gzip_transition(&bytes) {
+        return Ok(bytes);
+    }
+    let mut member = flate2::bufread::GzDecoder::new(bytes.as_slice());
+    let mut decoded = Vec::new();
+    member
+        .by_ref()
+        .take(u64::from(limit) + 1)
+        .read_to_end(&mut decoded)
+        .map_err(|e| format!("invalid CI transition gzip: {e}"))?;
+    if !complete_member(decoded.len(), limit, member.into_inner().len()) {
+        return Err("oversized CI transition or trailing gzip data".into());
+    }
+    Ok(decoded)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -244,6 +278,35 @@ pub fn process_streams<T>(failure:Option<String>, streams:T) -> (out:Result<T,St
     ensures out == match failure { Some(error) => Err(error), None => Ok(streams) },
 {
     match failure { Some(error) => Err(error), None => Ok(streams) }
+}
+
+/// The Runner bounds the encoded stream. Each decoded endpoint gets at most one
+/// stream budget, including the transition's shared evidence in the total.
+fn transition_budget(program: &str, operation: &str, mode: Option<&str>, limit: usize)
+    -> (out: Option<u32>)
+    ensures
+        out.is_some() == (program@ == "chrono-judge-registration"@ && operation@ == "ci-transition-v1"@
+            && mode.is_some() && mode.unwrap()@ == "full-schedule"@),
+        out.is_some() ==> out.unwrap() as int == 2 * (if limit <= 67108864 { limit as int } else { 67108864int }),
+{
+    if program == "chrono-judge-registration" && operation == "ci-transition-v1"
+        && mode == Some("full-schedule") {
+        Some(if limit <= 67108864 { 2 * (limit as u32) } else { 134217728 })
+    } else {
+        None
+    }
+}
+
+fn gzip_transition(bytes: &[u8]) -> (compressed: bool)
+    ensures compressed == (bytes@.len() >= 2 && bytes@[0] == 31 && bytes@[1] == 139),
+{
+    bytes.len() >= 2 && bytes[0] == 31 && bytes[1] == 139
+}
+
+fn complete_member(length: usize, limit: u32, trailing: usize) -> (valid: bool)
+    ensures valid == (length as int <= limit as int && trailing == 0),
+{
+    length <= limit as usize && trailing == 0
 }
 
 /// Tree projections, impact closures and source plans can cover every path.
