@@ -140,7 +140,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    // verus-boundary 9facf352fea58cabde88c51bc91a1d85b636fc544857aae49f66a93e224fca5b Extract the JSON mode fields and supply installed process streams to query_stream and read_reply.
+    // verus-boundary bb38f17cf8aa6524cb8f0317c4d52a478be5b4d9d5cd851eb36c4463e2660bea Extract the JSON mode fields and supply installed process streams to query_stream and read_reply.
     pub fn read_with<T: DeserializeOwned>(
         &self,
         program: &str,
@@ -195,7 +195,7 @@ struct ReplyFile {
 
 #[cfg(not(verus_keep_ghost))]
 impl ReplyFile {
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Allocate one private transfer directory and open it before handing the fixed child path to the producer.
+    // verus-boundary 06a95e46ecd1fce36940a6324f1c210fe5497767cce2167c3ab902d1b29b799d Allocate one private transfer directory and open it before handing the fixed child path to the producer.
     fn create() -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::Builder::new()
@@ -217,7 +217,7 @@ impl ReplyFile {
         })
     }
 
-    // verus-boundary 0000000000000000000000000000000000000000000000000000000000000000 Read the fixed child through the open directory, provide fstat facts to file_allowed and hash the same bounded bytes that read_reply checks.
+    // verus-boundary dd937f076ebfba25542e9ec07c90d18a85eca346d03a749d9ac1e77f47a404a2 Read the fixed child through the open directory, provide fstat facts to file_allowed and hash the same bounded bytes that read_reply checks.
     fn read(&self, bound: u64) -> Result<Option<(Vec<u8>, Vec<u8>)>, String> {
         use rustix::fs::{Mode, OFlags, openat};
         use std::{io::Read, os::unix::fs::MetadataExt};
