@@ -447,7 +447,9 @@ pub fn response_file(offer: Option<&str>, limit: Option<u64>, length: u64)
     ensures match offer {
         Some(s) if s@ == "chrono-ci-response/v1"@ => match limit {
             None => out matches Err(e) && e@ == "missing CI response output limit"@,
-            Some(n) => if length > 67108864 {
+            Some(n) => if n == 0 || n > 67108864 {
+                out matches Err(e) && e@ == "invalid CI response output limit"@
+            } else if length > 67108864 {
                 out matches Err(e) && e@ == "CI response exceeds the 64 MiB retained original limit"@
             } else { out == Ok(length > n || length == 67108864) },
         },
@@ -457,6 +459,7 @@ pub fn response_file(offer: Option<&str>, limit: Option<u64>, length: u64)
     let Some(s) = offer else { return Ok(false); };
     if !same_path(s, "chrono-ci-response/v1") { return Ok(false); }
     let Some(n) = limit else { return Err("missing CI response output limit".to_string()); };
+    if n == 0 || n > 67108864 { return Err("invalid CI response output limit".to_string()); }
     if length > 67108864 {
         return Err("CI response exceeds the 64 MiB retained original limit".to_string());
     }
@@ -471,7 +474,9 @@ fn publish_response<W:FnOnce(Vec<u8>)->Result<(bool,Vec<u8>),String>>(
     ensures match offer {
         Some(s) if s@ == "chrono-ci-response/v1"@ => match limit {
             None => out matches Err(e) && e@ == "missing CI response output limit"@,
-            Some(n) => if line.len() > 67108864 {
+            Some(n) => if n == 0 || n > 67108864 {
+                out matches Err(e) && e@ == "invalid CI response output limit"@
+            } else if line.len() > 67108864 {
                 out matches Err(e) && e@ == "CI response exceeds the 64 MiB retained original limit"@
             } else if line.len() > n || line.len() == 67108864 {
                 (out matches Err(e) && write.ensures((line,),Err(e))) ||
