@@ -33,16 +33,10 @@ fn checks_the_candidate_registry_and_affected_owners_with_the_installed_judge() 
             |command, input| {
                 assert_eq!(command.program, "chrono-judge-projects");
                 assert_eq!(command.args, ["check-pairs-v1"]);
-                let mut business = command.env.clone();
-                let receiver = chrono_bulk::Receiver::parse(
-                    "check-pairs-v1",
-                    &business.remove(chrono_bulk::ENV).unwrap(),
-                    268_435_456,
-                    0,
-                )
-                .unwrap();
-                assert_eq!(receiver.read(input).unwrap(), input);
-                assert_eq!(business, BTreeMap::from([("PATH".into(), "/tools".into())]));
+                assert_eq!(
+                    command.env,
+                    BTreeMap::from([("PATH".into(), "/tools".into())])
+                );
                 assert_eq!(
                     (command.timeout_seconds, command.output_limit_bytes),
                     (19, 4096)

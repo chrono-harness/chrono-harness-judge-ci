@@ -491,6 +491,39 @@ fn bound_file_authentication_errors_and_child_failures_do_not_leave_a_reply() {
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
+fn pair_checks_keep_the_bodyless_contract_for_file_requests() {
+    let registry = json!({"schema_version":2,"owners":["x".repeat(67_108_864)]});
+    let owners = std::collections::BTreeSet::from(["project:app".to_owned()]);
+    chrono_judge_ci::project_pairs::check(
+        &registry,
+        &owners,
+        None,
+        "/tools".into(),
+        19,
+        4096,
+        |cmd, wire| {
+            assert_eq!(wire.len(), 80);
+            assert_eq!(cmd.args, ["check-pairs-v1"]);
+            assert_eq!(cmd.env["PATH"], "/tools");
+            let receiver = chrono_bulk::Receiver::parse(
+                "check-pairs-v1",
+                &cmd.env[chrono_bulk::ENV],
+                268_435_456,
+                0,
+            )?;
+            assert_eq!(receiver.response_limit(), 0);
+            let bytes = receiver.read(wire)?;
+            let data: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(data["registry"], registry);
+            assert_eq!(data["owners"], json!(["project:app"]));
+            Ok((0, vec![], vec![]))
+        },
+    )
+    .unwrap();
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
 fn collection_request_threshold_is_measured_after_json_encoding() {
     let config = json!({"protocol":{"timeout_seconds":9,"stdout_limit_bytes":256}});
     let query = Query::full(Path::new("."), &config).unwrap();

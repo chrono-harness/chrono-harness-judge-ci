@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 8eb6cf6093ca44e36b00beb06c9e0af39e29c0cfc16debe55fa5bd45db2efa94 Bind one registry exchange to registered_program and use pair_response before accepting a bodyless result.
+// verus-boundary 9fe575869a226cf19db47eabc8786e3b65376c487cf275808abaf29db2a11385 Bind one registry exchange to registered_program and use pair_response before accepting a bodyless result.
 pub fn check(
     registry: &Value,
     owners: &BTreeSet<String>,
@@ -30,18 +30,32 @@ pub fn check(
     };
     let input = serde_json::to_vec(&json!({"registry":registry,"owners":owners}))
         .map_err(|error| error.to_string())?;
-    let exchange = chrono_bulk::Exchange::new(
-        "check-pairs-v1",
-        &input,
-        67_108_864,
-        output_limit_bytes as u64,
-        chrono_bulk::MAX_BYTES,
-        0,
-    )?;
-    exchange.configure(&mut command.env);
-    let (exit, stdout, stderr) = invoke(&command, exchange.input(&input))?;
+    // Success has no response bytes, so inline requests need no file slot.
+    let exchange = chrono_bulk::file_mode(input.len() as u64, 67_108_864, chrono_bulk::MAX_BYTES)?
+        .then(|| {
+            chrono_bulk::Exchange::new(
+                "check-pairs-v1",
+                &input,
+                67_108_864,
+                output_limit_bytes as u64,
+                chrono_bulk::MAX_BYTES,
+                0,
+            )
+        })
+        .transpose()?;
+    let wire = match &exchange {
+        Some(link) => {
+            link.configure(&mut command.env);
+            link.input(&input)
+        }
+        None => input.as_slice(),
+    };
+    let (exit, stdout, stderr) = invoke(&command, wire)?;
     match pair_response(exit, stdout, stderr) {
-        Ok(()) => exchange.finish(Vec::new()).map(|_| ()),
+        Ok(()) => match exchange {
+            Some(link) => link.finish(Vec::new()).map(|_| ()),
+            None => Ok(()),
+        },
         Err(PairFailure::UnexpectedOutput) => Err("unexpected check-pairs-v1 response".into()),
         Err(PairFailure::Child(stderr)) => {
             let message = std::str::from_utf8(&stderr).map_err(|error| error.to_string())?;
