@@ -15,7 +15,7 @@ test = false
 bench = false
 
 [dependencies]
-flate2 = "1.1.11"
+tempfile = "3.27.0"
 base64 = "0.23"
 zstd = { version = "0.14", default-features = false }
 hex = "0.4"

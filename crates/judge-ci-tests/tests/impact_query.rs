@@ -274,123 +274,198 @@ fn separate_queries_at_the_same_position_keep_their_original_process_order() {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[test]
-fn only_the_full_registration_transition_requests_a_bounded_member() {
-    use flate2::{Compression, write::GzEncoder};
-    use std::io::Write;
-    fn gzip(bytes: &[u8]) -> Vec<u8> {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    }
-    const FLAG: &str = "CHRONO_CI_TRANSITION_GZIP";
-    const PROGRAM: &str = "chrono-judge-registration";
-    const OPERATION: &str = "ci-transition-v1";
-    let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":256}});
-    let query = Query::full(Path::new("."), &config).unwrap();
-    let read = |program: &str, operation: &str, mode: &str, enabled: bool, code, bytes| {
-        let request = json!({"mode":mode,"base":"a","candidate":"b"});
-        query.read_with::<Value>(program, operation, &request, |spec, stdin| {
-            assert_eq!(spec.output_limit_bytes, 256);
-            assert_eq!(
-                spec.env.get(FLAG).map(String::as_str),
-                enabled.then_some("1")
-            );
-            assert!(!spec.env.contains_key("CHRONO_IMPACT_VIEWS_GZIP"));
-            assert_eq!(serde_json::from_slice::<Value>(stdin).unwrap(), request);
-            Ok((code, bytes, b"child refused".to_vec()))
-        })
-    };
-    let full = |bytes| read(PROGRAM, OPERATION, "full-schedule", true, 0, bytes);
-    let original = json!({"previous":"a","candidate":"b","git_facts":{"processes":[]}});
-    let mut json = serde_json::to_vec(&original).unwrap();
-    assert_eq!(full(json.clone()).unwrap(), original);
-    for (p, op, mode) in [
-        (PROGRAM, OPERATION, "schedule"),
-        (PROGRAM, OPERATION, "full-schedule-extra"),
-        (PROGRAM, "impact-views-v1", "full-schedule"),
-        ("other", OPERATION, "full-schedule"),
-    ] {
-        assert_eq!(read(p, op, mode, false, 0, json.clone()).unwrap(), original);
-        assert!(read(p, op, mode, false, 0, gzip(&json)).is_err());
-    }
-    json.resize(512, b' ');
-    let member = gzip(&json);
-    assert!(member.len() < 256);
-    assert_eq!(full(member.clone()).unwrap(), original);
-    json.push(b' ');
-    assert!(full(gzip(&json)).is_err());
-    let mut corrupt = member.clone();
-    let crc = corrupt.len() - 8;
-    corrupt[crc] ^= 1;
-    for bad in [
-        corrupt,
-        member[..member.len() - 1].to_vec(),
-        [member.as_slice(), b" "].concat(),
-        member.repeat(2),
-        gzip(b"{}{}"),
-        gzip(br#"{"x":1,"x":2}"#),
-        vec![31, 139],
-    ] {
-        assert!(full(bad).is_err());
-    }
-    let err = read(PROGRAM, OPERATION, "full-schedule", true, 2, member.clone()).unwrap_err();
-    assert_eq!(
-        err,
-        "chrono-judge-registration ci-transition-v1 exited 2: child refused"
-    );
-    assert_eq!(full(member).unwrap(), original);
+fn file_receipt(bytes: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("chrono-ci-file-v1 {digest}\n").into_bytes()
+}
+
+#[cfg(not(verus_keep_ghost))]
+fn write_private(path: &Path, bytes: &[u8]) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap()
+        .write_all(bytes)
+        .unwrap();
 }
 
 #[cfg(not(verus_keep_ghost))]
 #[test]
-fn collection_uses_the_impact_flag_on_both_reads_and_keeps_the_wire_limit() {
-    use flate2::{Compression, write::GzEncoder};
-    use std::io::Write;
-    let original = json!({"request_id":"id", "commits":["a", "b"], "outcome":{"needed":["setup"]}});
-    let raw = serde_json::to_vec(&original).unwrap();
-    let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
-    gzip.write_all(&raw).unwrap();
-    let member = gzip.finish().unwrap();
-    let query = Query::full(
-        Path::new("."),
-        &json!({"protocol":{"timeout_seconds":7,"stdout_limit_bytes":67108864}}),
-    )
-    .unwrap();
-    for migration in [Value::Null, json!({"units":["setup"]})] {
-        let request = json!({"operation":{"mode":"ci-collection","migration":migration}});
-        for reply in [member.clone(), raw.clone()] {
-            let actual: Value = query
-                .read_with(
-                    "chrono-judge-registration",
-                    "impact-views-v1",
-                    &request,
-                    |cmd, bytes| {
-                        assert_eq!(cmd.env["CHRONO_IMPACT_VIEWS_GZIP"], "1");
-                        assert!(!cmd.env.contains_key("CHRONO_CI_TRANSITION_GZIP"));
-                        assert_eq!(cmd.output_limit_bytes, 67108864);
-                        assert_eq!(serde_json::from_slice::<Value>(bytes).unwrap(), request);
-                        Ok((0, reply, vec![]))
-                    },
-                )
+fn only_full_planning_allocates_a_fresh_private_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = json!({"protocol":{"timeout_seconds":13,"stdout_limit_bytes":256}});
+    let query = Query::full(Path::new("."), &config)
+        .unwrap()
+        .with_git_environment(&json!({"environment":{"inherited":{
+            "CHRONO_CI_TRANSITION_FILE":"stale", "CHRONO_CI_COLLECTION_FILE":"stale"
+        }}}))
+        .unwrap();
+    let program = "chrono-judge-registration";
+    let schedule = "CHRONO_CI_TRANSITION_FILE";
+    let collect = "CHRONO_CI_COLLECTION_FILE";
+    let mut previous = std::collections::BTreeSet::new();
+    for (operation, request, setting) in [
+        (
+            "ci-transition-v1",
+            json!({"mode":"full-schedule"}),
+            Some(schedule),
+        ),
+        (
+            "impact-views-v1",
+            json!({"operation":{"mode":"ci-collection"}}),
+            Some(collect),
+        ),
+        (
+            "impact-views-v1",
+            json!({"operation":{"mode":"ci-collection","migration":["unit"]}}),
+            Some(collect),
+        ),
+        ("ci-transition-v1", json!({"mode":"schedule"}), None),
+        (
+            "impact-views-v1",
+            json!({"operation":{"mode":"ci-collection-other"}}),
+            None,
+        ),
+        ("other", json!({"mode":"full-schedule"}), None),
+    ] {
+        for legacy in [false, true] {
+            let reply: Value = query
+                .read_with(program, operation, &request, |cmd, input| {
+                    assert_eq!(cmd.output_limit_bytes, 256);
+                    assert_eq!(serde_json::from_slice::<Value>(input).unwrap(), request);
+                    for key in [schedule, collect] {
+                        assert_eq!(cmd.env.contains_key(key), setting == Some(key));
+                    }
+                    let bytes = b"{\"ok\":true}".to_vec();
+                    let Some(key) = setting else {
+                        return Ok((0, bytes, vec![]));
+                    };
+                    let path = Path::new(&cmd.env[key]);
+                    assert!(path.is_absolute() && path.ends_with("reply.json") && !path.exists());
+                    let dir = path.parent().unwrap();
+                    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+                    assert!(previous.insert(dir.to_path_buf()));
+                    if legacy {
+                        return Ok((0, bytes, vec![]));
+                    }
+                    write_private(path, &bytes);
+                    Ok((0, file_receipt(&bytes), vec![]))
+                })
                 .unwrap();
-            assert_eq!(actual, original);
+            assert_eq!(reply, json!({"ok":true}));
+            assert!(previous.iter().all(|d| !d.exists()));
         }
     }
-    for mode in ["ci-collection-other", "workflow"] {
-        let request = json!({"operation":{"mode":mode}});
-        assert!(
-            query
-                .read_with::<Value>(
-                    "chrono-judge-registration",
-                    "impact-views-v1",
-                    &request,
-                    |cmd, _| {
-                        assert!(!cmd.env.contains_key("CHRONO_IMPACT_VIEWS_GZIP"));
-                        Ok((0, member.clone(), vec![]))
+    let other = Query::full(Path::new("."), &config).unwrap();
+    let value: Value = other
+        .read_with(
+            "other",
+            "ci-transition-v1",
+            &json!({"mode":"full-schedule"}),
+            |cmd, _| {
+                assert!(!cmd.env.contains_key(schedule));
+                Ok((0, b"true".to_vec(), vec![]))
+            },
+        )
+        .unwrap();
+    assert_eq!(value, json!(true));
+}
+
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn bound_file_authentication_errors_and_child_failures_do_not_leave_a_reply() {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let config = json!({"protocol":{"timeout_seconds":7,"stdout_limit_bytes":256}});
+    let query = Query::full(Path::new("."), &config).unwrap();
+    let read = |case: &str| {
+        let mut parent = None;
+        let result = query.read_with::<Value>(
+            "chrono-judge-registration",
+            "ci-transition-v1",
+            &json!({"mode":"full-schedule"}),
+            |cmd, _| {
+                let path = Path::new(&cmd.env["CHRONO_CI_TRANSITION_FILE"]);
+                parent = Some(path.parent().unwrap().to_path_buf());
+                let mut data = b"{\"ok\":true}".to_vec();
+                data.resize(512, b' ');
+                match case {
+                    "overflow" => data.push(b' '),
+                    "trailing" => data = b"{}{}".to_vec(),
+                    "duplicate" => data = br#"{"x":1,"x":2}"#.to_vec(),
+                    _ => {}
+                }
+                let mut receipt = file_receipt(&data);
+                match case {
+                    "missing" => {}
+                    "directory" => fs::create_dir(path).unwrap(),
+                    "link" => {
+                        let original = path.with_extension("original");
+                        write_private(&original, &data);
+                        symlink(original, path).unwrap();
                     }
-                )
-                .is_err()
+                    _ => {
+                        write_private(path, &data);
+                        match case {
+                            "extra-link" => {
+                                fs::hard_link(path, path.with_extension("alias")).unwrap()
+                            }
+                            "public" => {
+                                fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+                                    .unwrap()
+                            }
+                            "truncated" => fs::write(path, b"{}").unwrap(),
+                            "wrong" => receipt[20] ^= 1,
+                            "double" => receipt.extend_from_within(..),
+                            "plain" => receipt = b"{}".to_vec(),
+                            "runner" => return Err("timeout".into()),
+                            "child" => {
+                                return Ok((2, b"invalid".to_vec(), b"child refused".to_vec()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok((0, receipt, vec![]))
+            },
         );
+        assert!(!parent.unwrap().exists());
+        result
+    };
+    for bad in [
+        "overflow",
+        "trailing",
+        "duplicate",
+        "missing",
+        "directory",
+        "link",
+        "extra-link",
+        "public",
+        "truncated",
+        "wrong",
+        "double",
+        "plain",
+        "runner",
+        "child",
+    ] {
+        let error = read(bad).unwrap_err();
+        match bad {
+            "runner" => assert_eq!(error, "timeout"),
+            "child" => assert_eq!(
+                error,
+                "chrono-judge-registration ci-transition-v1 exited 2: child refused"
+            ),
+            _ => {}
+        }
+        assert_eq!(read("valid").unwrap(), json!({"ok":true}));
     }
 }
